@@ -1,0 +1,319 @@
+//! Standalone, offline-capable HTML static viewer exporter for a backed-up LINE chat room.
+//! Supports left/right LINE-style conversation bubbles (`self_sender`) and inline image previews.
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use glb_model::{ChatInfo, MessageRecord, MessageType};
+use std::fmt::Write;
+use std::fs;
+use std::path::Path;
+
+const MAX_INLINE_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+
+pub fn render_chat_html(
+    chat: &ChatInfo,
+    messages: &[MessageRecord],
+    self_sender: Option<&str>,
+    chat_dir: Option<&Path>,
+) -> String {
+    let mut html = String::with_capacity(16_384 + messages.len() * 360);
+    let self_name = self_sender.map(str::trim).filter(|s| !s.is_empty());
+
+    let title_esc = escape_html(&chat.title);
+    let _ = write!(
+        html,
+        r#"<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{title_esc} — Glacier LINE Backup</title>
+<style>
+:root {{
+  --bg: #e8eef5;
+  --panel: #ffffff;
+  --bubble: #ffffff;
+  --bubble-self: #d9fdd3;
+  --bubble-self-border: #bbf7d0;
+  --text: #0f172a;
+  --muted: #64748b;
+  --border: #e2e8f0;
+  --badge: #e0f2fe;
+  --badge-text: #0369a1;
+}}
+@media (prefers-color-scheme: dark) {{
+  :root {{
+    --bg: #0f172a;
+    --panel: #131c2e;
+    --bubble: #1e293b;
+    --bubble-self: #064e3b;
+    --bubble-self-border: #047857;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --border: #334155;
+    --badge: #0c4a6e;
+    --badge-text: #bae6fd;
+  }}
+}}
+* {{ box-sizing: border-box; }}
+body {{
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Noto Sans TC", sans-serif;
+  background: var(--bg);
+  color: var(--text);
+}}
+header {{
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  padding: 14px 20px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}}
+header h1 {{ margin: 0; font-size: 18px; }}
+.meta {{ font-size: 13px; color: var(--muted); }}
+#filter {{
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  min-width: 240px;
+  font-size: 14px;
+}}
+main {{
+  max-width: 820px;
+  margin: 0 auto;
+  padding: 20px 16px 60px;
+}}
+.date-divider {{
+  text-align: center;
+  margin: 22px 0 14px;
+}}
+.date-divider span {{
+  background: rgba(100, 116, 139, 0.18);
+  color: var(--muted);
+  font-size: 12px;
+  padding: 4px 12px;
+  border-radius: 999px;
+}}
+.msg {{
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  margin-bottom: 12px;
+}}
+.msg.self {{
+  align-items: flex-end;
+}}
+.msg-header {{
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 4px;
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}}
+.sender {{ font-weight: 600; color: var(--text); }}
+.bubble {{
+  display: inline-block;
+  max-width: 82%;
+  background: var(--bubble);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  border-top-left-radius: 4px;
+  padding: 10px 14px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 14px;
+}}
+.msg.self .bubble {{
+  background: var(--bubble-self);
+  border-color: var(--bubble-self-border);
+  border-top-left-radius: 16px;
+  border-top-right-radius: 4px;
+}}
+.bubble img {{
+  display: block;
+  max-width: 320px;
+  max-height: 360px;
+  border-radius: 10px;
+  margin-bottom: 6px;
+}}
+.type-badge {{
+  display: inline-block;
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--badge);
+  color: var(--badge-text);
+  margin-right: 6px;
+  font-weight: 600;
+}}
+.system-msg {{
+  align-items: center;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted);
+  margin: 10px 0;
+}}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>{title_esc}</h1>
+    <div class="meta">共 {count} 則訊息 · 成員 {members} 人 · 由 Glacier LINE Backuper 匯出</div>
+  </div>
+  <input id="filter" type="search" placeholder="在此對話中搜尋關鍵字..." oninput="filterMsgs(this.value)" />
+</header>
+<main id="chat">
+"#,
+        count = messages.len(),
+        members = chat.members.len(),
+    );
+
+    let mut last_date = String::new();
+    for m in messages {
+        let d = m.timestamp.format("%Y-%m-%d").to_string();
+        if d != last_date {
+            let _ = writeln!(html, r#"<div class="date-divider"><span>{d}</span></div>"#);
+            last_date = d;
+        }
+
+        let time_str = match m.timestamp_precision {
+            glb_model::TimestampPrecision::Minute => m.timestamp.format("%H:%M").to_string(),
+            _ => m.timestamp.format("%H:%M:%S").to_string(),
+        };
+
+        let body_esc = escape_html(m.text.as_deref().unwrap_or(""));
+
+        if m.msg_type == MessageType::System {
+            let _ = writeln!(
+                html,
+                r#"<div class="msg system-msg" data-q="{q}">{time_str} · {body_esc}</div>"#,
+                q = escape_attr(&body_esc),
+            );
+            continue;
+        }
+
+        let is_self = self_name.is_some_and(|me| me == m.sender.display_name.trim());
+        let sender_esc = escape_html(&m.sender.display_name);
+
+        let inline_img_html = m
+            .media
+            .as_ref()
+            .and_then(|att| try_inline_image(chat_dir, &att.path, att.mime.as_deref()))
+            .unwrap_or_default();
+
+        let badge = if !inline_img_html.is_empty() {
+            ""
+        } else {
+            match m.msg_type {
+                MessageType::Text => "",
+                MessageType::Image => r#"<span class="type-badge">圖片</span>"#,
+                MessageType::Video => r#"<span class="type-badge">影片</span>"#,
+                MessageType::Gif => r#"<span class="type-badge">GIF</span>"#,
+                MessageType::Sticker => r#"<span class="type-badge">貼圖</span>"#,
+                MessageType::File => r#"<span class="type-badge">檔案</span>"#,
+                MessageType::Audio => r#"<span class="type-badge">語音</span>"#,
+                MessageType::Location => r#"<span class="type-badge">位置</span>"#,
+                MessageType::System | MessageType::Unknown => {
+                    r#"<span class="type-badge">訊息</span>"#
+                }
+            }
+        };
+
+        let search_blob = format!(
+            "{} {}",
+            m.sender.display_name.to_lowercase(),
+            m.text.as_deref().unwrap_or("").to_lowercase()
+        );
+        let self_cls = if is_self { " self" } else { "" };
+        let header_html = if is_self {
+            format!(r#"<span>{time_str}</span><span>#{seq}</span>"#, seq = m.seq)
+        } else {
+            format!(
+                r#"<span class="sender">{sender_esc}</span><span>{time_str}</span><span>#{seq}</span>"#,
+                seq = m.seq
+            )
+        };
+
+        let _ = writeln!(
+            html,
+            r#"<div class="msg{self_cls}" data-q="{q}"><div class="msg-header">{header_html}</div><div class="bubble">{inline_img_html}{badge}{body_esc}</div></div>"#,
+            q = escape_attr(&search_blob),
+        );
+    }
+
+    html.push_str(
+        r#"</main>
+<script>
+function filterMsgs(q) {
+  const needle = q.trim().toLowerCase();
+  const nodes = document.querySelectorAll('.msg');
+  for (const el of nodes) {
+    if (!needle) {
+      el.style.display = '';
+    } else {
+      const hay = el.getAttribute('data-q') || '';
+      el.style.display = hay.includes(needle) ? '' : 'none';
+    }
+  }
+}
+</script>
+</body>
+</html>
+"#,
+    );
+
+    html
+}
+
+fn try_inline_image(chat_dir: Option<&Path>, rel_path: &str, mime_opt: Option<&str>) -> Option<String> {
+    let dir = chat_dir?;
+    let mime = mime_opt.unwrap_or_else(|| guess_mime(rel_path));
+    if !mime.starts_with("image/") {
+        return None;
+    }
+    let full = dir.join(rel_path);
+    let meta = fs::metadata(&full).ok()?;
+    if meta.len() > MAX_INLINE_IMAGE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(&full).ok()?;
+    let b64 = BASE64.encode(&bytes);
+    Some(format!(r#"<img src="data:{mime};base64,{b64}" alt="" />"#))
+}
+
+fn guess_mime(path: &str) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn escape_attr(s: &str) -> String {
+    escape_html(s).replace('\n', " ")
+}

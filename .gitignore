@@ -1,0 +1,11 @@
+/target
+/.glb-poc-data
+/.glb-index
+/backup
+/web/node_modules
+/web/dist
+/apps/desktop/gen
+*.tsbuildinfo
+.DS_Store
+*.crx
+*.zip

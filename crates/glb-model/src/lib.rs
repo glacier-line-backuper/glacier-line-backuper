@@ -1,0 +1,229 @@
+use chrono::{DateTime, FixedOffset};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub const FORMAT_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupManifest {
+    pub format_version: u32,
+    pub edition: Edition,
+    pub account_name: Option<String>,
+    pub exported_at: DateTime<FixedOffset>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Edition {
+    Desktop,
+    Server,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatInfo {
+    pub chat_id: String,
+    pub title: String,
+    pub is_group: bool,
+    pub members: Vec<Sender>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sender {
+    pub id: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TimestampPrecision {
+    Millisecond,
+    Second,
+    Minute,
+}
+
+impl TimestampPrecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Millisecond => "millisecond",
+            Self::Second => "second",
+            Self::Minute => "minute",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "millisecond" => Self::Millisecond,
+            "second" => Self::Second,
+            _ => Self::Minute,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageType {
+    Text,
+    Image,
+    Video,
+    Gif,
+    Sticker,
+    File,
+    Audio,
+    Location,
+    System,
+    Unknown,
+}
+
+impl MessageType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Image => "image",
+            Self::Video => "video",
+            Self::Gif => "gif",
+            Self::Sticker => "sticker",
+            Self::File => "file",
+            Self::Audio => "audio",
+            Self::Location => "location",
+            Self::System => "system",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "text" => Self::Text,
+            "image" => Self::Image,
+            "video" => Self::Video,
+            "gif" => Self::Gif,
+            "sticker" => Self::Sticker,
+            "file" => Self::File,
+            "audio" => Self::Audio,
+            "location" => Self::Location,
+            "system" => Self::System,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MessageSource {
+    ChromeExt,
+    LinePc,
+    Bot,
+    TxtImport,
+    Wine,
+}
+
+impl MessageSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ChromeExt => "chrome-ext",
+            Self::LinePc => "line-pc",
+            Self::Bot => "bot",
+            Self::TxtImport => "txt-import",
+            Self::Wine => "wine",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "chrome-ext" => Self::ChromeExt,
+            "line-pc" => Self::LinePc,
+            "bot" => Self::Bot,
+            "wine" => Self::Wine,
+            _ => Self::TxtImport,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaAttachment {
+    pub path: String,
+    pub mime: Option<String>,
+    pub size: Option<u64>,
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageRecord {
+    pub format_version: u32,
+    pub id: String,
+    pub chat_id: String,
+    pub seq: u64,
+    pub timestamp: DateTime<FixedOffset>,
+    pub timestamp_precision: TimestampPrecision,
+    pub sender: Sender,
+    #[serde(rename = "type")]
+    pub msg_type: MessageType,
+    pub text: Option<String>,
+    pub media: Option<MediaAttachment>,
+    pub reply_to: Option<String>,
+    pub unsent: bool,
+    pub edited: bool,
+    pub reactions: Vec<String>,
+    pub source: MessageSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw: Option<Value>,
+}
+
+/// Capabilities reported by `/api/capabilities` so the shared React frontend automatically
+/// adapts to Desktop vs Server editions without code forks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub app_name: String,
+    pub version: String,
+    pub edition: Edition,
+    pub collectors: Vec<String>,
+    pub multi_account: bool,
+    pub ai_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemStatus {
+    pub backup_dir: String,
+    pub chat_count: usize,
+    pub message_count: usize,
+    pub line_pc_installed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatSummary {
+    pub chat_id: String,
+    pub title: String,
+    pub is_group: bool,
+    pub member_count: usize,
+    pub message_count: u64,
+    pub last_message_at: Option<DateTime<FixedOffset>>,
+    pub last_message_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub message: MessageRecord,
+    pub chat_title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaItem {
+    pub chat_id: String,
+    pub chat_title: String,
+    pub seq: u64,
+    pub message_id: String,
+    pub timestamp: DateTime<FixedOffset>,
+    pub sender: Sender,
+    #[serde(rename = "type")]
+    pub msg_type: MessageType,
+    pub text: Option<String>,
+    pub media: MediaAttachment,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportResult {
+    pub chat_id: String,
+    pub chat_title: String,
+    pub parsed_count: usize,
+    pub appended_count: usize,
+    pub duplicate_count: usize,
+}

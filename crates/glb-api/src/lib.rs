@@ -1,0 +1,507 @@
+//! Shared HTTP API (`glb-api`) powered by `axum`.
+//!
+//! Per `glacier-line-backuper.md` §8:
+//! Both Desktop (Tauri WebView) and Server (Docker browser UI) talk exclusively to this HTTP API
+//! so 100% of frontend and backend business logic is shared.
+
+use anyhow::Result;
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use glb_collector_txt::{ParseOptions, parse_line_txt};
+use glb_model::{
+    Capabilities, ChatInfo, ChatSummary, Edition, ImportResult, MediaItem, MessageRecord,
+    SearchHit, SystemStatus,
+};
+use glb_store::{BackupStore, guess_mime_from_filename};
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::services::ServeDir;
+use tracing::info;
+
+pub struct ApiConfig {
+    pub store: Arc<BackupStore>,
+    pub session_token: Option<String>,
+    pub loopback_host_guard: bool,
+    pub static_web_dir: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct AppState {
+    store: Arc<BackupStore>,
+    session_token: Option<String>,
+    loopback_host_guard: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenQuery {
+    token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MessagesQuery {
+    pub before_seq: Option<u64>,
+    pub around_seq: Option<u64>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SearchQuery {
+    pub q: String,
+    pub chat_id: Option<String>,
+    pub msg_type: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExportHtmlQuery {
+    pub self_sender: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MediaListQuery {
+    pub chat_id: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AttachMediaRequest {
+    pub target_seq: Option<u64>,
+    pub filename: String,
+    pub mime: Option<String>,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImportTxtRequest {
+    pub content: String,
+    pub filename: Option<String>,
+    pub chat_title: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RebuildResponse {
+    pub chat_count: usize,
+    pub message_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HtmlExportJson {
+    pub filename: String,
+    pub html: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DiagnosticBundle {
+    pub app_version: &'static str,
+    pub edition: Edition,
+    pub os: &'static str,
+    pub arch: &'static str,
+    pub chat_count: usize,
+    pub message_count: usize,
+    pub line_pc_installed: bool,
+    pub exported_at: String,
+}
+
+pub fn build_router(cfg: ApiConfig) -> Router {
+    let state = AppState {
+        store: cfg.store,
+        session_token: cfg.session_token,
+        loopback_host_guard: cfg.loopback_host_guard,
+    };
+
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _| {
+            let Ok(s) = origin.to_str() else {
+                return false;
+            };
+            s == "tauri://localhost"
+                || s == "http://tauri.localhost"
+                || s == "https://tauri.localhost"
+                || s.starts_with("http://127.0.0.1:")
+                || s.starts_with("http://localhost:")
+        }))
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            header::HeaderName::from_static("x-glb-token"),
+        ]);
+
+    let api_routes = Router::new()
+        .route("/capabilities", get(get_capabilities))
+        .route("/status", get(get_status))
+        .route("/chats", get(list_chats))
+        .route("/chats/{chat_id}", get(get_chat))
+        .route("/chats/{chat_id}/messages", get(get_chat_messages))
+        .route("/chats/{chat_id}/export/html", get(export_chat_html))
+        .route("/chats/{chat_id}/media", post(attach_chat_media))
+        .route("/chats/{chat_id}/media/{*media_path}", get(serve_chat_media))
+        .route("/media", get(list_all_media))
+        .route("/import/txt", post(import_txt))
+        .route("/search", get(search_messages))
+        .route("/index/rebuild", post(rebuild_index))
+        .route("/diagnostics", get(get_diagnostics))
+        // Allow up to 128 MB `.txt` or media uploads
+        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_guard_middleware,
+        ))
+        .with_state(state);
+
+    let mut app = Router::new().nest("/api", api_routes).layer(cors);
+
+    if let Some(web_dir) = cfg.static_web_dir
+        && web_dir.exists()
+    {
+        app = app.fallback_service(ServeDir::new(web_dir));
+    }
+
+    app
+}
+
+/// Bind and spawn the HTTP API server on `bind_addr` (pass `127.0.0.1:0` in Desktop mode for an
+/// OS-assigned ephemeral port). Returns the actual bound `SocketAddr`.
+pub async fn spawn_server(bind_addr: SocketAddr, cfg: ApiConfig) -> Result<SocketAddr> {
+    let listener = TcpListener::bind(bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    let router = build_router(cfg);
+
+    info!("glb-api listening on http://{local_addr}");
+    tokio::spawn(async move {
+        if let Err(err) = axum::serve(listener, router).await {
+            tracing::error!("glb-api server terminated with error: {err}");
+        }
+    });
+
+    Ok(local_addr)
+}
+
+/// Bind and run the HTTP API server until shutdown (used by `glb-server` CLI / Docker).
+pub async fn run_server(bind_addr: SocketAddr, cfg: ApiConfig) -> Result<()> {
+    let listener = TcpListener::bind(bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    let router = build_router(cfg);
+    info!("glb-api serving on http://{local_addr}");
+    axum::serve(listener, router).await?;
+    Ok(())
+}
+
+async fn security_guard_middleware(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(tq): Query<TokenQuery>,
+    req: Request,
+    next: Next,
+) -> Response {
+    // 1. DNS rebinding protection: verify Host header is localhost / 127.0.0.1
+    if state.loopback_host_guard
+        && let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok())
+    {
+        let host_only = host.split(':').next().unwrap_or(host);
+        if host_only != "127.0.0.1" && host_only != "localhost" {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "Invalid Host header" })),
+            )
+                .into_response();
+        }
+    }
+
+    // 2. Session token verification (if configured)
+    if let Some(expected) = state.session_token.as_deref() {
+        let header_tok = headers
+            .get("x-glb-token")
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| {
+                headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.strip_prefix("Bearer "))
+            });
+
+        let provided = header_tok.or(tq.token.as_deref());
+        if provided != Some(expected) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "Unauthorized session token" })),
+            )
+                .into_response();
+        }
+    }
+
+    next.run(req).await
+}
+
+async fn get_capabilities(State(state): State<AppState>) -> Json<Capabilities> {
+    let edition = state.store.edition();
+    let collectors = match edition {
+        Edition::Desktop => vec![
+            "txt-import".to_string(),
+            "chrome-ext".to_string(),
+        ],
+        Edition::Server => vec![
+            "txt-import".to_string(),
+            "chrome-ext".to_string(),
+            "bot".to_string(),
+        ],
+    };
+
+    Json(Capabilities {
+        app_name: "Glacier for LINE".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        edition,
+        collectors,
+        multi_account: edition == Edition::Server,
+        ai_enabled: false,
+    })
+}
+
+async fn get_status(
+    State(state): State<AppState>,
+) -> Result<Json<SystemStatus>, ApiError> {
+    let (chat_count, message_count) = state.store.stats()?;
+    Ok(Json(SystemStatus {
+        backup_dir: state.store.backup_dir().display().to_string(),
+        chat_count,
+        message_count,
+        line_pc_installed: detect_line_pc_installed(),
+    }))
+}
+
+async fn list_chats(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ChatSummary>>, ApiError> {
+    Ok(Json(state.store.list_chats()?))
+}
+
+async fn get_chat(
+    State(state): State<AppState>,
+    AxumPath(chat_id): AxumPath<String>,
+) -> Result<Json<ChatInfo>, ApiError> {
+    match state.store.get_chat(&chat_id)? {
+        Some(chat) => Ok(Json(chat)),
+        None => Err(ApiError::not_found("找不到該聊天室")),
+    }
+}
+
+async fn get_chat_messages(
+    State(state): State<AppState>,
+    AxumPath(chat_id): AxumPath<String>,
+    Query(q): Query<MessagesQuery>,
+) -> Result<Json<Vec<MessageRecord>>, ApiError> {
+    let limit = q.limit.unwrap_or(300);
+    let msgs = state
+        .store
+        .query_messages(&chat_id, q.before_seq, q.around_seq, limit)?;
+    Ok(Json(msgs))
+}
+
+async fn export_chat_html(
+    State(state): State<AppState>,
+    AxumPath(chat_id): AxumPath<String>,
+    Query(q): Query<ExportHtmlQuery>,
+) -> Result<Json<HtmlExportJson>, ApiError> {
+    match state
+        .store
+        .export_chat_html(&chat_id, q.self_sender.as_deref())?
+    {
+        Some((filename, html)) => Ok(Json(HtmlExportJson { filename, html })),
+        None => Err(ApiError::not_found("找不到該聊天室")),
+    }
+}
+
+async fn attach_chat_media(
+    State(state): State<AppState>,
+    AxumPath(chat_id): AxumPath<String>,
+    Json(payload): Json<AttachMediaRequest>,
+) -> Result<Json<MessageRecord>, ApiError> {
+    let bytes = BASE64
+        .decode(payload.data_base64.trim())
+        .map_err(|e| ApiError::bad_request(format!("媒體 Base64 解碼失敗: {e}")))?;
+
+    let updated = state
+        .store
+        .attach_media_file(
+            &chat_id,
+            payload.target_seq,
+            &payload.filename,
+            payload.mime,
+            &bytes,
+        )
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    Ok(Json(updated))
+}
+
+async fn serve_chat_media(
+    State(state): State<AppState>,
+    AxumPath((chat_id, media_path)): AxumPath<(String, String)>,
+) -> Result<Response, ApiError> {
+    let trimmed = media_path.trim_start_matches('/');
+    let rel_path = if trimmed.starts_with("media/") {
+        trimmed.to_string()
+    } else {
+        format!("media/{trimmed}")
+    };
+    let Some(full_path) = state.store.resolve_media_file(&chat_id, &rel_path) else {
+        return Err(ApiError::not_found("找不到媒體檔案"));
+    };
+
+    let bytes = tokio::fs::read(&full_path)
+        .await
+        .map_err(anyhow::Error::from)?;
+    let mime = guess_mime_from_filename(&rel_path);
+
+    let mut resp = Response::new(axum::body::Body::from(bytes));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(mime),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
+    Ok(resp)
+}
+
+async fn list_all_media(
+    State(state): State<AppState>,
+    Query(q): Query<MediaListQuery>,
+) -> Result<Json<Vec<MediaItem>>, ApiError> {
+    let chat_filter = q.chat_id.as_deref().filter(|s| !s.is_empty());
+    let limit = q.limit.unwrap_or(200);
+    Ok(Json(state.store.list_media(chat_filter, limit)?))
+}
+
+async fn import_txt(
+    State(state): State<AppState>,
+    Json(payload): Json<ImportTxtRequest>,
+) -> Result<Json<ImportResult>, ApiError> {
+    let opts = ParseOptions {
+        chat_title: payload
+            .chat_title
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        ..Default::default()
+    };
+    let parsed = parse_line_txt(&payload.content, payload.filename.as_deref(), &opts)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    let result = state
+        .store
+        .ingest_chat_messages(parsed.chat, parsed.messages)?;
+    Ok(Json(result))
+}
+
+async fn search_messages(
+    State(state): State<AppState>,
+    Query(q): Query<SearchQuery>,
+) -> Result<Json<Vec<SearchHit>>, ApiError> {
+    let chat_filter = q.chat_id.as_deref().filter(|s| !s.is_empty());
+    let type_filter = q.msg_type.as_deref().filter(|s| !s.is_empty());
+    let limit = q.limit.unwrap_or(100);
+    let hits = state
+        .store
+        .search_messages(&q.q, chat_filter, type_filter, limit)?;
+    Ok(Json(hits))
+}
+
+async fn rebuild_index(
+    State(state): State<AppState>,
+) -> Result<Json<RebuildResponse>, ApiError> {
+    let (chat_count, message_count) = state.store.rebuild_index_from_disk()?;
+    Ok(Json(RebuildResponse {
+        chat_count,
+        message_count,
+    }))
+}
+
+async fn get_diagnostics(
+    State(state): State<AppState>,
+) -> Result<Json<DiagnosticBundle>, ApiError> {
+    let (chat_count, message_count) = state.store.stats()?;
+    Ok(Json(DiagnosticBundle {
+        app_version: env!("CARGO_PKG_VERSION"),
+        edition: state.store.edition(),
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        chat_count,
+        message_count,
+        line_pc_installed: detect_line_pc_installed(),
+        exported_at: chrono::Local::now().fixed_offset().to_rfc3339(),
+    }))
+}
+
+pub fn detect_line_pc_installed() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::path::Path::new("/Applications/LINE.app").exists()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let p = std::path::Path::new(&local_app_data).join("LINE\\bin\\LINE.exe");
+            if p.exists() {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    fn bad_request(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: msg.into(),
+        }
+    }
+
+    fn not_found(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: msg.into(),
+        }
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(err: anyhow::Error) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("{err:#}"),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(serde_json::json!({ "error": self.message })),
+        )
+            .into_response()
+    }
+}

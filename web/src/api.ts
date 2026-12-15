@@ -1,0 +1,239 @@
+export interface GlbBootstrap {
+  apiBaseUrl: string;
+  token?: string;
+}
+
+declare global {
+  interface Window {
+    __GLB_BOOTSTRAP__?: GlbBootstrap;
+  }
+}
+
+export interface Capabilities {
+  app_name: string;
+  version: string;
+  edition: 'desktop' | 'server';
+  collectors: string[];
+  multi_account: boolean;
+  ai_enabled: boolean;
+}
+
+export interface SystemStatus {
+  backup_dir: string;
+  chat_count: number;
+  message_count: number;
+  line_pc_installed: boolean;
+}
+
+export interface Sender {
+  id: string;
+  display_name: string;
+}
+
+export interface ChatInfo {
+  chat_id: string;
+  title: string;
+  is_group: boolean;
+  members: Sender[];
+}
+
+export interface ChatSummary {
+  chat_id: string;
+  title: string;
+  is_group: boolean;
+  member_count: number;
+  message_count: number;
+  last_message_at: string | null;
+  last_message_preview: string | null;
+}
+
+export type MessageType =
+  | 'text'
+  | 'image'
+  | 'video'
+  | 'gif'
+  | 'sticker'
+  | 'file'
+  | 'audio'
+  | 'location'
+  | 'system'
+  | 'unknown';
+
+export interface MediaAttachment {
+  path: string;
+  mime: string | null;
+  size: number | null;
+  sha256: string | null;
+}
+
+export interface MessageRecord {
+  format_version: number;
+  id: string;
+  chat_id: string;
+  seq: number;
+  timestamp: string;
+  timestamp_precision: 'millisecond' | 'second' | 'minute';
+  sender: Sender;
+  type: MessageType;
+  text: string | null;
+  media: MediaAttachment | null;
+  reply_to: string | null;
+  unsent: boolean;
+  edited: boolean;
+  reactions: string[];
+  source: string;
+}
+
+export interface MediaItem {
+  chat_id: string;
+  chat_title: string;
+  seq: number;
+  message_id: string;
+  timestamp: string;
+  sender: Sender;
+  type: MessageType;
+  text: string | null;
+  media: MediaAttachment;
+}
+
+export interface SearchHit {
+  message: MessageRecord;
+  chat_title: string;
+}
+
+export interface ImportResult {
+  chat_id: string;
+  chat_title: string;
+  parsed_count: number;
+  appended_count: number;
+  duplicate_count: number;
+}
+
+function getConfig(): GlbBootstrap {
+  return window.__GLB_BOOTSTRAP__ ?? { apiBaseUrl: '' };
+}
+
+export function buildMediaUrl(chatId: string, relMediaPath: string): string {
+  const { apiBaseUrl, token } = getConfig();
+  const stripped = relMediaPath.startsWith('media/')
+    ? relMediaPath.slice('media/'.length)
+    : relMediaPath;
+  const encodedPath = stripped
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+  return `${apiBaseUrl}/api/chats/${encodeURIComponent(chatId)}/media/${encodedPath}${qs}`;
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const sub = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...sub);
+  }
+  return btoa(binary);
+}
+
+async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const { apiBaseUrl, token } = getConfig();
+  const headers = new Headers(init?.headers);
+  if (token) {
+    headers.set('X-GLB-Token', token);
+  }
+  if (init?.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const res = await fetch(`${apiBaseUrl}${path}`, {
+    ...init,
+    headers,
+  });
+
+  if (!res.ok) {
+    let errMsg = `HTTP ${res.status}`;
+    try {
+      const data = await res.json();
+      if (data?.error) errMsg = data.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(errMsg);
+  }
+
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  getCapabilities: () => apiFetch<Capabilities>('/api/capabilities'),
+  getStatus: () => apiFetch<SystemStatus>('/api/status'),
+  listChats: () => apiFetch<ChatSummary[]>('/api/chats'),
+  getChat: (chatId: string) =>
+    apiFetch<ChatInfo>(`/api/chats/${encodeURIComponent(chatId)}`),
+  getMessages: (
+    chatId: string,
+    opts?: { beforeSeq?: number; aroundSeq?: number; limit?: number }
+  ) => {
+    const params = new URLSearchParams();
+    if (opts?.beforeSeq) params.set('before_seq', String(opts.beforeSeq));
+    if (opts?.aroundSeq) params.set('around_seq', String(opts.aroundSeq));
+    if (opts?.limit) params.set('limit', String(opts.limit));
+    const qs = params.toString();
+    return apiFetch<MessageRecord[]>(
+      `/api/chats/${encodeURIComponent(chatId)}/messages${qs ? `?${qs}` : ''}`
+    );
+  },
+  importTxt: (content: string, filename?: string, chatTitle?: string) =>
+    apiFetch<ImportResult>('/api/import/txt', {
+      method: 'POST',
+      body: JSON.stringify({
+        content,
+        filename,
+        chat_title: chatTitle || undefined,
+      }),
+    }),
+  attachMedia: async (chatId: string, file: File, targetSeq?: number) => {
+    const buf = await file.arrayBuffer();
+    const data_base64 = arrayBufferToBase64(buf);
+    return apiFetch<MessageRecord>(
+      `/api/chats/${encodeURIComponent(chatId)}/media`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          target_seq: targetSeq,
+          filename: file.name,
+          mime: file.type || undefined,
+          data_base64,
+        }),
+      }
+    );
+  },
+  listMedia: (chatId?: string) => {
+    const params = new URLSearchParams();
+    if (chatId) params.set('chat_id', chatId);
+    const qs = params.toString();
+    return apiFetch<MediaItem[]>(`/api/media${qs ? `?${qs}` : ''}`);
+  },
+  search: (q: string, chatId?: string, msgType?: string) => {
+    const params = new URLSearchParams({ q });
+    if (chatId) params.set('chat_id', chatId);
+    if (msgType) params.set('msg_type', msgType);
+    return apiFetch<SearchHit[]>(`/api/search?${params.toString()}`);
+  },
+  exportHtml: (chatId: string, selfSender?: string) => {
+    const params = new URLSearchParams();
+    if (selfSender) params.set('self_sender', selfSender);
+    const qs = params.toString();
+    return apiFetch<{ filename: string; html: string }>(
+      `/api/chats/${encodeURIComponent(chatId)}/export/html${qs ? `?${qs}` : ''}`
+    );
+  },
+  rebuildIndex: () =>
+    apiFetch<{ chat_count: number; message_count: number }>(
+      '/api/index/rebuild',
+      { method: 'POST' }
+    ),
+  getDiagnostics: () => apiFetch<Record<string, unknown>>('/api/diagnostics'),
+};

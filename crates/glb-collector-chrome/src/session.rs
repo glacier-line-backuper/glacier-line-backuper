@@ -1,0 +1,380 @@
+//! CDP session controller for launching Chrome for Testing with the unpacked LINE extension,
+//! locating the extension's internal runtime ID (`chrome-extension://<id>/index.html`),
+//! inspecting DOM / IndexedDB / storage structures, and capturing QR login or chat records.
+
+use anyhow::{Context, Result};
+use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::page::Page;
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowMode {
+    /// Normal visible window (easiest for initial M0 visual verification).
+    Headed,
+    /// Chrome `--headless=new` mode (tests whether LINE extension runs cleanly without a window).
+    HeadlessNew,
+    /// Offscreen headed window (fallback for desktop app when headless=new is unsupported).
+    Offscreen,
+}
+
+pub struct LaunchOptions {
+    pub chrome_executable: PathBuf,
+    pub extension_dir: PathBuf,
+    pub user_data_dir: PathBuf,
+    pub window_mode: WindowMode,
+}
+
+pub struct LineBrowserSession {
+    pub browser: Browser,
+    handler_task: JoinHandle<()>,
+    pub extension_origin: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ExtensionProbeReport {
+    pub extension_origin: String,
+    pub current_url: String,
+    pub title: String,
+    pub indexed_db_databases: Value,
+    pub local_storage_keys: Vec<String>,
+    pub dom_summary: Value,
+}
+
+impl LineBrowserSession {
+    /// Launch Chrome for Testing with the unpacked LINE extension and persistent user profile.
+    pub async fn launch(opts: LaunchOptions) -> Result<Self> {
+        fs::create_dir_all(&opts.user_data_dir)?;
+
+        let ext_path_str = opts
+            .extension_dir
+            .canonicalize()
+            .unwrap_or_else(|_| opts.extension_dir.clone())
+            .to_string_lossy()
+            .to_string();
+
+        let mut builder = BrowserConfig::builder()
+            .chrome_executable(&opts.chrome_executable)
+            .user_data_dir(&opts.user_data_dir)
+            .viewport(None)
+            .extension(&ext_path_str)
+            .arg(format!("--disable-extensions-except={ext_path_str}"))
+            .arg("--disable-background-timer-throttling")
+            .arg("--disable-backgrounding-occluded-windows")
+            .arg("--disable-renderer-backgrounding")
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check");
+
+        builder = match opts.window_mode {
+            WindowMode::Headed => builder.with_head().window_size(1000, 720),
+            WindowMode::HeadlessNew => builder.new_headless_mode().window_size(1000, 720),
+            WindowMode::Offscreen => builder
+                .with_head()
+                .window_size(1000, 720)
+                .arg("--window-position=-32000,-32000"),
+        };
+
+        let config = builder
+            .build()
+            .map_err(|e| anyhow::anyhow!("Failed to build BrowserConfig: {e}"))?;
+
+        info!(
+            "Launching Chrome for Testing ({:?}) with profile {}...",
+            opts.window_mode,
+            opts.user_data_dir.display()
+        );
+        let (mut browser, mut handler) = Browser::launch(config)
+            .await
+            .context("Failed to launch Chrome for Testing via CDP")?;
+
+        let handler_task = tokio::spawn(async move {
+            while let Some(event) = handler.next().await {
+                if let Err(err) = event {
+                    warn!("CDP handler stream warning: {err}");
+                }
+            }
+        });
+
+        // Give Chrome a moment to register the unpacked extension service worker / targets
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        let extension_id = discover_line_extension_id(&mut browser, &opts.user_data_dir).await?;
+        let extension_origin = format!("chrome-extension://{extension_id}");
+        info!("Discovered active LINE extension origin: {extension_origin}");
+
+        Ok(Self {
+            browser,
+            handler_task,
+            extension_origin,
+        })
+    }
+
+    /// Open (or reuse) the LINE extension's main UI page (`index.html`).
+    pub async fn open_line_page(&self) -> Result<Page> {
+        let index_url = format!("{}/index.html", self.extension_origin);
+
+        if let Ok(pages) = self.browser.pages().await {
+            for page in pages {
+                if let Ok(Some(url)) = page.url().await {
+                    if url.starts_with(&self.extension_origin) {
+                        info!("Reusing existing LINE extension tab: {url}");
+                        return Ok(page);
+                    }
+                }
+            }
+        }
+
+        info!("Opening LINE extension UI at {index_url} ...");
+        let page = self
+            .browser
+            .new_page(&index_url)
+            .await
+            .with_context(|| format!("Failed to navigate to {index_url}"))?;
+
+        // Wait up to 8s for LINE's React + LTSM sandbox to finish initializing and render UI
+        for _ in 0..16 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if let Ok(eval) = page
+                .evaluate("document.querySelectorAll('img, canvas, input, button').length")
+                .await
+                && let Ok(count) = eval.into_value::<u64>()
+                && count > 0
+            {
+                // Give QR image / styles an extra moment to paint
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                break;
+            }
+        }
+
+        // Mark `isOpenedBefore: true` in chrome.storage.local so that if the user ever clicks
+        // the LINE extension icon on the toolbar, `background.js` won't treat it as a legacy
+        // migration and wipe IndexedDB / storage.
+        let _ = page
+            .evaluate(
+                "if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) { chrome.storage.local.set({ isOpenedBefore: true }); }",
+            )
+            .await;
+
+        Ok(page)
+    }
+
+    /// Capture a PNG screenshot of the LINE extension page (useful for QR code verification in M0).
+    pub async fn save_screenshot(&self, page: &Page, out_path: &Path) -> Result<()> {
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let png_bytes = page
+            .screenshot(
+                chromiumoxide::page::ScreenshotParams::builder()
+                    .full_page(true)
+                    .build(),
+            )
+            .await
+            .context("Failed to take CDP screenshot of LINE extension page")?;
+        fs::write(out_path, png_bytes)?;
+        info!("Saved page screenshot to {}", out_path.display());
+        Ok(())
+    }
+
+    /// Inspect the extension runtime state: IndexedDB databases/objectStores, localStorage keys,
+    /// and top-level DOM structure (QR code presence, login form, or chat list / message nodes).
+    pub async fn probe_runtime(&self, page: &Page) -> Result<ExtensionProbeReport> {
+        let js = r#"
+        (async () => {
+            const idbInfo = [];
+            if (window.indexedDB && typeof indexedDB.databases === 'function') {
+                try {
+                    const dbs = await indexedDB.databases();
+                    for (const dbMeta of dbs) {
+                        const entry = { name: dbMeta.name, version: dbMeta.version, stores: [] };
+                        try {
+                            const openReq = indexedDB.open(dbMeta.name);
+                            const db = await new Promise((resolve, reject) => {
+                                openReq.onsuccess = () => resolve(openReq.result);
+                                openReq.onerror = () => reject(openReq.error);
+                            });
+                            entry.stores = Array.from(db.objectStoreNames);
+                            db.close();
+                        } catch (e) {
+                            entry.error = String(e);
+                        }
+                        idbInfo.push(entry);
+                    }
+                } catch (e) {
+                    idbInfo.push({ error: String(e) });
+                }
+            }
+
+            const lsKeys = [];
+            try {
+                for (let i = 0; i < localStorage.length; i++) {
+                    lsKeys.push(localStorage.key(i));
+                }
+            } catch (_) {}
+
+            // Look for QR images / canvases, inputs, and data-* attributes to aid M0 selector mapping
+            const imgs = Array.from(document.querySelectorAll('img, canvas')).map(el => ({
+                tag: el.tagName.toLowerCase(),
+                width: el.width || el.clientWidth,
+                height: el.height || el.clientHeight,
+                alt: el.getAttribute('alt'),
+                className: el.className,
+                srcPrefix: el.src ? el.src.slice(0, 48) : null,
+            }));
+
+            const dataAttrs = new Set();
+            document.querySelectorAll('*').forEach(el => {
+                for (const attr of el.attributes) {
+                    if (attr.name.startsWith('data-')) {
+                        dataAttrs.add(attr.name);
+                    }
+                }
+            });
+
+            return {
+                current_url: location.href,
+                title: document.title,
+                indexed_db_databases: idbInfo,
+                local_storage_keys: lsKeys,
+                dom_summary: {
+                    body_classes: document.body ? document.body.className : '',
+                    element_count: document.querySelectorAll('*').length,
+                    iframe_count: document.querySelectorAll('iframe').length,
+                    visual_media: imgs.slice(0, 20),
+                    data_attributes: Array.from(dataAttrs).slice(0, 50),
+                    text_preview: document.body ? document.body.innerText.slice(0, 400) : '',
+                }
+            };
+        })()
+        "#;
+
+        let eval = page
+            .evaluate(js)
+            .await
+            .context("Failed to evaluate M0 runtime probe script on extension page")?;
+        let raw: Value = eval
+            .into_value()
+            .context("Failed to deserialize M0 probe result")?;
+
+        Ok(ExtensionProbeReport {
+            extension_origin: self.extension_origin.clone(),
+            current_url: raw["current_url"].as_str().unwrap_or_default().to_string(),
+            title: raw["title"].as_str().unwrap_or_default().to_string(),
+            indexed_db_databases: raw["indexed_db_databases"].clone(),
+            local_storage_keys: serde_json::from_value(raw["local_storage_keys"].clone())
+                .unwrap_or_default(),
+            dom_summary: raw["dom_summary"].clone(),
+        })
+    }
+
+    /// Dump sanitized DOM structure (tag names, classes, roles, data-* attributes, text lengths,
+    /// without leaking actual personal message strings) for building selector rule packs.
+    pub async fn dump_sanitized_dom(&self, page: &Page) -> Result<Value> {
+        let js = r#"
+        (() => {
+            function walk(node, depth) {
+                if (depth > 14 || !node || node.nodeType !== 1) return null;
+                const attrs = {};
+                for (const a of node.attributes) {
+                    if (a.name === 'class' || a.name === 'role' || a.name.startsWith('data-') || a.name.startsWith('aria-')) {
+                        attrs[a.name] = a.name === 'aria-label' ? `<len:${a.value.length}>` : a.value;
+                    }
+                }
+                const directTextLen = Array.from(node.childNodes)
+                    .filter(n => n.nodeType === 3)
+                    .map(n => n.textContent.trim())
+                    .join('').length;
+
+                const children = [];
+                for (const child of node.children) {
+                    const c = walk(child, depth + 1);
+                    if (c) children.push(c);
+                    if (children.length >= 60) break;
+                }
+                return {
+                    tag: node.tagName.toLowerCase(),
+                    attrs,
+                    text_len: directTextLen,
+                    children,
+                };
+            }
+            return walk(document.body, 0);
+        })()
+        "#;
+
+        let eval = page.evaluate(js).await?;
+        let val: Value = eval.into_value()?;
+        Ok(val)
+    }
+
+    pub async fn close(mut self) -> Result<()> {
+        let _ = self.browser.close().await;
+        self.handler_task.abort();
+        Ok(())
+    }
+}
+
+/// Discover the runtime extension ID assigned by Chromium to the unpacked LINE extension.
+/// If `manifest.json` contains a `key` field (which CRX packages from Chrome Web Store normally do),
+/// Chromium deterministically assigns `ophjlpahpchlmihnnnihgmmeilfjmjjc`. Otherwise, we inspect
+/// Chrome's `Preferences` file in `user_data_dir/Default/Preferences` or open targets.
+async fn discover_line_extension_id(browser: &mut Browser, user_data_dir: &Path) -> Result<String> {
+    // 1. Poll CDP targets (`Target.getTargets`) for the extension's MV3 service_worker
+    //    (`chrome-extension://<id>/background.js`) or any `chrome-extension://` page.
+    for _ in 0..10 {
+        if let Ok(targets) = browser.fetch_targets().await {
+            for target in targets {
+                if let Some(rest) = target.url.strip_prefix("chrome-extension://") {
+                    if let Some(id) = rest.split('/').next() {
+                        if id.len() == 32 {
+                            return Ok(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+
+    // 2. Fallback: Check Default/Preferences in user-data-dir for unpacked extension registration
+    let prefs_path = user_data_dir.join("Default").join("Preferences");
+    for _ in 0..6 {
+        if prefs_path.exists() {
+            if let Ok(raw) = fs::read_to_string(&prefs_path) {
+                if let Ok(json) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(settings) = json
+                        .pointer("/extensions/settings")
+                        .and_then(|v| v.as_object())
+                    {
+                        for (ext_id, meta) in settings {
+                            let path_str = meta
+                                .get("path")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            let name_str = meta
+                                .pointer("/manifest/name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            if path_str.contains("extensions/line")
+                                || name_str.eq_ignore_ascii_case("LINE")
+                                || ext_id == crate::crx::LINE_EXTENSION_ID
+                            {
+                                return Ok(ext_id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    // 3. Default to official Web Store ID (valid whenever manifest.json preserves `key`)
+    Ok(crate::crx::LINE_EXTENSION_ID.to_string())
+}

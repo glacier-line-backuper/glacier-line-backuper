@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/glb-model",
+    "crates/glb-dedup",
+    "crates/glb-collector-txt",
+    "crates/glb-collector-chrome",
+    "crates/glb-store",
+    "crates/glb-api",
+    "crates/glb-server",
+    "crates/glb-poc",
+    "apps/desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR AGPL-3.0-only"
+
+[workspace.dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+chromiumoxide = { version = "0.9", default-features = false }
+clap = { version = "4.5", features = ["derive"] }
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1.43", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+glb-model = { path = "crates/glb-model" }
+glb-dedup = { path = "crates/glb-dedup" }
+glb-collector-txt = { path = "crates/glb-collector-txt" }
+glb-collector-chrome = { path = "crates/glb-collector-chrome" }
+glb-store = { path = "crates/glb-store" }
+glb-api = { path = "crates/glb-api" }
