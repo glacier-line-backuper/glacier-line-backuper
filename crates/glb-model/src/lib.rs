@@ -227,3 +227,70 @@ pub struct ImportResult {
     pub appended_count: usize,
     pub duplicate_count: usize,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectorPhase {
+    Stopped,
+    Provisioning,
+    WaitingForQr,
+    WaitingForPin,
+    LoggedIn,
+    Syncing,
+    SessionExpired,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectorConfig {
+    pub agreed_terms: bool,
+    pub schedule_enabled: bool,
+    pub interval_minutes: u32,
+    pub select_all_chats: bool,
+    pub selected_chat_titles: Vec<String>,
+    pub excluded_chat_titles: Vec<String>,
+    pub self_display_name: Option<String>,
+}
+
+impl Default for CollectorConfig {
+    fn default() -> Self {
+        Self {
+            agreed_terms: false,
+            schedule_enabled: true,
+            interval_minutes: 30,
+            select_all_chats: true,
+            selected_chat_titles: Vec::new(),
+            excluded_chat_titles: Vec::new(),
+            self_display_name: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteChatEntry {
+    pub title: String,
+    pub preview: String,
+    pub date_label: String,
+    pub unread_count: u32,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncSummary {
+    pub finished_at: DateTime<FixedOffset>,
+    pub chats_synced: usize,
+    pub messages_appended: usize,
+    pub images_saved: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectorStatus {
+    pub phase: CollectorPhase,
+    pub qr_data_url: Option<String>,
+    pub pin_code: Option<String>,
+    pub account_name: Option<String>,
+    pub current_sync_chat: Option<String>,
+    pub last_sync: Option<SyncSummary>,
+    pub error_message: Option<String>,
+    pub config: CollectorConfig,
+}

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use glb_api::{ApiConfig, spawn_server};
+use glb_collector_chrome::CollectorManager;
 use glb_model::Edition;
 use glb_store::BackupStore;
 use rand::Rng;
@@ -36,11 +37,12 @@ fn main() {
                 .unwrap_or_else(|_| PathBuf::from("."))
                 .join("GLB");
 
-            let index_path = app
+            let app_data_dir = app
                 .path()
                 .app_local_data_dir()
-                .unwrap_or_else(|_| PathBuf::from(".glb-index"))
-                .join("index.db");
+                .unwrap_or_else(|_| PathBuf::from(".glb-index"));
+            let index_path = app_data_dir.join("index.db");
+            let collector_dir = app_data_dir.join("collector");
 
             info!("Opening BackupStore at {}", backup_dir.display());
             let store = Arc::new(BackupStore::open(
@@ -52,18 +54,22 @@ fn main() {
             let token = generate_session_token();
             let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
             let token_for_api = token.clone();
+            let store_for_api = Arc::clone(&store);
 
-            let bound_addr = tauri::async_runtime::block_on(async move {
-                spawn_server(
+            let (bound_addr, collector_for_exit) = tauri::async_runtime::block_on(async move {
+                let collector = CollectorManager::new(collector_dir, Arc::clone(&store_for_api));
+                let addr = spawn_server(
                     bind_addr,
                     ApiConfig {
-                        store,
+                        store: store_for_api,
+                        collector: Arc::clone(&collector),
                         session_token: Some(token_for_api),
                         loopback_host_guard: true,
                         static_web_dir: None,
                     },
                 )
-                .await
+                .await?;
+                Ok::<_, anyhow::Error>((addr, collector))
             })?;
 
             let bootstrap_payload = serde_json::json!({
@@ -89,14 +95,21 @@ fn main() {
             });
 
             // Build system tray / menu bar icon
+            let sync_item = MenuItem::with_id(app, "sync", "立即備份", true, None::<&str>)?;
             let open_item = MenuItem::with_id(app, "open", "開啟 Glacier", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "結束 Glacier", true, None::<&str>)?;
-            let tray_menu = Menu::with_items(app, &[&open_item, &quit_item])?;
+            let tray_menu = Menu::with_items(app, &[&sync_item, &open_item, &quit_item])?;
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&tray_menu)
                 .tooltip("Glacier for LINE")
-                .on_menu_event(|app_handle, event| match event.id.as_ref() {
+                .on_menu_event(move |app_handle, event| match event.id.as_ref() {
+                    "sync" => {
+                        let c = Arc::clone(&collector_for_exit);
+                        tauri::async_runtime::spawn(async move {
+                            let _ = c.run_sync_now().await;
+                        });
+                    }
                     "open" => {
                         if let Some(w) = app_handle.get_webview_window("main") {
                             let _ = w.show();
@@ -104,6 +117,10 @@ fn main() {
                         }
                     }
                     "quit" => {
+                        let c = Arc::clone(&collector_for_exit);
+                        tauri::async_runtime::block_on(async move {
+                            let _ = c.logout_and_stop().await;
+                        });
                         app_handle.exit(0);
                     }
                     _ => {}

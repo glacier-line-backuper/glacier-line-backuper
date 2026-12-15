@@ -8,6 +8,7 @@ import {
   LayoutDashboard,
   MessageSquare,
   Paperclip,
+  QrCode,
   RefreshCw,
   Search,
   Settings,
@@ -21,15 +22,18 @@ import {
   Capabilities,
   ChatInfo,
   ChatSummary,
+  CollectorConfig,
+  CollectorStatus,
   ImportResult,
   MediaItem,
   MessageRecord,
+  RemoteChatEntry,
   SearchHit,
   SystemStatus,
 } from './api';
 import { Locale, messages as i18n } from './i18n';
 
-type Tab = 'overview' | 'chats' | 'media' | 'search' | 'import' | 'settings';
+type Tab = 'overview' | 'auto' | 'chats' | 'media' | 'search' | 'import' | 'settings';
 
 const LS_DEFAULT_SELF = 'glb.defaultSelfName';
 const LS_CHAT_SELF_MAP = 'glb.chatSelfMap';
@@ -86,6 +90,13 @@ export function App() {
   const [searchType, setSearchType] = useState('');
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
   const [searchedOnce, setSearchedOnce] = useState(false);
+
+  // M2 Collector state
+  const [collector, setCollector] = useState<CollectorStatus | null>(null);
+  const [remoteChats, setRemoteChats] = useState<RemoteChatEntry[]>([]);
+  const [loadingRemoteChats, setLoadingRemoteChats] = useState(false);
+  const prevSyncAtRef = useRef<string | null>(null);
+  const prevPhaseRef = useRef<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mediaInputRef = useRef<HTMLInputElement | null>(null);
@@ -148,6 +159,94 @@ export function App() {
   useEffect(() => {
     void refreshCoreData();
   }, [refreshCoreData]);
+
+  // Poll Collector status (fast 1.5s during login/sync, gentle 10s when idle)
+  useEffect(() => {
+    let cancelled = false;
+    let timer: number | undefined;
+
+    const poll = async () => {
+      try {
+        const st = await api.getCollectorStatus();
+        if (cancelled) return;
+        setCollector(st);
+
+        if (st.account_name && !localStorage.getItem(LS_DEFAULT_SELF)) {
+          saveDefaultSelf(st.account_name);
+        }
+
+        // When transitioning into logged_in, load remote chats automatically
+        if (prevPhaseRef.current !== 'logged_in' && st.phase === 'logged_in') {
+          const list = await api.listCollectorChats(false);
+          if (!cancelled) setRemoteChats(list);
+        }
+        prevPhaseRef.current = st.phase;
+
+        // When a backup sync completes, refresh backed-up chats & stats
+        const finishedAt = st.last_sync?.finished_at ?? null;
+        if (finishedAt && finishedAt !== prevSyncAtRef.current) {
+          prevSyncAtRef.current = finishedAt;
+          void refreshCoreData();
+        }
+
+        const fast =
+          st.phase === 'provisioning' ||
+          st.phase === 'waiting_for_qr' ||
+          st.phase === 'waiting_for_pin' ||
+          st.phase === 'syncing';
+        timer = window.setTimeout(poll, fast ? 1500 : 10000);
+      } catch {
+        timer = window.setTimeout(poll, 8000);
+      }
+    };
+
+    void poll();
+    return () => {
+      cancelled = true;
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [refreshCoreData]);
+
+  const updateCollectorCfg = async (patch: Partial<CollectorConfig>) => {
+    if (!collector) return;
+    const merged: CollectorConfig = { ...collector.config, ...patch };
+    try {
+      const saved = await api.saveCollectorConfig(merged);
+      setCollector((prev) => (prev ? { ...prev, config: saved } : prev));
+      const updatedList = await api.listCollectorChats(false);
+      setRemoteChats(updatedList);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleToggleRemoteChat = async (title: string, checked: boolean) => {
+    if (!collector) return;
+    const cfg = collector.config;
+    if (cfg.select_all_chats) {
+      const excluded = new Set(cfg.excluded_chat_titles);
+      if (checked) excluded.delete(title);
+      else excluded.add(title);
+      await updateCollectorCfg({ excluded_chat_titles: Array.from(excluded) });
+    } else {
+      const selected = new Set(cfg.selected_chat_titles);
+      if (checked) selected.add(title);
+      else selected.delete(title);
+      await updateCollectorCfg({ selected_chat_titles: Array.from(selected) });
+    }
+  };
+
+  const handleRefreshRemoteChats = async () => {
+    setLoadingRemoteChats(true);
+    try {
+      const list = await api.listCollectorChats(true);
+      setRemoteChats(list);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingRemoteChats(false);
+    }
+  };
 
   const loadChatConversation = useCallback(
     async (chatId: string, aroundSeq?: number) => {
@@ -426,6 +525,25 @@ export function App() {
           {t.navOverview}
         </button>
         <button
+          className={`nav-btn ${tab === 'auto' ? 'active' : ''}`}
+          onClick={() => setTab('auto')}
+        >
+          <QrCode size={17} />
+          {t.navAutoBackup}
+          {collector?.phase === 'logged_in' && (
+            <span className="status-dot online" title="Connected" />
+          )}
+          {(collector?.phase === 'syncing' ||
+            collector?.phase === 'provisioning' ||
+            collector?.phase === 'waiting_for_qr' ||
+            collector?.phase === 'waiting_for_pin') && (
+            <span className="status-dot busy" title={collector.phase} />
+          )}
+          {collector?.phase === 'session_expired' && (
+            <span className="status-dot warn" title="Session expired" />
+          )}
+        </button>
+        <button
           className={`nav-btn ${tab === 'chats' ? 'active' : ''}`}
           onClick={() => {
             setHighlightSeq(null);
@@ -518,7 +636,427 @@ export function App() {
                 <div className="stat-path">{status?.backup_dir ?? '...'}</div>
               </div>
             </div>
+
+            {/* M2 Auto-Backup quick status banner */}
+            <div
+              className="card"
+              style={{
+                marginBottom: 20,
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+              }}
+            >
+              <div>
+                <div style={{ fontWeight: 700, fontSize: 15, marginBottom: 4 }}>
+                  {t.autoTitle}
+                </div>
+                <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+                  {collector?.phase === 'logged_in'
+                    ? `${t.connectedAs}：${collector.account_name ?? 'LINE'}${
+                        collector.last_sync
+                          ? ` · ${t.lastSyncLabel} ${formatTimestamp(
+                              collector.last_sync.finished_at
+                            )} (+${collector.last_sync.messages_appended})`
+                          : ''
+                      }`
+                    : collector?.phase === 'syncing'
+                    ? `${t.syncingMsg} ${collector.current_sync_chat ?? '...'}`
+                    : collector?.phase === 'session_expired'
+                    ? t.sessionExpiredMsg
+                    : t.autoDesc}
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                {collector?.phase === 'logged_in' && (
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => void api.triggerCollectorSync().then(setCollector)}
+                  >
+                    <RefreshCw size={14} />
+                    {t.syncNowBtn}
+                  </button>
+                )}
+                <button className="btn" onClick={() => setTab('auto')}>
+                  {t.navAutoBackup} →
+                </button>
+              </div>
+            </div>
+
             {renderImportWidget()}
+          </div>
+        )}
+
+        {tab === 'auto' && (
+          <div className="page-wrap">
+            <h1 className="page-title">{t.autoTitle}</h1>
+
+            {collector?.error_message && (
+              <div
+                className="card"
+                style={{
+                  marginBottom: 16,
+                  borderColor: '#f59e0b',
+                  background: 'rgba(245, 158, 11, 0.1)',
+                  fontSize: 13,
+                }}
+              >
+                {collector.error_message}
+              </div>
+            )}
+
+            {/* Not logged in / Login flow */}
+            {(!collector ||
+              collector.phase === 'stopped' ||
+              collector.phase === 'session_expired' ||
+              collector.phase === 'error' ||
+              collector.phase === 'provisioning' ||
+              collector.phase === 'waiting_for_qr' ||
+              collector.phase === 'waiting_for_pin') && (
+              <div className="card" style={{ marginBottom: 18 }}>
+                <p style={{ marginTop: 0, fontSize: 14, color: 'var(--text-muted)' }}>
+                  {t.autoDesc}
+                </p>
+
+                {(collector?.phase === 'stopped' ||
+                  collector?.phase === 'session_expired' ||
+                  collector?.phase === 'error') && (
+                  <>
+                    <label
+                      style={{
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        gap: 10,
+                        fontSize: 13,
+                        padding: '12px 14px',
+                        borderRadius: 10,
+                        background: 'var(--bg-hover)',
+                        marginBottom: 16,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={collector.config.agreed_terms}
+                        onChange={(e) =>
+                          void updateCollectorCfg({ agreed_terms: e.target.checked })
+                        }
+                        style={{ marginTop: 3 }}
+                      />
+                      <span>{t.termsNotice}</span>
+                    </label>
+
+                    <button
+                      className="btn btn-primary"
+                      disabled={!collector.config.agreed_terms}
+                      style={{
+                        opacity: collector.config.agreed_terms ? 1 : 0.5,
+                      }}
+                      onClick={() =>
+                        void api.startCollectorLogin().then(setCollector)
+                      }
+                    >
+                      <QrCode size={16} />
+                      {t.startQrBtn}
+                    </button>
+                  </>
+                )}
+
+                {collector?.phase === 'provisioning' && (
+                  <div style={{ padding: '20px 0', fontSize: 14, fontWeight: 600 }}>
+                    {t.provisioningMsg}
+                  </div>
+                )}
+
+                {collector?.phase === 'waiting_for_qr' && (
+                  <div style={{ textAlign: 'center', padding: '12px 0' }}>
+                    <h3 style={{ marginTop: 0 }}>{t.scanQrTitle}</h3>
+                    {collector.qr_data_url ? (
+                      <div className="qr-box">
+                        <img src={collector.qr_data_url} alt="LINE Login QR" />
+                      </div>
+                    ) : (
+                      <div style={{ padding: 24 }}>{t.provisioningMsg}</div>
+                    )}
+                    <p
+                      style={{
+                        fontSize: 13,
+                        color: 'var(--text-muted)',
+                        maxWidth: 460,
+                        margin: '14px auto',
+                      }}
+                    >
+                      {t.scanQrHint}
+                    </p>
+                    <button
+                      className="btn"
+                      onClick={() =>
+                        void api.stopCollectorLogout().then(setCollector)
+                      }
+                    >
+                      {t.cancelLoginBtn}
+                    </button>
+                  </div>
+                )}
+
+                {collector?.phase === 'waiting_for_pin' && (
+                  <div style={{ textAlign: 'center', padding: '20px 0' }}>
+                    <h3 style={{ marginTop: 0 }}>{t.pinTitle}</h3>
+                    <div className="pin-display">{collector.pin_code}</div>
+                    <div style={{ marginTop: 18 }}>
+                      <button
+                        className="btn"
+                        onClick={() =>
+                          void api.stopCollectorLogout().then(setCollector)
+                        }
+                      >
+                        {t.cancelLoginBtn}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Logged in / Syncing dashboard */}
+            {(collector?.phase === 'logged_in' || collector?.phase === 'syncing') && (
+              <>
+                <div
+                  className="card"
+                  style={{
+                    marginBottom: 16,
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 12,
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+                      {t.connectedAs}
+                    </div>
+                    <div style={{ fontSize: 18, fontWeight: 700 }}>
+                      🟢 {collector.account_name ?? 'LINE'}
+                    </div>
+                    {collector.phase === 'syncing' && (
+                      <div
+                        style={{
+                          fontSize: 13,
+                          color: 'var(--accent)',
+                          marginTop: 4,
+                          fontWeight: 600,
+                        }}
+                      >
+                        {t.syncingMsg} {collector.current_sync_chat ?? '...'}
+                      </div>
+                    )}
+                    {collector.last_sync && collector.phase !== 'syncing' && (
+                      <div
+                        style={{
+                          fontSize: 12,
+                          color: 'var(--text-muted)',
+                          marginTop: 4,
+                        }}
+                      >
+                        {t.lastSyncLabel}：{formatTimestamp(collector.last_sync.finished_at)}（
+                        {collector.last_sync.chats_synced} chats · +
+                        {collector.last_sync.messages_appended} msgs · +
+                        {collector.last_sync.images_saved} imgs）
+                      </div>
+                    )}
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      className="btn btn-primary"
+                      disabled={collector.phase === 'syncing'}
+                      onClick={() =>
+                        void api.triggerCollectorSync().then(setCollector)
+                      }
+                    >
+                      <RefreshCw size={15} />
+                      {t.syncNowBtn}
+                    </button>
+                    <button
+                      className="btn"
+                      disabled={collector.phase === 'syncing'}
+                      onClick={() =>
+                        void api.stopCollectorLogout().then(setCollector)
+                      }
+                    >
+                      {t.logoutBtn}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Schedule settings */}
+                <div className="card" style={{ marginBottom: 16 }}>
+                  <h3 style={{ marginTop: 0, marginBottom: 12 }}>
+                    {t.scheduleTitle}
+                  </h3>
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      gap: 16,
+                    }}
+                  >
+                    <label
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        fontSize: 14,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={collector.config.schedule_enabled}
+                        onChange={(e) =>
+                          void updateCollectorCfg({
+                            schedule_enabled: e.target.checked,
+                          })
+                        }
+                      />
+                      <span>{t.scheduleEnable}</span>
+                    </label>
+
+                    <select
+                      className="select"
+                      value={collector.config.interval_minutes}
+                      onChange={(e) =>
+                        void updateCollectorCfg({
+                          interval_minutes: Number(e.target.value),
+                        })
+                      }
+                    >
+                      <option value={15}>{t.interval15}</option>
+                      <option value={30}>{t.interval30}</option>
+                      <option value={60}>{t.interval60}</option>
+                    </select>
+                  </div>
+                </div>
+
+                {/* Remote Chat Room Selector */}
+                <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
+                  <div
+                    style={{
+                      padding: '16px 20px',
+                      borderBottom: '1px solid var(--border)',
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 12,
+                    }}
+                  >
+                    <div>
+                      <h3 style={{ margin: 0 }}>{t.remoteChatsTitle}</h3>
+                      <label
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 7,
+                          fontSize: 13,
+                          color: 'var(--text-muted)',
+                          marginTop: 6,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={collector.config.select_all_chats}
+                          onChange={(e) =>
+                            void updateCollectorCfg({
+                              select_all_chats: e.target.checked,
+                              excluded_chat_titles: [],
+                              selected_chat_titles: e.target.checked
+                                ? []
+                                : remoteChats.map((c) => c.title),
+                            })
+                          }
+                        />
+                        <span>{t.selectAllChats}</span>
+                      </label>
+                    </div>
+
+                    <button
+                      className="btn"
+                      disabled={loadingRemoteChats || collector.phase === 'syncing'}
+                      onClick={() => void handleRefreshRemoteChats()}
+                    >
+                      <RefreshCw size={14} />
+                      {t.refreshRemoteChats}
+                    </button>
+                  </div>
+
+                  <div>
+                    {remoteChats.map((rc) => (
+                      <label key={rc.title} className="remote-chat-row">
+                        <input
+                          type="checkbox"
+                          checked={rc.selected}
+                          onChange={(e) =>
+                            void handleToggleRemoteChat(rc.title, e.target.checked)
+                          }
+                        />
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div
+                            style={{
+                              fontWeight: 600,
+                              fontSize: 14,
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 8,
+                            }}
+                          >
+                            <span>{rc.title}</span>
+                            {rc.unread_count > 0 && (
+                              <span
+                                style={{
+                                  fontSize: 11,
+                                  padding: '1px 7px',
+                                  borderRadius: 999,
+                                  background: 'var(--accent-line)',
+                                  color: '#ffffff',
+                                }}
+                              >
+                                {rc.unread_count}
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 12,
+                              color: 'var(--text-muted)',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {rc.preview}
+                          </div>
+                        </div>
+                        <span
+                          style={{
+                            fontSize: 12,
+                            color: 'var(--text-muted)',
+                            flexShrink: 0,
+                          }}
+                        >
+                          {rc.date_label}
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
           </div>
         )}
 

@@ -1,6 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
 use glb_api::{ApiConfig, run_server};
+use glb_collector_chrome::CollectorManager;
 use glb_model::Edition;
 use glb_store::BackupStore;
 use std::net::SocketAddr;
@@ -25,6 +26,10 @@ struct Cli {
     /// Built frontend assets directory
     #[arg(long, default_value = "./web/dist")]
     web_dir: PathBuf,
+
+    /// Collector runtime & profile directory
+    #[arg(long, default_value = "./.glb-index/collector")]
+    collector_dir: PathBuf,
 }
 
 #[tokio::main]
@@ -42,11 +47,13 @@ async fn main() -> Result<()> {
         cli.index_path,
         Edition::Server,
     )?);
+    let collector = CollectorManager::new(cli.collector_dir, Arc::clone(&store));
 
     run_server(
         cli.bind,
         ApiConfig {
             store,
+            collector,
             session_token: None,
             loopback_host_guard: cli.bind.ip().is_loopback(),
             static_web_dir: Some(cli.web_dir),

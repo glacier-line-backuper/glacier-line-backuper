@@ -109,6 +109,52 @@ export interface ImportResult {
   duplicate_count: number;
 }
 
+export type CollectorPhase =
+  | 'stopped'
+  | 'provisioning'
+  | 'waiting_for_qr'
+  | 'waiting_for_pin'
+  | 'logged_in'
+  | 'syncing'
+  | 'session_expired'
+  | 'error';
+
+export interface CollectorConfig {
+  agreed_terms: boolean;
+  schedule_enabled: boolean;
+  interval_minutes: number;
+  select_all_chats: boolean;
+  selected_chat_titles: string[];
+  excluded_chat_titles: string[];
+  self_display_name: string | null;
+}
+
+export interface RemoteChatEntry {
+  title: string;
+  preview: string;
+  date_label: string;
+  unread_count: number;
+  selected: boolean;
+}
+
+export interface SyncSummary {
+  finished_at: string;
+  chats_synced: number;
+  messages_appended: number;
+  images_saved: number;
+}
+
+export interface CollectorStatus {
+  phase: CollectorPhase;
+  qr_data_url: string | null;
+  pin_code: string | null;
+  account_name: string | null;
+  current_sync_chat: string | null;
+  last_sync: SyncSummary | null;
+  error_message: string | null;
+  config: CollectorConfig;
+}
+
 function getConfig(): GlbBootstrap {
   return window.__GLB_BOOTSTRAP__ ?? { apiBaseUrl: '' };
 }
@@ -236,4 +282,20 @@ export const api = {
       { method: 'POST' }
     ),
   getDiagnostics: () => apiFetch<Record<string, unknown>>('/api/diagnostics'),
+  getCollectorStatus: () => apiFetch<CollectorStatus>('/api/collector/status'),
+  startCollectorLogin: () =>
+    apiFetch<CollectorStatus>('/api/collector/login', { method: 'POST' }),
+  stopCollectorLogout: () =>
+    apiFetch<CollectorStatus>('/api/collector/logout', { method: 'POST' }),
+  listCollectorChats: (refresh = false) =>
+    apiFetch<RemoteChatEntry[]>(
+      `/api/collector/chats${refresh ? '?refresh=true' : ''}`
+    ),
+  saveCollectorConfig: (cfg: CollectorConfig) =>
+    apiFetch<CollectorConfig>('/api/collector/config', {
+      method: 'POST',
+      body: JSON.stringify(cfg),
+    }),
+  triggerCollectorSync: () =>
+    apiFetch<CollectorStatus>('/api/collector/sync', { method: 'POST' }),
 };

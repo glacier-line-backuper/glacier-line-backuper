@@ -313,6 +313,34 @@ impl LineBrowserSession {
         Ok(val)
     }
 
+    /// Close any open `chrome-extension://` UI tabs while keeping at least one `about:blank` tab
+    /// alive so the background `--headless=new` browser preserves the `lct` session cookie with ~0% CPU.
+    pub async fn park_idle(&self) -> Result<()> {
+        let mut has_blank = false;
+        if let Ok(pages) = self.browser.pages().await {
+            for page in pages {
+                if let Ok(Some(url)) = page.url().await {
+                    if url == "about:blank" || url.starts_with("chrome://newtab") {
+                        has_blank = true;
+                    }
+                }
+            }
+        }
+        if !has_blank {
+            let _ = self.browser.new_page("about:blank").await;
+        }
+        if let Ok(pages) = self.browser.pages().await {
+            for page in pages {
+                if let Ok(Some(url)) = page.url().await
+                    && url.starts_with(&self.extension_origin)
+                {
+                    let _ = page.close().await;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn close(mut self) -> Result<()> {
         let _ = self.browser.close().await;
         self.handler_task.abort();

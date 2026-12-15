@@ -18,6 +18,7 @@ custom-protocol = ["tauri/custom-protocol"]
 [dependencies]
 anyhow.workspace = true
 glb-api.workspace = true
+glb-collector-chrome.workspace = true
 glb-model.workspace = true
 glb-store.workspace = true
 rand = "0.9"

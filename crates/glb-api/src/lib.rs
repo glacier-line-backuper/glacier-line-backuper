@@ -15,10 +15,11 @@ use axum::{
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use glb_collector_chrome::CollectorManager;
 use glb_collector_txt::{ParseOptions, parse_line_txt};
 use glb_model::{
-    Capabilities, ChatInfo, ChatSummary, Edition, ImportResult, MediaItem, MessageRecord,
-    SearchHit, SystemStatus,
+    Capabilities, ChatInfo, ChatSummary, CollectorConfig, CollectorStatus, Edition, ImportResult,
+    MediaItem, MessageRecord, RemoteChatEntry, SearchHit, SystemStatus,
 };
 use glb_store::{BackupStore, guess_mime_from_filename};
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,7 @@ use tracing::info;
 
 pub struct ApiConfig {
     pub store: Arc<BackupStore>,
+    pub collector: Arc<CollectorManager>,
     pub session_token: Option<String>,
     pub loopback_host_guard: bool,
     pub static_web_dir: Option<PathBuf>,
@@ -40,6 +42,7 @@ pub struct ApiConfig {
 #[derive(Clone)]
 struct AppState {
     store: Arc<BackupStore>,
+    collector: Arc<CollectorManager>,
     session_token: Option<String>,
     loopback_host_guard: bool,
 }
@@ -62,6 +65,11 @@ pub struct SearchQuery {
     pub chat_id: Option<String>,
     pub msg_type: Option<String>,
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RemoteChatsQuery {
+    pub refresh: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,6 +125,7 @@ pub struct DiagnosticBundle {
 pub fn build_router(cfg: ApiConfig) -> Router {
     let state = AppState {
         store: cfg.store,
+        collector: cfg.collector,
         session_token: cfg.session_token,
         loopback_host_guard: cfg.loopback_host_guard,
     };
@@ -153,6 +162,12 @@ pub fn build_router(cfg: ApiConfig) -> Router {
         .route("/search", get(search_messages))
         .route("/index/rebuild", post(rebuild_index))
         .route("/diagnostics", get(get_diagnostics))
+        .route("/collector/status", get(get_collector_status))
+        .route("/collector/login", post(start_collector_login))
+        .route("/collector/logout", post(stop_collector_logout))
+        .route("/collector/chats", get(list_collector_chats))
+        .route("/collector/config", post(save_collector_config))
+        .route("/collector/sync", post(trigger_collector_sync))
         // Allow up to 128 MB `.txt` or media uploads
         .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .route_layer(middleware::from_fn_with_state(
@@ -443,6 +458,48 @@ async fn get_diagnostics(
         line_pc_installed: detect_line_pc_installed(),
         exported_at: chrono::Local::now().fixed_offset().to_rfc3339(),
     }))
+}
+
+async fn get_collector_status(State(state): State<AppState>) -> Json<CollectorStatus> {
+    Json(state.collector.status())
+}
+
+async fn start_collector_login(State(state): State<AppState>) -> Json<CollectorStatus> {
+    state.collector.start_login_flow();
+    Json(state.collector.status())
+}
+
+async fn stop_collector_logout(
+    State(state): State<AppState>,
+) -> Result<Json<CollectorStatus>, ApiError> {
+    state.collector.logout_and_stop().await?;
+    Ok(Json(state.collector.status()))
+}
+
+async fn list_collector_chats(
+    State(state): State<AppState>,
+    Query(q): Query<RemoteChatsQuery>,
+) -> Result<Json<Vec<RemoteChatEntry>>, ApiError> {
+    let refresh = q.refresh.unwrap_or(false);
+    let chats = state.collector.list_remote_chats(refresh).await?;
+    Ok(Json(chats))
+}
+
+async fn save_collector_config(
+    State(state): State<AppState>,
+    Json(cfg): Json<CollectorConfig>,
+) -> Result<Json<CollectorConfig>, ApiError> {
+    Ok(Json(state.collector.update_config(cfg)?))
+}
+
+async fn trigger_collector_sync(State(state): State<AppState>) -> Json<CollectorStatus> {
+    let collector = Arc::clone(&state.collector);
+    tokio::spawn(async move {
+        if let Err(err) = collector.run_sync_now().await {
+            tracing::warn!("Manual collector sync failed: {err:#}");
+        }
+    });
+    Json(state.collector.status())
 }
 
 pub fn detect_line_pc_installed() -> bool {

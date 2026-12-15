@@ -1,0 +1,1095 @@
+//! Resident Background Collector Manager (`CollectorManager`) for M2 Auto-Backup.
+//!
+//! Coordinates:
+//! - Provisioning Chrome for Testing + unpacked LINE extension
+//! - Headless (`--headless=new`) browser lifecycle + `about:blank` idle tab parking
+//! - In-app QR Code & PIN verification polling
+//! - Remote chat list discovery and user selection filtering
+//! - Incremental DOM message + decrypted image capture into `BackupStore`
+//! - Periodic background scheduler
+
+use crate::provision::{ensure_chrome_for_testing, ensure_line_extension};
+use crate::rules::ChromeExtRulePack;
+use crate::session::{LaunchOptions, LineBrowserSession, WindowMode};
+use anyhow::{Context, Result};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use chrono::{Datelike, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
+use chromiumoxide::page::Page;
+use glb_collector_txt::{derive_txt_chat_id, derive_txt_sender_id};
+use glb_model::{
+    ChatInfo, CollectorConfig, CollectorPhase, CollectorStatus, FORMAT_VERSION, MessageRecord,
+    MessageSource, MessageType, RemoteChatEntry, Sender, SyncSummary, TimestampPrecision,
+};
+use glb_store::BackupStore;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::sync::Mutex as AsyncMutex;
+use tracing::{info, warn};
+
+struct SharedState {
+    phase: CollectorPhase,
+    qr_data_url: Option<String>,
+    pin_code: Option<String>,
+    account_name: Option<String>,
+    current_sync_chat: Option<String>,
+    last_sync: Option<SyncSummary>,
+    error_message: Option<String>,
+    config: CollectorConfig,
+    cached_remote_chats: Vec<RawRemoteChat>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawRemoteChat {
+    title: String,
+    preview: String,
+    date_label: String,
+    unread_count: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginProbeResult {
+    kind: String, // "logged_in" | "pin" | "qr" | "loading"
+    qr_data_url: Option<String>,
+    pin_code: Option<String>,
+    refreshed_qr: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExtractedDomRoom {
+    title: String,
+    items: Vec<ExtractedDomItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExtractedDomItem {
+    item_kind: String, // "date" | "system" | "message"
+    date_text: Option<String>,
+    is_self: Option<bool>,
+    sender: Option<String>,
+    time_text: Option<String>,
+    msg_type: Option<String>,
+    text: Option<String>,
+    image_data_url: Option<String>,
+}
+
+pub struct CollectorManager {
+    collector_dir: PathBuf,
+    config_path: PathBuf,
+    rules: ChromeExtRulePack,
+    store: Arc<BackupStore>,
+    state: Arc<RwLock<SharedState>>,
+    session: Arc<AsyncMutex<Option<LineBrowserSession>>>,
+    op_lock: Arc<AsyncMutex<()>>,
+}
+
+impl CollectorManager {
+    pub fn new(collector_dir: PathBuf, store: Arc<BackupStore>) -> Arc<Self> {
+        let _ = fs::create_dir_all(&collector_dir);
+        let config_path = collector_dir.join("collector_config.json");
+        let config = fs::read_to_string(&config_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<CollectorConfig>(&s).ok())
+            .unwrap_or_default();
+
+        let rules_override = collector_dir.join("chrome-ext.json");
+        let rules = ChromeExtRulePack::load_or_builtin(Some(&rules_override))
+            .unwrap_or_else(|_| ChromeExtRulePack::builtin());
+
+        let mgr = Arc::new(Self {
+            collector_dir,
+            config_path,
+            rules,
+            store,
+            state: Arc::new(RwLock::new(SharedState {
+                phase: CollectorPhase::Stopped,
+                qr_data_url: None,
+                pin_code: None,
+                account_name: None,
+                current_sync_chat: None,
+                last_sync: None,
+                error_message: None,
+                config,
+                cached_remote_chats: Vec::new(),
+            })),
+            session: Arc::new(AsyncMutex::new(None)),
+            op_lock: Arc::new(AsyncMutex::new(())),
+        });
+
+        Self::spawn_scheduler(Arc::clone(&mgr));
+        mgr
+    }
+
+    fn spawn_scheduler(mgr: Arc<Self>) {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                tick.tick().await;
+                let (should_run, interval_mins, last_finished) = {
+                    let st = mgr.state.read().unwrap();
+                    let ok = st.phase == CollectorPhase::LoggedIn && st.config.schedule_enabled;
+                    (
+                        ok,
+                        st.config.interval_minutes.max(5),
+                        st.last_sync.as_ref().map(|s| s.finished_at),
+                    )
+                };
+
+                if !should_run {
+                    continue;
+                }
+
+                let due = match last_finished {
+                    None => false, // First sync is triggered explicitly or on user save/sync click
+                    Some(last_ts) => {
+                        let elapsed = Local::now().fixed_offset() - last_ts;
+                        elapsed.num_minutes() >= i64::from(interval_mins)
+                    }
+                };
+
+                if due {
+                    info!("Scheduled incremental LINE backup due (interval={}m)", interval_mins);
+                    if let Err(err) = mgr.run_sync_now().await {
+                        warn!("Scheduled sync error: {err:#}");
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn status(&self) -> CollectorStatus {
+        let st = self.state.read().unwrap();
+        CollectorStatus {
+            phase: st.phase,
+            qr_data_url: st.qr_data_url.clone(),
+            pin_code: st.pin_code.clone(),
+            account_name: st.account_name.clone(),
+            current_sync_chat: st.current_sync_chat.clone(),
+            last_sync: st.last_sync.clone(),
+            error_message: st.error_message.clone(),
+            config: st.config.clone(),
+        }
+    }
+
+    pub fn update_config(&self, next_cfg: CollectorConfig) -> Result<CollectorConfig> {
+        fs::write(&self.config_path, serde_json::to_string_pretty(&next_cfg)?)?;
+        let mut st = self.state.write().unwrap();
+        st.config = next_cfg.clone();
+        Ok(next_cfg)
+    }
+
+    /// Return cached or live remote chat list decorated with user's `selected` state.
+    pub async fn list_remote_chats(&self, refresh: bool) -> Result<Vec<RemoteChatEntry>> {
+        if refresh {
+            let _guard = self.op_lock.lock().await;
+            let sess_guard = self.session.lock().await;
+            if let Some(sess) = sess_guard.as_ref() {
+                let page = sess.open_line_page().await?;
+                if self.check_logged_in(&page).await? {
+                    self.switch_to_chats_tab(&page).await?;
+                    let raw = self.scrape_chat_list(&page).await?;
+                    {
+                        let mut st = self.state.write().unwrap();
+                        st.cached_remote_chats = raw;
+                    }
+                    let _ = sess.park_idle().await;
+                } else {
+                    self.mark_session_expired();
+                    drop(sess_guard);
+                }
+            }
+        }
+
+        let st = self.state.read().unwrap();
+        Ok(st
+            .cached_remote_chats
+            .iter()
+            .map(|c| RemoteChatEntry {
+                title: c.title.clone(),
+                preview: c.preview.clone(),
+                date_label: c.date_label.clone(),
+                unread_count: c.unread_count,
+                selected: is_chat_selected(&st.config, &c.title),
+            })
+            .collect())
+    }
+
+    /// Start background provisioning + headless Chromium + QR login polling.
+    pub fn start_login_flow(self: &Arc<Self>) {
+        {
+            let mut st = self.state.write().unwrap();
+            if matches!(
+                st.phase,
+                CollectorPhase::Provisioning
+                    | CollectorPhase::WaitingForQr
+                    | CollectorPhase::WaitingForPin
+                    | CollectorPhase::Syncing
+            ) {
+                return;
+            }
+            st.phase = CollectorPhase::Provisioning;
+            st.error_message = None;
+            st.qr_data_url = None;
+            st.pin_code = None;
+        }
+
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(err) = mgr.login_worker().await {
+                warn!("Login flow failed: {err:#}");
+                let mut st = mgr.state.write().unwrap();
+                st.phase = CollectorPhase::Error;
+                st.error_message = Some(format!("{err:#}"));
+            }
+        });
+    }
+
+    async fn login_worker(&self) -> Result<()> {
+        let _guard = self.op_lock.lock().await;
+        let runtime_dir = self.collector_dir.join("runtime");
+        let profile_dir = self.collector_dir.join("profile");
+
+        let chrome_bin = ensure_chrome_for_testing(&runtime_dir).await?;
+        let ext_dir = ensure_line_extension(&runtime_dir, false).await?;
+
+        {
+            let mut sess_guard = self.session.lock().await;
+            if sess_guard.is_none() {
+                let launched = LineBrowserSession::launch(LaunchOptions {
+                    chrome_executable: chrome_bin,
+                    extension_dir: ext_dir,
+                    user_data_dir: profile_dir,
+                    window_mode: WindowMode::HeadlessNew,
+                })
+                .await?;
+                *sess_guard = Some(launched);
+            }
+        }
+
+        let sess_guard = self.session.lock().await;
+        let sess = sess_guard.as_ref().context("Browser session missing")?;
+        let page = sess.open_line_page().await?;
+
+        // Poll login UI up to 5 minutes (200 * 1.5s)
+        for _ in 0..200 {
+            // Stop if user clicked logout/cancel
+            if self.state.read().unwrap().phase == CollectorPhase::Stopped {
+                return Ok(());
+            }
+
+            let probe = self.probe_login_dom(&page).await?;
+            match probe.kind.as_str() {
+                "logged_in" => {
+                    info!("LINE Chrome extension login confirmed!");
+                    let profile_name = self.detect_own_profile_name(&page).await.ok().flatten();
+                    self.switch_to_chats_tab(&page).await?;
+                    let chats = self.scrape_chat_list(&page).await.unwrap_or_default();
+                    let _ = sess.park_idle().await;
+
+                    let mut st = self.state.write().unwrap();
+                    st.phase = CollectorPhase::LoggedIn;
+                    st.qr_data_url = None;
+                    st.pin_code = None;
+                    if let Some(ref name) = profile_name {
+                        st.account_name = Some(name.clone());
+                        if st.config.self_display_name.is_none() {
+                            st.config.self_display_name = Some(name.clone());
+                            let _ = fs::write(
+                                &self.config_path,
+                                serde_json::to_string_pretty(&st.config).unwrap_or_default(),
+                            );
+                        }
+                    }
+                    st.cached_remote_chats = chats;
+                    return Ok(());
+                }
+                "pin" => {
+                    let mut st = self.state.write().unwrap();
+                    st.phase = CollectorPhase::WaitingForPin;
+                    st.pin_code = probe.pin_code;
+                }
+                "qr" => {
+                    if probe.refreshed_qr == Some(true) {
+                        info!("Auto-refreshed expired LINE QR code");
+                    }
+                    let mut st = self.state.write().unwrap();
+                    st.phase = CollectorPhase::WaitingForQr;
+                    st.pin_code = None;
+                    if probe.qr_data_url.is_some() {
+                        st.qr_data_url = probe.qr_data_url;
+                    }
+                }
+                _ => {}
+            }
+
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+
+        anyhow::bail!("登入等待逾時（5 分鐘），請點擊重新產生 QR Code")
+    }
+
+    pub async fn logout_and_stop(&self) -> Result<()> {
+        {
+            let mut st = self.state.write().unwrap();
+            st.phase = CollectorPhase::Stopped;
+            st.qr_data_url = None;
+            st.pin_code = None;
+            st.current_sync_chat = None;
+        }
+        let mut sess_guard = self.session.lock().await;
+        if let Some(sess) = sess_guard.take() {
+            let _ = sess.close().await;
+        }
+        Ok(())
+    }
+
+    /// Execute an incremental backup pass across all selected chat rooms right now.
+    pub async fn run_sync_now(&self) -> Result<SyncSummary> {
+        let _guard = self.op_lock.lock().await;
+        {
+            let mut st = self.state.write().unwrap();
+            if st.phase != CollectorPhase::LoggedIn {
+                anyhow::bail!("請先掃碼登入 LINE 才能執行自動備份");
+            }
+            st.phase = CollectorPhase::Syncing;
+            st.error_message = None;
+            st.current_sync_chat = None;
+        }
+
+        let res = self.sync_worker_inner().await;
+        match res {
+            Ok(summary) => {
+                let mut st = self.state.write().unwrap();
+                if st.phase == CollectorPhase::Syncing {
+                    st.phase = CollectorPhase::LoggedIn;
+                }
+                st.current_sync_chat = None;
+                st.last_sync = Some(summary.clone());
+                Ok(summary)
+            }
+            Err(err) => {
+                let mut st = self.state.write().unwrap();
+                st.current_sync_chat = None;
+                if st.phase != CollectorPhase::SessionExpired {
+                    st.phase = CollectorPhase::LoggedIn;
+                    st.error_message = Some(format!("{err:#}"));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn sync_worker_inner(&self) -> Result<SyncSummary> {
+        let sess_guard = self.session.lock().await;
+        let sess = sess_guard
+            .as_ref()
+            .context("背景瀏覽器未啟動，請重新登入")?;
+
+        let page = sess.open_line_page().await?;
+        if !self.check_logged_in(&page).await? {
+            let _ = sess.park_idle().await;
+            self.mark_session_expired();
+            anyhow::bail!("LINE 工作階段已登出，請重新掃碼登入");
+        }
+
+        self.switch_to_chats_tab(&page).await?;
+        let raw_chats = self.scrape_chat_list(&page).await?;
+
+        let (cfg, self_name) = {
+            let mut st = self.state.write().unwrap();
+            st.cached_remote_chats = raw_chats.clone();
+            let self_name = st
+                .config
+                .self_display_name
+                .clone()
+                .or_else(|| st.account_name.clone())
+                .unwrap_or_else(|| "本人".to_string());
+            (st.config.clone(), self_name)
+        };
+
+        let existing_store_chats = self.store.list_chats().unwrap_or_default();
+
+        let target_titles: Vec<String> = raw_chats
+            .iter()
+            .filter(|c| is_chat_selected(&cfg, &c.title))
+            .map(|c| c.title.clone())
+            .collect();
+
+        let mut chats_synced = 0usize;
+        let mut messages_appended = 0usize;
+        let mut images_saved = 0usize;
+
+        for title in target_titles {
+            {
+                let mut st = self.state.write().unwrap();
+                st.current_sync_chat = Some(title.clone());
+            }
+
+            if !self.click_chat_by_title(&page, &title).await? {
+                continue;
+            }
+            // Gentle human-paced wait for messages + blob images to finish rendering
+            tokio::time::sleep(Duration::from_millis(1300)).await;
+
+            let extracted = match self.extract_current_chatroom(&page, &title).await {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!("Failed to extract chat '{title}': {e:#}");
+                    continue;
+                }
+            };
+
+            if extracted.items.is_empty() {
+                continue;
+            }
+
+            // Match existing chat_id by title if user previously imported TXT for this chat!
+            let resolved_title = if extracted.title.trim().is_empty() {
+                title.clone()
+            } else {
+                extracted.title.trim().to_string()
+            };
+            let chat_id = existing_store_chats
+                .iter()
+                .find(|c| c.title.trim() == resolved_title)
+                .map(|c| c.chat_id.clone())
+                .unwrap_or_else(|| derive_txt_chat_id(&resolved_title));
+
+            let (chat_info, records, pending_images) =
+                build_records_from_dom(&chat_id, &resolved_title, &self_name, extracted.items);
+
+            if records.is_empty() {
+                continue;
+            }
+
+            let parsed_total = records.len();
+            let ingest_res = self.store.ingest_chat_messages(chat_info, records)?;
+            messages_appended += ingest_res.appended_count;
+            chats_synced += 1;
+
+            // Attach downloaded images for newly appended tail messages!
+            if ingest_res.appended_count > 0 && !pending_images.is_empty() {
+                let latest_msgs = self.store.read_messages_jsonl_on_disk(&chat_id)?;
+                let new_start_offset = parsed_total.saturating_sub(ingest_res.appended_count);
+                let appended_slice =
+                    &latest_msgs[latest_msgs.len().saturating_sub(ingest_res.appended_count)..];
+
+                for (dom_msg_idx, data_url) in pending_images {
+                    if dom_msg_idx >= new_start_offset {
+                        let rel_idx = dom_msg_idx - new_start_offset;
+                        if let Some(saved_msg) = appended_slice.get(rel_idx)
+                            && let Some((mime, bytes)) = decode_data_url(&data_url)
+                        {
+                            let ext = ext_for_mime(&mime);
+                            let fname = format!("line_img_{}.{ext}", saved_msg.seq);
+                            if self
+                                .store
+                                .attach_media_file(
+                                    &chat_id,
+                                    Some(saved_msg.seq),
+                                    &fname,
+                                    Some(mime),
+                                    &bytes,
+                                )
+                                .is_ok()
+                            {
+                                images_saved += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Gentle pause between chat rooms to respect rate limits
+            tokio::time::sleep(Duration::from_millis(700)).await;
+        }
+
+        let _ = sess.park_idle().await;
+
+        Ok(SyncSummary {
+            finished_at: Local::now().fixed_offset(),
+            chats_synced,
+            messages_appended,
+            images_saved,
+        })
+    }
+
+    fn mark_session_expired(&self) {
+        let mut st = self.state.write().unwrap();
+        st.phase = CollectorPhase::SessionExpired;
+        st.qr_data_url = None;
+        st.pin_code = None;
+        st.error_message = Some("LINE 已登出，請重新掃碼登入".to_string());
+    }
+
+    async fn probe_login_dom(&self, page: &Page) -> Result<LoginProbeResult> {
+        let sel_json = serde_json::to_string(&self.rules.selectors)?;
+        let js = format!(
+            r#"(() => {{
+                const S = {sel_json};
+                if (document.querySelector(S.gnb_root)) {{
+                    return {{ kind: "logged_in" }};
+                }}
+                const pinEl = document.querySelector(S.pin_code);
+                if (pinEl && pinEl.innerText && pinEl.innerText.trim().length > 0) {{
+                    return {{ kind: "pin", pin_code: pinEl.innerText.trim() }};
+                }}
+                if (document.querySelector(S.login_page)) {{
+                    let refreshed = false;
+                    const refreshBtn = document.querySelector(S.qr_refresh_button);
+                    if (refreshBtn && refreshBtn.offsetParent !== null) {{
+                        refreshBtn.click();
+                        refreshed = true;
+                    }}
+                    const canvas = document.querySelector(S.qr_canvas);
+                    let qr = null;
+                    if (canvas && typeof canvas.toDataURL === 'function' && canvas.width > 20) {{
+                        try {{ qr = canvas.toDataURL('image/png'); }} catch (_) {{}}
+                    }}
+                    return {{ kind: "qr", qr_data_url: qr, refreshed_qr: refreshed }};
+                }}
+                return {{ kind: "loading" }};
+            }})()"#
+        );
+
+        let val = page.evaluate(js).await?.into_value()?;
+        Ok(val)
+    }
+
+    async fn check_logged_in(&self, page: &Page) -> Result<bool> {
+        for _ in 0..8 {
+            let probe = self.probe_login_dom(page).await?;
+            if probe.kind == "logged_in" {
+                return Ok(true);
+            }
+            if probe.kind == "qr" {
+                return Ok(false);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Ok(false)
+    }
+
+    async fn detect_own_profile_name(&self, page: &Page) -> Result<Option<String>> {
+        let sel_json = serde_json::to_string(&self.rules.selectors)?;
+        let js = format!(
+            r#"(() => {{
+                const S = {sel_json};
+                const navs = document.querySelectorAll(S.gnb_nav_buttons);
+                if (navs.length >= 1) navs[0].click();
+                const el = document.querySelector(S.friend_item_name);
+                return el && el.innerText ? el.innerText.trim() : null;
+            }})()"#
+        );
+        let name: Option<String> = page.evaluate(js).await?.into_value().unwrap_or(None);
+        Ok(name.filter(|s| !s.is_empty()))
+    }
+
+    async fn switch_to_chats_tab(&self, page: &Page) -> Result<()> {
+        let sel_json = serde_json::to_string(&self.rules.selectors)?;
+        let js = format!(
+            r#"(() => {{
+                const S = {sel_json};
+                const navs = document.querySelectorAll(S.gnb_nav_buttons);
+                if (navs.length >= 2) {{
+                    navs[1].click();
+                    return true;
+                }}
+                return false;
+            }})()"#
+        );
+        let _ = page.evaluate(js).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        Ok(())
+    }
+
+    async fn scrape_chat_list(&self, page: &Page) -> Result<Vec<RawRemoteChat>> {
+        let sel_json = serde_json::to_string(&self.rules.selectors)?;
+        let js = format!(
+            r#"(() => {{
+                const S = {sel_json};
+                const items = Array.from(document.querySelectorAll(S.chatlist_item));
+                const out = [];
+                const seen = new Set();
+                for (const item of items) {{
+                    const titleEl = item.querySelector(S.chatlist_item_title);
+                    const title = titleEl ? titleEl.innerText.trim() : '';
+                    if (!title || seen.has(title)) continue;
+                    seen.add(title);
+                    const prevEl = item.querySelector(S.chatlist_item_preview);
+                    const dateEl = item.querySelector(S.chatlist_item_date);
+                    const unreadEl = item.querySelector(S.chatlist_item_unread);
+                    const unreadRaw = unreadEl ? parseInt(unreadEl.innerText.replace(/[^0-9]/g, ''), 10) : 0;
+                    out.push({{
+                        title,
+                        preview: prevEl ? prevEl.innerText.trim() : '',
+                        date_label: dateEl ? dateEl.innerText.trim() : '',
+                        unread_count: Number.isFinite(unreadRaw) ? unreadRaw : 0,
+                    }});
+                }}
+                return out;
+            }})()"#
+        );
+        let list: Vec<RawRemoteChat> = page.evaluate(js).await?.into_value()?;
+        Ok(list)
+    }
+
+    async fn click_chat_by_title(&self, page: &Page, target_title: &str) -> Result<bool> {
+        let sel_json = serde_json::to_string(&self.rules.selectors)?;
+        let target_json = serde_json::to_string(target_title)?;
+        let js = format!(
+            r#"(() => {{
+                const S = {sel_json};
+                const target = {target_json};
+                const items = Array.from(document.querySelectorAll(S.chatlist_item));
+                for (const item of items) {{
+                    const titleEl = item.querySelector(S.chatlist_item_title);
+                    if (titleEl && titleEl.innerText.trim() === target) {{
+                        const btn = item.querySelector(S.chatlist_item_button) || titleEl;
+                        btn.click();
+                        return true;
+                    }}
+                }}
+                return false;
+            }})()"#
+        );
+        let clicked: bool = page.evaluate(js).await?.into_value().unwrap_or(false);
+        Ok(clicked)
+    }
+
+    async fn extract_current_chatroom(
+        &self,
+        page: &Page,
+        fallback_title: &str,
+    ) -> Result<ExtractedDomRoom> {
+        let sel_json = serde_json::to_string(&self.rules.selectors)?;
+        let fallback_json = serde_json::to_string(fallback_title)?;
+        let js = format!(
+            r#"(async () => {{
+                const S = {sel_json};
+                const room = document.querySelector(S.chatroom_root) || document.body;
+                const headerEl = document.querySelector(S.chatroom_header_title);
+                const title = (headerEl && headerEl.innerText.trim()) || {fallback_json};
+
+                async function imgToDataUrl(img) {{
+                    if (!img || !img.src) return null;
+                    if (img.src.startsWith('data:image/')) return img.src;
+                    try {{
+                        const resp = await fetch(img.src);
+                        const blob = await resp.blob();
+                        if (blob.size > 15 * 1024 * 1024) return null;
+                        return await new Promise((resolve) => {{
+                            const reader = new FileReader();
+                            reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+                            reader.onerror = () => resolve(null);
+                            reader.readAsDataURL(blob);
+                        }});
+                    }} catch (_) {{
+                        try {{
+                            if (img.naturalWidth > 0 && img.naturalHeight > 0) {{
+                                const c = document.createElement('canvas');
+                                c.width = img.naturalWidth;
+                                c.height = img.naturalHeight;
+                                c.getContext('2d').drawImage(img, 0, 0);
+                                return c.toDataURL('image/png');
+                            }}
+                        }} catch (_) {{}}
+                        return null;
+                    }}
+                }}
+
+                // Query date dividers, system notices, and message rows in DOM document order
+                const combinedSelector = `${{S.date_divider}}, ${{S.system_message}}, ${{S.message_row}}`;
+                const rawNodes = Array.from(room.querySelectorAll(combinedSelector));
+
+                // Filter out nested matches (keep outermost matched message_row)
+                const nodes = rawNodes.filter((el, idx) => {{
+                    for (let p = el.parentElement; p && p !== room; p = p.parentElement) {{
+                        if (p.matches && p.matches(S.message_row)) return false;
+                    }}
+                    return true;
+                }});
+
+                const items = [];
+                let imgBudget = 20;
+                const imgStartIdx = Math.max(0, nodes.length - 35);
+
+                for (let i = 0; i < nodes.length; i++) {{
+                    const el = nodes[i];
+                    if (el.matches(S.date_divider)) {{
+                        items.push({{ item_kind: "date", date_text: el.innerText.trim() }});
+                        continue;
+                    }}
+                    if (el.matches(S.system_message)) {{
+                        items.push({{ item_kind: "system", text: el.innerText.trim() }});
+                        continue;
+                    }}
+
+                    const isSelf = el.getAttribute('data-direction') === 'reverse';
+                    const senderEl = el.querySelector(S.sender_name);
+                    const timeEl = el.querySelector(S.send_time);
+                    const sender = senderEl ? senderEl.innerText.trim() : null;
+                    const timeText = timeEl ? timeEl.innerText.trim() : null;
+
+                    const imgs = Array.from(el.querySelectorAll(S.image_el));
+                    if (imgs.length > 0) {{
+                        for (const img of imgs) {{
+                            let dataUrl = null;
+                            if (i >= imgStartIdx && imgBudget > 0) {{
+                                dataUrl = await imgToDataUrl(img);
+                                if (dataUrl) imgBudget--;
+                            }}
+                            items.push({{
+                                item_kind: "message",
+                                is_self: isSelf,
+                                sender,
+                                time_text: timeText,
+                                msg_type: "image",
+                                text: "圖片",
+                                image_data_url: dataUrl,
+                            }});
+                        }}
+                        continue;
+                    }}
+
+                    if (el.querySelector(S.sticker_el)) {{
+                        items.push({{
+                            item_kind: "message",
+                            is_self: isSelf,
+                            sender,
+                            time_text: timeText,
+                            msg_type: "sticker",
+                            text: "貼圖",
+                        }});
+                        continue;
+                    }}
+
+                    const fileEl = el.querySelector(S.file_name);
+                    if (fileEl) {{
+                        items.push({{
+                            item_kind: "message",
+                            is_self: isSelf,
+                            sender,
+                            time_text: timeText,
+                            msg_type: "file",
+                            text: fileEl.innerText.trim() || "檔案",
+                        }});
+                        continue;
+                    }}
+
+                    if (el.querySelector(S.video_wrap)) {{
+                        items.push({{
+                            item_kind: "message",
+                            is_self: isSelf,
+                            sender,
+                            time_text: timeText,
+                            msg_type: "video",
+                            text: "影片",
+                        }});
+                        continue;
+                    }}
+
+                    if (el.querySelector(S.audio_wrap)) {{
+                        items.push({{
+                            item_kind: "message",
+                            is_self: isSelf,
+                            sender,
+                            time_text: timeText,
+                            msg_type: "audio",
+                            text: "語音訊息",
+                        }});
+                        continue;
+                    }}
+
+                    const textEl = el.querySelector(S.text_body) || el.querySelector(S.reply_text);
+                    const body = textEl ? textEl.innerText : '';
+                    if (body.trim().length > 0) {{
+                        items.push({{
+                            item_kind: "message",
+                            is_self: isSelf,
+                            sender,
+                            time_text: timeText,
+                            msg_type: "text",
+                            text: body,
+                        }});
+                    }}
+                }}
+
+                return {{ title, items }};
+            }})()"#
+        );
+
+        let room: ExtractedDomRoom = page.evaluate(js).await?.into_value()?;
+        Ok(room)
+    }
+}
+
+fn is_chat_selected(cfg: &CollectorConfig, title: &str) -> bool {
+    let t = title.trim();
+    if cfg.select_all_chats {
+        !cfg.excluded_chat_titles.iter().any(|x| x.trim() == t)
+    } else {
+        cfg.selected_chat_titles.iter().any(|x| x.trim() == t)
+    }
+}
+
+fn build_records_from_dom(
+    chat_id: &str,
+    chat_title: &str,
+    self_name: &str,
+    items: Vec<ExtractedDomItem>,
+) -> (ChatInfo, Vec<MessageRecord>, Vec<(usize, String)>) {
+    let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+    let today = Local::now().date_naive();
+    let mut current_date = today;
+    let mut last_peer_sender = String::from("對方");
+    let mut last_time = NaiveTime::from_hms_opt(0, 0, 0).unwrap();
+
+    let mut members_map: BTreeMap<String, Sender> = BTreeMap::new();
+    let mut records: Vec<MessageRecord> = Vec::new();
+    let mut pending_images: Vec<(usize, String)> = Vec::new();
+
+    for item in items {
+        match item.item_kind.as_str() {
+            "date" => {
+                if let Some(ref dt_str) = item.date_text
+                    && let Some(parsed_d) = parse_dom_date_label(dt_str, today)
+                {
+                    current_date = parsed_d;
+                }
+            }
+            "system" => {
+                let body = item.text.unwrap_or_default();
+                if body.is_empty() {
+                    continue;
+                }
+                let seq = (records.len() as u64) + 1;
+                let ndt = NaiveDateTime::new(current_date, last_time);
+                let ts = tz
+                    .from_local_datetime(&ndt)
+                    .single()
+                    .unwrap_or_else(|| tz.from_utc_datetime(&ndt));
+                records.push(MessageRecord {
+                    format_version: FORMAT_VERSION,
+                    id: format!("msg_dom_{chat_id}_{seq}"),
+                    chat_id: chat_id.to_string(),
+                    seq,
+                    timestamp: ts,
+                    timestamp_precision: TimestampPrecision::Minute,
+                    sender: Sender {
+                        id: "system".to_string(),
+                        display_name: "System".to_string(),
+                    },
+                    msg_type: MessageType::System,
+                    text: Some(body),
+                    media: None,
+                    reply_to: None,
+                    unsent: false,
+                    edited: false,
+                    reactions: Vec::new(),
+                    source: MessageSource::ChromeExt,
+                    raw: None,
+                });
+            }
+            "message" => {
+                let is_self = item.is_self.unwrap_or(false);
+                let sender_display = if is_self {
+                    self_name.to_string()
+                } else if let Some(s) = item.sender.filter(|s| !s.trim().is_empty()) {
+                    last_peer_sender = s.clone();
+                    s
+                } else {
+                    last_peer_sender.clone()
+                };
+
+                if let Some(ref t_str) = item.time_text
+                    && let Some(parsed_t) = parse_dom_time_label(t_str)
+                {
+                    last_time = parsed_t;
+                }
+
+                let sender = Sender {
+                    id: derive_txt_sender_id(&sender_display),
+                    display_name: sender_display.clone(),
+                };
+                members_map
+                    .entry(sender_display)
+                    .or_insert_with(|| sender.clone());
+
+                let msg_type = MessageType::from_db_str(item.msg_type.as_deref().unwrap_or("text"));
+                let seq = (records.len() as u64) + 1;
+                let ndt = NaiveDateTime::new(current_date, last_time);
+                let ts = tz
+                    .from_local_datetime(&ndt)
+                    .single()
+                    .unwrap_or_else(|| tz.from_utc_datetime(&ndt));
+
+                let msg_idx = records.len();
+                if let Some(data_url) = item.image_data_url {
+                    pending_images.push((msg_idx, data_url));
+                }
+
+                records.push(MessageRecord {
+                    format_version: FORMAT_VERSION,
+                    id: format!("msg_dom_{}_{}_{}", ts.timestamp(), seq, &sender.id),
+                    chat_id: chat_id.to_string(),
+                    seq,
+                    timestamp: ts,
+                    timestamp_precision: TimestampPrecision::Minute,
+                    sender,
+                    msg_type,
+                    text: item.text,
+                    media: None,
+                    reply_to: None,
+                    unsent: false,
+                    edited: false,
+                    reactions: Vec::new(),
+                    source: MessageSource::ChromeExt,
+                    raw: None,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let members: Vec<Sender> = members_map.into_values().collect();
+    let is_group = members.len() > 2;
+    let chat = ChatInfo {
+        chat_id: chat_id.to_string(),
+        title: chat_title.to_string(),
+        is_group,
+        members,
+    };
+
+    (chat, records, pending_images)
+}
+
+fn parse_dom_date_label(raw: &str, today: NaiveDate) -> Option<NaiveDate> {
+    let s = raw.trim();
+    let lower = s.to_ascii_lowercase();
+    if lower == "today" || s == "今天" || s == "今日" {
+        return Some(today);
+    }
+    if lower == "yesterday" || s == "昨天" || s == "昨日" {
+        return today.pred_opt();
+    }
+
+    // Extract digits sequence: either [YYYY, M, D] or [M, D]
+    let nums: Vec<u32> = s
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|tok| !tok.is_empty())
+        .filter_map(|tok| tok.parse::<u32>().ok())
+        .collect();
+
+    if nums.len() >= 3 && nums[0] >= 2000 {
+        return NaiveDate::from_ymd_opt(nums[0] as i32, nums[1], nums[2]);
+    }
+
+    // English month names ("Dec 15" or "Tue, Dec 15" or "Dec 15, 2026")
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    for (idx, m_abbr) in MONTHS.iter().enumerate() {
+        if lower.contains(m_abbr) && !nums.is_empty() {
+            let day = nums[0];
+            let year = if nums.len() >= 2 && nums[1] >= 2000 {
+                nums[1] as i32
+            } else {
+                today.year()
+            };
+            return NaiveDate::from_ymd_opt(year, (idx as u32) + 1, day);
+        }
+    }
+
+    if nums.len() == 2 {
+        return NaiveDate::from_ymd_opt(today.year(), nums[0], nums[1]);
+    }
+
+    None
+}
+
+fn parse_dom_time_label(raw: &str) -> Option<NaiveTime> {
+    let s = raw.trim();
+    let upper = s.to_uppercase();
+    let is_pm = s.contains("下午") || upper.contains("PM");
+    let is_am = s.contains("上午") || upper.contains("AM");
+
+    let nums: Vec<u32> = s
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|tok| !tok.is_empty())
+        .filter_map(|tok| tok.parse::<u32>().ok())
+        .collect();
+
+    if nums.len() < 2 {
+        return None;
+    }
+    let mut h = nums[0];
+    let min = nums[1];
+    if is_pm && h < 12 {
+        h += 12;
+    } else if is_am && h == 12 {
+        h = 0;
+    }
+    NaiveTime::from_hms_opt(h, min, 0)
+}
+
+fn decode_data_url(data_url: &str) -> Option<(String, Vec<u8>)> {
+    let rest = data_url.strip_prefix("data:")?;
+    let (meta, b64) = rest.split_once(";base64,")?;
+    let bytes = BASE64.decode(b64.trim()).ok()?;
+    let mime = if meta.is_empty() {
+        "image/png".to_string()
+    } else {
+        meta.to_string()
+    };
+    Some((mime, bytes))
+}
+
+fn ext_for_mime(mime: &str) -> &'static str {
+    match mime {
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "png",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_dom_dates_and_times() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        assert_eq!(parse_dom_date_label("Today", today), Some(today));
+        assert_eq!(
+            parse_dom_date_label("Yesterday", today),
+            NaiveDate::from_ymd_opt(2026, 12, 15)
+        );
+        assert_eq!(
+            parse_dom_date_label("2026.10.13 星期二", today),
+            NaiveDate::from_ymd_opt(2026, 10, 13)
+        );
+        assert_eq!(
+            parse_dom_date_label("Tue, Dec 15", today),
+            NaiveDate::from_ymd_opt(2026, 12, 15)
+        );
+        assert_eq!(
+            parse_dom_date_label("12月15日（二）", today),
+            NaiveDate::from_ymd_opt(2026, 12, 15)
+        );
+
+        assert_eq!(
+            parse_dom_time_label("5:34 PM"),
+            NaiveTime::from_hms_opt(17, 34, 0)
+        );
+        assert_eq!(
+            parse_dom_time_label("上午09:05"),
+            NaiveTime::from_hms_opt(9, 5, 0)
+        );
+    }
+}
