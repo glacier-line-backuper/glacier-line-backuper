@@ -940,6 +940,29 @@ export function App() {
                       <option value={60}>{t.interval60}</option>
                     </select>
                   </div>
+
+                  <div style={{ marginTop: 12 }}>
+                    <label
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        fontSize: 14,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={collector.config.auto_download_media}
+                        onChange={(e) =>
+                          void updateCollectorCfg({
+                            auto_download_media: e.target.checked,
+                          })
+                        }
+                      />
+                      <span>{t.autoDownloadMedia}</span>
+                    </label>
+                  </div>
                 </div>
 
                 {/* Remote Chat Room Selector */}

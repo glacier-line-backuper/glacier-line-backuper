@@ -127,6 +127,7 @@ export interface CollectorConfig {
   selected_chat_titles: string[];
   excluded_chat_titles: string[];
   self_display_name: string | null;
+  auto_download_media: boolean;
 }
 
 export interface RemoteChatEntry {

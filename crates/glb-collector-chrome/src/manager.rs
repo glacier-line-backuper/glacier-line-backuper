@@ -435,7 +435,10 @@ impl CollectorManager {
             // Gentle human-paced wait for messages + blob images to finish rendering
             tokio::time::sleep(Duration::from_millis(1300)).await;
 
-            let extracted = match self.extract_current_chatroom(&page, &title).await {
+            let extracted = match self
+                .extract_current_chatroom(&page, &title, cfg.auto_download_media)
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => {
                     warn!("Failed to extract chat '{title}': {e:#}");
@@ -665,9 +668,11 @@ impl CollectorManager {
         &self,
         page: &Page,
         fallback_title: &str,
+        auto_download_media: bool,
     ) -> Result<ExtractedDomRoom> {
         let sel_json = serde_json::to_string(&self.rules.selectors)?;
         let fallback_json = serde_json::to_string(fallback_title)?;
+        let img_budget = if auto_download_media { 20 } else { 0 };
         let js = format!(
             r#"(async () => {{
                 const S = {sel_json};
@@ -729,7 +734,7 @@ impl CollectorManager {
                     .map((x) => x.el);
 
                 const items = [];
-                let imgBudget = 20;
+                let imgBudget = {img_budget};
                 const imgStartIdx = Math.max(0, nodes.length - 35);
 
                 for (let i = 0; i < nodes.length; i++) {{

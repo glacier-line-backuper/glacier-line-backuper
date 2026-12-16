@@ -241,6 +241,10 @@ pub enum CollectorPhase {
     Error,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollectorConfig {
     pub agreed_terms: bool,
@@ -250,6 +254,8 @@ pub struct CollectorConfig {
     pub selected_chat_titles: Vec<String>,
     pub excluded_chat_titles: Vec<String>,
     pub self_display_name: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_download_media: bool,
 }
 
 impl Default for CollectorConfig {
@@ -262,6 +268,7 @@ impl Default for CollectorConfig {
             selected_chat_titles: Vec::new(),
             excluded_chat_titles: Vec::new(),
             self_display_name: None,
+            auto_download_media: true,
         }
     }
 }
