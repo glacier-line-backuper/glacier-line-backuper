@@ -44,6 +44,12 @@ fn normalize_text(s: &str) -> String {
     s.replace("\r\n", "\n").trim().to_string()
 }
 
+fn uses_synthetic_id(msg: &MessageRecord) -> bool {
+    msg.source == MessageSource::TxtImport
+        || msg.id.starts_with("msg_txt_")
+        || msg.id.starts_with("msg_dom_")
+}
+
 /// Align `incoming` messages against `existing` canonical history and return only new messages
 /// with monotonically assigned `seq` numbers.
 pub fn align_and_dedup(existing: &[MessageRecord], incoming: Vec<MessageRecord>) -> DedupOutcome {
@@ -66,11 +72,11 @@ pub fn align_and_dedup(existing: &[MessageRecord], incoming: Vec<MessageRecord>)
     }
 
     let last_seq = existing.last().map(|m| m.seq).unwrap_or(0);
-    let involves_txt = existing.iter().any(|m| m.source == MessageSource::TxtImport)
-        || incoming.iter().any(|m| m.source == MessageSource::TxtImport);
+    let has_synthetic_ids = existing.iter().any(uses_synthetic_id)
+        || incoming.iter().any(uses_synthetic_id);
 
-    // Fast path 1: If neither side is TXT import, every message has an authoritative ID.
-    if !involves_txt {
+    // Fast path 1: Only when every message carries an authoritative server ID (e.g. Bot API).
+    if !has_synthetic_ids {
         let known_ids: HashSet<&str> = existing.iter().map(|m| m.id.as_str()).collect();
         let total = incoming.len();
         let mut to_append = Vec::new();
@@ -317,5 +323,32 @@ mod tests {
         assert_eq!(res.to_append.len(), 1);
         assert_eq!(res.to_append[0].text.as_deref(), Some("m5_new"));
         assert_eq!(res.to_append[0].seq, 5);
+    }
+
+    #[test]
+    fn dedups_chrome_ext_dom_resync_with_synthetic_ids() {
+        let mut m1 = mk_txt_msg(1, "2026-12-16T17:00:00+08:00", "Alice", "hello");
+        m1.source = MessageSource::ChromeExt;
+        m1.id = "msg_dom_1_1_a".into();
+        let mut m2 = mk_txt_msg(2, "2026-12-16T17:11:00+08:00", "Bob", "world");
+        m2.source = MessageSource::ChromeExt;
+        m2.id = "msg_dom_2_2_b".into();
+
+        let existing = vec![m1.clone(), m2.clone()];
+
+        // Second sync sees the same 2 messages (with different synthetic IDs) + 1 new message
+        let mut i1 = m1;
+        i1.id = "msg_dom_1_99_a".into();
+        let mut i2 = m2;
+        i2.id = "msg_dom_2_100_b".into();
+        let mut i3 = mk_txt_msg(3, "2026-12-17T15:12:00+08:00", "Alice", "new msg");
+        i3.source = MessageSource::ChromeExt;
+        i3.id = "msg_dom_3_101_a".into();
+
+        let res = align_and_dedup(&existing, vec![i1, i2, i3]);
+        assert_eq!(res.duplicate_count, 2);
+        assert_eq!(res.to_append.len(), 1);
+        assert_eq!(res.to_append[0].text.as_deref(), Some("new msg"));
+        assert_eq!(res.to_append[0].seq, 3);
     }
 }

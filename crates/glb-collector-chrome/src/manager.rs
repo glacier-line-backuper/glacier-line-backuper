@@ -707,12 +707,26 @@ impl CollectorManager {
                 const rawNodes = Array.from(room.querySelectorAll(combinedSelector));
 
                 // Filter out nested matches (keep outermost matched message_row)
-                const nodes = rawNodes.filter((el, idx) => {{
+                const filtered = rawNodes.filter((el) => {{
                     for (let p = el.parentElement; p && p !== room; p = p.parentElement) {{
                         if (p.matches && p.matches(S.message_row)) return false;
                     }}
                     return true;
                 }});
+
+                // LINE Chrome extension renders `.message_list` with `flex-direction: column-reverse`
+                // (newest node first in DOM, oldest last). Sort strictly by visual top-to-bottom
+                // Y coordinate (`getBoundingClientRect().top`) so we ALWAYS emit oldest -> newest
+                // with every date divider preceding its day's messages!
+                const listEl = room.querySelector('.message_list') || room;
+                const isColReverse = getComputedStyle(listEl).flexDirection === 'column-reverse';
+                const nodes = filtered
+                    .map((el, domIdx) => ({{ el, domIdx, top: el.getBoundingClientRect().top }}))
+                    .sort((a, b) => {{
+                        if (Math.abs(a.top - b.top) > 0.5) return a.top - b.top;
+                        return isColReverse ? (b.domIdx - a.domIdx) : (a.domIdx - b.domIdx);
+                    }})
+                    .map((x) => x.el);
 
                 const items = [];
                 let imgBudget = 20;
