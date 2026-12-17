@@ -127,8 +127,21 @@ impl CollectorManager {
     fn spawn_scheduler(mgr: Arc<Self>) {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(30));
+            let mut last_wall = Local::now();
             loop {
                 tick.tick().await;
+                let now_wall = Local::now();
+                let wall_jump_secs = (now_wall - last_wall).num_seconds();
+                last_wall = now_wall;
+
+                // Cross-platform sleep/wake detection: if wall-clock jumped >= 120s between
+                // 30s ticks, the host likely woke from sleep. Wait briefly for Wi-Fi to reconnect.
+                let woke_from_sleep = wall_jump_secs >= 120;
+                if woke_from_sleep {
+                    info!("System wake detected (wall-clock jump={}s); waiting 10s for network...", wall_jump_secs);
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+
                 let (should_run, interval_mins, last_finished) = {
                     let st = mgr.state.read().unwrap();
                     let ok = st.phase == CollectorPhase::LoggedIn && st.config.schedule_enabled;
@@ -143,16 +156,23 @@ impl CollectorManager {
                     continue;
                 }
 
-                let due = match last_finished {
-                    None => false, // First sync is triggered explicitly or on user save/sync click
-                    Some(last_ts) => {
-                        let elapsed = Local::now().fixed_offset() - last_ts;
-                        elapsed.num_minutes() >= i64::from(interval_mins)
+                let due = if woke_from_sleep && last_finished.is_some() {
+                    true
+                } else {
+                    match last_finished {
+                        None => false, // First sync is triggered explicitly by user
+                        Some(last_ts) => {
+                            let elapsed = Local::now().fixed_offset() - last_ts;
+                            elapsed.num_minutes() >= i64::from(interval_mins)
+                        }
                     }
                 };
 
                 if due {
-                    info!("Scheduled incremental LINE backup due (interval={}m)", interval_mins);
+                    info!(
+                        "Scheduled incremental LINE backup triggered (wake={}, interval={}m)",
+                        woke_from_sleep, interval_mins
+                    );
                     if let Err(err) = mgr.run_sync_now().await {
                         warn!("Scheduled sync error: {err:#}");
                     }
@@ -488,7 +508,14 @@ impl CollectorManager {
                             && let Some((mime, bytes)) = decode_data_url(&data_url)
                         {
                             let ext = ext_for_mime(&mime);
-                            let fname = format!("line_img_{}.{ext}", saved_msg.seq);
+                            let prefix = match saved_msg.msg_type {
+                                MessageType::Sticker => "line_sticker",
+                                MessageType::Video => "line_video",
+                                MessageType::Audio => "line_audio",
+                                MessageType::Gif => "line_gif",
+                                _ => "line_img",
+                            };
+                            let fname = format!("{prefix}_{}.{ext}", saved_msg.seq);
                             if self
                                 .store
                                 .attach_media_file(
@@ -613,27 +640,58 @@ impl CollectorManager {
     async fn scrape_chat_list(&self, page: &Page) -> Result<Vec<RawRemoteChat>> {
         let sel_json = serde_json::to_string(&self.rules.selectors)?;
         let js = format!(
-            r#"(() => {{
+            r#"(async () => {{
                 const S = {sel_json};
-                const items = Array.from(document.querySelectorAll(S.chatlist_item));
+                const scroller = document.querySelector(S.chatlist_scroll);
                 const out = [];
                 const seen = new Set();
-                for (const item of items) {{
-                    const titleEl = item.querySelector(S.chatlist_item_title);
-                    const title = titleEl ? titleEl.innerText.trim() : '';
-                    if (!title || seen.has(title)) continue;
-                    seen.add(title);
-                    const prevEl = item.querySelector(S.chatlist_item_preview);
-                    const dateEl = item.querySelector(S.chatlist_item_date);
-                    const unreadEl = item.querySelector(S.chatlist_item_unread);
-                    const unreadRaw = unreadEl ? parseInt(unreadEl.innerText.replace(/[^0-9]/g, ''), 10) : 0;
-                    out.push({{
-                        title,
-                        preview: prevEl ? prevEl.innerText.trim() : '',
-                        date_label: dateEl ? dateEl.innerText.trim() : '',
-                        unread_count: Number.isFinite(unreadRaw) ? unreadRaw : 0,
-                    }});
+
+                function collectVisible() {{
+                    let added = 0;
+                    const items = Array.from(document.querySelectorAll(S.chatlist_item));
+                    for (const item of items) {{
+                        const titleEl = item.querySelector(S.chatlist_item_title);
+                        const title = titleEl ? titleEl.innerText.trim() : '';
+                        if (!title || seen.has(title)) continue;
+                        seen.add(title);
+                        const prevEl = item.querySelector(S.chatlist_item_preview);
+                        const dateEl = item.querySelector(S.chatlist_item_date);
+                        const unreadEl = item.querySelector(S.chatlist_item_unread);
+                        const unreadRaw = unreadEl ? parseInt(unreadEl.innerText.replace(/[^0-9]/g, ''), 10) : 0;
+                        out.push({{
+                            title,
+                            preview: prevEl ? prevEl.innerText.trim() : '',
+                            date_label: dateEl ? dateEl.innerText.trim() : '',
+                            unread_count: Number.isFinite(unreadRaw) ? unreadRaw : 0,
+                        }});
+                        added++;
+                    }}
+                    return added;
                 }}
+
+                if (scroller) {{
+                    scroller.scrollTop = 0;
+                    await new Promise((r) => setTimeout(r, 150));
+                }}
+                collectVisible();
+
+                if (scroller) {{
+                    let staleSteps = 0;
+                    for (let step = 0; step < 24; step++) {{
+                        const prevTop = scroller.scrollTop;
+                        scroller.scrollTop = prevTop + Math.max(360, scroller.clientHeight * 0.85);
+                        await new Promise((r) => setTimeout(r, 220));
+                        const added = collectVisible();
+                        if (scroller.scrollTop === prevTop || added === 0) {{
+                            staleSteps++;
+                            if (staleSteps >= 2) break;
+                        }} else {{
+                            staleSteps = 0;
+                        }}
+                    }}
+                    scroller.scrollTop = 0;
+                }}
+
                 return out;
             }})()"#
         );
@@ -645,17 +703,37 @@ impl CollectorManager {
         let sel_json = serde_json::to_string(&self.rules.selectors)?;
         let target_json = serde_json::to_string(target_title)?;
         let js = format!(
-            r#"(() => {{
+            r#"(async () => {{
                 const S = {sel_json};
                 const target = {target_json};
-                const items = Array.from(document.querySelectorAll(S.chatlist_item));
-                for (const item of items) {{
-                    const titleEl = item.querySelector(S.chatlist_item_title);
-                    if (titleEl && titleEl.innerText.trim() === target) {{
-                        const btn = item.querySelector(S.chatlist_item_button) || titleEl;
-                        btn.click();
-                        return true;
+                const scroller = document.querySelector(S.chatlist_scroll);
+
+                function tryClickVisible() {{
+                    const items = Array.from(document.querySelectorAll(S.chatlist_item));
+                    for (const item of items) {{
+                        const titleEl = item.querySelector(S.chatlist_item_title);
+                        if (titleEl && titleEl.innerText.trim() === target) {{
+                            const btn = item.querySelector(S.chatlist_item_button) || titleEl;
+                            btn.click();
+                            return true;
+                        }}
                     }}
+                    return false;
+                }}
+
+                if (tryClickVisible()) return true;
+                if (!scroller) return false;
+
+                scroller.scrollTop = 0;
+                await new Promise((r) => setTimeout(r, 120));
+                if (tryClickVisible()) return true;
+
+                for (let step = 0; step < 30; step++) {{
+                    const prevTop = scroller.scrollTop;
+                    scroller.scrollTop = prevTop + Math.max(360, scroller.clientHeight * 0.85);
+                    await new Promise((r) => setTimeout(r, 180));
+                    if (tryClickVisible()) return true;
+                    if (scroller.scrollTop === prevTop) break;
                 }}
                 return false;
             }})()"#
@@ -672,7 +750,7 @@ impl CollectorManager {
     ) -> Result<ExtractedDomRoom> {
         let sel_json = serde_json::to_string(&self.rules.selectors)?;
         let fallback_json = serde_json::to_string(fallback_title)?;
-        let img_budget = if auto_download_media { 20 } else { 0 };
+        let img_budget = if auto_download_media { 40 } else { 0 };
         let js = format!(
             r#"(async () => {{
                 const S = {sel_json};
@@ -775,7 +853,13 @@ impl CollectorManager {
                         continue;
                     }}
 
-                    if (el.querySelector(S.sticker_el)) {{
+                    const stickerImg = el.querySelector(S.sticker_el);
+                    if (stickerImg) {{
+                        let dataUrl = null;
+                        if (i >= imgStartIdx && imgBudget > 0) {{
+                            dataUrl = await imgToDataUrl(stickerImg);
+                            if (dataUrl) imgBudget--;
+                        }}
                         items.push({{
                             item_kind: "message",
                             is_self: isSelf,
@@ -783,24 +867,52 @@ impl CollectorManager {
                             time_text: timeText,
                             msg_type: "sticker",
                             text: "貼圖",
+                            image_data_url: dataUrl,
                         }});
                         continue;
                     }}
 
                     const fileEl = el.querySelector(S.file_name);
                     if (fileEl) {{
+                        const sizeEl = el.querySelector('[class*="fileMessageContent-module__size__"]');
+                        const fname = fileEl.innerText.trim() || "檔案";
+                        const fsize = sizeEl ? sizeEl.innerText.trim() : "";
                         items.push({{
                             item_kind: "message",
                             is_self: isSelf,
                             sender,
                             time_text: timeText,
                             msg_type: "file",
-                            text: fileEl.innerText.trim() || "檔案",
+                            text: fsize ? `${{fname}} (${{fsize}})` : fname,
                         }});
                         continue;
                     }}
 
-                    if (el.querySelector(S.video_wrap)) {{
+                    const videoWrap = el.querySelector(S.video_wrap);
+                    if (videoWrap) {{
+                        let dataUrl = null;
+                        if (i >= imgStartIdx && imgBudget > 0) {{
+                            const vidEl = videoWrap.querySelector('video');
+                            const thumbImg = videoWrap.querySelector('img');
+                            if (vidEl && vidEl.src && vidEl.src.startsWith('blob:')) {{
+                                try {{
+                                    const resp = await fetch(vidEl.src);
+                                    const blob = await resp.blob();
+                                    if (blob.size <= 25 * 1024 * 1024) {{
+                                        dataUrl = await new Promise((resolve) => {{
+                                            const r = new FileReader();
+                                            r.onloadend = () => resolve(typeof r.result === 'string' ? r.result : null);
+                                            r.onerror = () => resolve(null);
+                                            r.readAsDataURL(blob);
+                                        }});
+                                    }}
+                                }} catch (_) {{}}
+                            }}
+                            if (!dataUrl && thumbImg) {{
+                                dataUrl = await imgToDataUrl(thumbImg);
+                            }}
+                            if (dataUrl) imgBudget--;
+                        }}
                         items.push({{
                             item_kind: "message",
                             is_self: isSelf,
@@ -808,11 +920,32 @@ impl CollectorManager {
                             time_text: timeText,
                             msg_type: "video",
                             text: "影片",
+                            image_data_url: dataUrl,
                         }});
                         continue;
                     }}
 
-                    if (el.querySelector(S.audio_wrap)) {{
+                    const audioWrap = el.querySelector(S.audio_wrap);
+                    if (audioWrap) {{
+                        let dataUrl = null;
+                        if (i >= imgStartIdx && imgBudget > 0) {{
+                            const audEl = audioWrap.querySelector('audio');
+                            if (audEl && audEl.src && audEl.src.startsWith('blob:')) {{
+                                try {{
+                                    const resp = await fetch(audEl.src);
+                                    const blob = await resp.blob();
+                                    if (blob.size <= 15 * 1024 * 1024) {{
+                                        dataUrl = await new Promise((resolve) => {{
+                                            const r = new FileReader();
+                                            r.onloadend = () => resolve(typeof r.result === 'string' ? r.result : null);
+                                            r.onerror = () => resolve(null);
+                                            r.readAsDataURL(blob);
+                                        }});
+                                    }}
+                                }} catch (_) {{}}
+                            }}
+                            if (dataUrl) imgBudget--;
+                        }}
                         items.push({{
                             item_kind: "message",
                             is_self: isSelf,
@@ -820,6 +953,7 @@ impl CollectorManager {
                             time_text: timeText,
                             msg_type: "audio",
                             text: "語音訊息",
+                            image_data_url: dataUrl,
                         }});
                         continue;
                     }}
@@ -1073,6 +1207,13 @@ fn ext_for_mime(mime: &str) -> &'static str {
         "image/jpeg" => "jpg",
         "image/gif" => "gif",
         "image/webp" => "webp",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/quicktime" => "mov",
+        "audio/mpeg" => "mp3",
+        "audio/mp4" | "audio/x-m4a" => "m4a",
+        "audio/wav" => "wav",
+        "audio/ogg" => "ogg",
         _ => "png",
     }
 }

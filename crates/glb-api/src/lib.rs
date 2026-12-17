@@ -31,9 +31,17 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::ServeDir;
 use tracing::info;
 
+/// Platform-specific host controls (implemented by `apps/desktop` via Tauri plugins;
+/// `None` in headless `glb-server` mode so the frontend stays 100% HTTP-only).
+pub trait HostControls: Send + Sync {
+    fn get_autostart(&self) -> Result<bool>;
+    fn set_autostart(&self, enabled: bool) -> Result<()>;
+}
+
 pub struct ApiConfig {
     pub store: Arc<BackupStore>,
     pub collector: Arc<CollectorManager>,
+    pub host: Option<Arc<dyn HostControls>>,
     pub session_token: Option<String>,
     pub loopback_host_guard: bool,
     pub static_web_dir: Option<PathBuf>,
@@ -43,6 +51,7 @@ pub struct ApiConfig {
 struct AppState {
     store: Arc<BackupStore>,
     collector: Arc<CollectorManager>,
+    host: Option<Arc<dyn HostControls>>,
     session_token: Option<String>,
     loopback_host_guard: bool,
 }
@@ -111,6 +120,17 @@ pub struct HtmlExportJson {
 }
 
 #[derive(Debug, Serialize)]
+pub struct AutostartStatus {
+    pub supported: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetAutostartRequest {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Serialize)]
 pub struct DiagnosticBundle {
     pub app_version: &'static str,
     pub edition: Edition,
@@ -126,6 +146,7 @@ pub fn build_router(cfg: ApiConfig) -> Router {
     let state = AppState {
         store: cfg.store,
         collector: cfg.collector,
+        host: cfg.host,
         session_token: cfg.session_token,
         loopback_host_guard: cfg.loopback_host_guard,
     };
@@ -162,6 +183,10 @@ pub fn build_router(cfg: ApiConfig) -> Router {
         .route("/search", get(search_messages))
         .route("/index/rebuild", post(rebuild_index))
         .route("/diagnostics", get(get_diagnostics))
+        .route(
+            "/system/autostart",
+            get(get_autostart).post(set_autostart),
+        )
         .route("/collector/status", get(get_collector_status))
         .route("/collector/login", post(start_collector_login))
         .route("/collector/logout", post(stop_collector_logout))
@@ -457,6 +482,39 @@ async fn get_diagnostics(
         message_count,
         line_pc_installed: detect_line_pc_installed(),
         exported_at: chrono::Local::now().fixed_offset().to_rfc3339(),
+    }))
+}
+
+async fn get_autostart(
+    State(state): State<AppState>,
+) -> Result<Json<AutostartStatus>, ApiError> {
+    let Some(ref host) = state.host else {
+        return Ok(Json(AutostartStatus {
+            supported: false,
+            enabled: false,
+        }));
+    };
+    let enabled = host.get_autostart()?;
+    Ok(Json(AutostartStatus {
+        supported: true,
+        enabled,
+    }))
+}
+
+async fn set_autostart(
+    State(state): State<AppState>,
+    Json(payload): Json<SetAutostartRequest>,
+) -> Result<Json<AutostartStatus>, ApiError> {
+    let Some(ref host) = state.host else {
+        return Ok(Json(AutostartStatus {
+            supported: false,
+            enabled: false,
+        }));
+    };
+    host.set_autostart(payload.enabled)?;
+    Ok(Json(AutostartStatus {
+        supported: true,
+        enabled: payload.enabled,
     }))
 }
 

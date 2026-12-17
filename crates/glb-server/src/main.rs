@@ -54,6 +54,7 @@ async fn main() -> Result<()> {
         ApiConfig {
             store,
             collector,
+            host: None,
             session_token: None,
             loopback_host_guard: cli.bind.ip().is_loopback(),
             static_web_dir: Some(cli.web_dir),

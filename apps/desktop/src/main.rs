@@ -1,24 +1,59 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use glb_api::{ApiConfig, spawn_server};
+use glb_api::{ApiConfig, HostControls, spawn_server};
 use glb_collector_chrome::CollectorManager;
-use glb_model::Edition;
+use glb_model::{CollectorPhase, Edition};
 use glb_store::BackupStore;
 use rand::Rng;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::{
-    Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartExt};
+use tauri_plugin_notification::NotificationExt;
 use tracing::info;
+
+struct DesktopHostControls {
+    app: AppHandle,
+}
+
+impl HostControls for DesktopHostControls {
+    fn get_autostart(&self) -> anyhow::Result<bool> {
+        self.app
+            .autolaunch()
+            .is_enabled()
+            .map_err(|e| anyhow::anyhow!("Failed to query autostart: {e}"))
+    }
+
+    fn set_autostart(&self, enabled: bool) -> anyhow::Result<()> {
+        let mgr = self.app.autolaunch();
+        if enabled {
+            mgr.enable()
+                .map_err(|e| anyhow::anyhow!("Failed to enable autostart: {e}"))
+        } else {
+            mgr.disable()
+                .map_err(|e| anyhow::anyhow!("Failed to disable autostart: {e}"))
+        }
+    }
+}
 
 fn generate_session_token() -> String {
     let mut bytes = [0u8; 32];
     rand::rng().fill(&mut bytes);
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn focus_main_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
 }
 
 fn main() {
@@ -30,6 +65,14 @@ fn main() {
         .init();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            focus_main_window(app);
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let backup_dir = app
                 .path()
@@ -55,14 +98,18 @@ fn main() {
             let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
             let token_for_api = token.clone();
             let store_for_api = Arc::clone(&store);
+            let host_controls: Arc<dyn HostControls> = Arc::new(DesktopHostControls {
+                app: app.handle().clone(),
+            });
 
-            let (bound_addr, collector_for_exit) = tauri::async_runtime::block_on(async move {
+            let (bound_addr, collector) = tauri::async_runtime::block_on(async move {
                 let collector = CollectorManager::new(collector_dir, Arc::clone(&store_for_api));
                 let addr = spawn_server(
                     bind_addr,
                     ApiConfig {
                         store: store_for_api,
                         collector: Arc::clone(&collector),
+                        host: Some(host_controls),
                         session_token: Some(token_for_api),
                         loopback_host_guard: true,
                         static_web_dir: None,
@@ -100,24 +147,22 @@ fn main() {
             let quit_item = MenuItem::with_id(app, "quit", "結束 Glacier", true, None::<&str>)?;
             let tray_menu = Menu::with_items(app, &[&sync_item, &open_item, &quit_item])?;
 
-            let mut tray_builder = TrayIconBuilder::new()
+            let collector_for_menu = Arc::clone(&collector);
+            let mut tray_builder = TrayIconBuilder::with_id("glb-tray")
                 .menu(&tray_menu)
                 .tooltip("Glacier for LINE")
                 .on_menu_event(move |app_handle, event| match event.id.as_ref() {
                     "sync" => {
-                        let c = Arc::clone(&collector_for_exit);
+                        let c = Arc::clone(&collector_for_menu);
                         tauri::async_runtime::spawn(async move {
                             let _ = c.run_sync_now().await;
                         });
                     }
                     "open" => {
-                        if let Some(w) = app_handle.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
+                        focus_main_window(app_handle);
                     }
                     "quit" => {
-                        let c = Arc::clone(&collector_for_exit);
+                        let c = Arc::clone(&collector_for_menu);
                         tauri::async_runtime::block_on(async move {
                             let _ = c.logout_and_stop().await;
                         });
@@ -131,10 +176,8 @@ fn main() {
                         button_state: MouseButtonState::Up,
                         ..
                     } = event
-                        && let Some(w) = tray.app_handle().get_webview_window("main")
                     {
-                        let _ = w.show();
-                        let _ = w.set_focus();
+                        focus_main_window(tray.app_handle());
                     }
                 });
 
@@ -142,6 +185,55 @@ fn main() {
                 tray_builder = tray_builder.icon(default_icon);
             }
             let _tray = tray_builder.build(app)?;
+
+            // Background observer: update tray tooltip & send native OS notification only when
+            // user action is required (session expired or collector error).
+            let app_for_obs = app.handle().clone();
+            let collector_for_obs = Arc::clone(&collector);
+            tauri::async_runtime::spawn(async move {
+                let mut prev_phase = CollectorPhase::Stopped;
+                let mut tick = tokio::time::interval(Duration::from_secs(3));
+                loop {
+                    tick.tick().await;
+                    let st = collector_for_obs.status();
+                    if st.phase != prev_phase {
+                        let tooltip = match st.phase {
+                            CollectorPhase::LoggedIn => "Glacier for LINE — 已連線（待命中）",
+                            CollectorPhase::Syncing => "Glacier for LINE — 正在備份中...",
+                            CollectorPhase::WaitingForQr => "Glacier for LINE — 等待掃碼登入",
+                            CollectorPhase::WaitingForPin => "Glacier for LINE — 請輸入手機認證碼",
+                            CollectorPhase::SessionExpired => {
+                                "Glacier for LINE — LINE 已登出，請重新登入"
+                            }
+                            CollectorPhase::Error => "Glacier for LINE — 備份發生異常",
+                            _ => "Glacier for LINE",
+                        };
+                        if let Some(tray) = app_for_obs.tray_by_id("glb-tray") {
+                            let _ = tray.set_tooltip(Some(tooltip));
+                        }
+
+                        if st.phase == CollectorPhase::SessionExpired {
+                            let _ = app_for_obs
+                                .notification()
+                                .builder()
+                                .title("Glacier for LINE：需要重新登入")
+                                .body("LINE 工作階段已登出，請開啟 Glacier 重新掃碼以繼續自動備份。")
+                                .show();
+                        } else if st.phase == CollectorPhase::Error
+                            && let Some(ref msg) = st.error_message
+                        {
+                            let _ = app_for_obs
+                                .notification()
+                                .builder()
+                                .title("Glacier for LINE：備份異常")
+                                .body(msg)
+                                .show();
+                        }
+
+                        prev_phase = st.phase;
+                    }
+                }
+            });
 
             Ok(())
         })

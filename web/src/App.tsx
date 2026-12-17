@@ -98,6 +98,12 @@ export function App() {
   const prevSyncAtRef = useRef<string | null>(null);
   const prevPhaseRef = useRef<string | null>(null);
 
+  // M3 Autostart state
+  const [autostart, setAutostart] = useState<{ supported: boolean; enabled: boolean }>({
+    supported: false,
+    enabled: false,
+  });
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mediaInputRef = useRef<HTMLInputElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -158,6 +164,7 @@ export function App() {
 
   useEffect(() => {
     void refreshCoreData();
+    void api.getAutostart().then(setAutostart).catch(() => {});
   }, [refreshCoreData]);
 
   // Poll Collector status (fast 1.5s during login/sync, gentle 10s when idle)
@@ -1470,6 +1477,37 @@ export function App() {
               />
             </div>
 
+            {autostart.supported && (
+              <div className="card" style={{ marginBottom: 16 }}>
+                <h3 style={{ marginTop: 0, marginBottom: 8 }}>
+                  {t.settingsAutostartTitle}
+                </h3>
+                <label
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    fontSize: 14,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={autostart.enabled}
+                    onChange={(e) =>
+                      void api
+                        .setAutostart(e.target.checked)
+                        .then(setAutostart)
+                        .catch((err) =>
+                          setErrorBanner(err instanceof Error ? err.message : String(err))
+                        )
+                    }
+                  />
+                  <span>{t.settingsAutostartLabel}</span>
+                </label>
+              </div>
+            )}
+
             <div className="card" style={{ marginBottom: 16 }}>
               <div className="stat-label">{t.languageLabel}</div>
               <select
@@ -1680,11 +1718,18 @@ function renderBubbleInner(
     const mime = m.media.mime ?? '';
     const fileName = m.media.path.split('/').pop() ?? m.media.path;
 
-    if (m.type === 'image' || m.type === 'gif' || mime.startsWith('image/')) {
+    if (mime.startsWith('image/') || m.type === 'image' || m.type === 'gif') {
+      const isSticker = m.type === 'sticker';
+      const isVideoThumb = m.type === 'video';
       return (
         <div>
           <img
             className="msg-image-thumb"
+            style={
+              isSticker
+                ? { maxWidth: 140, maxHeight: 140, objectFit: 'contain' }
+                : undefined
+            }
             src={url}
             alt={fileName}
             loading="lazy"
@@ -1697,6 +1742,12 @@ function renderBubbleInner(
               })
             }
           />
+          {isVideoThumb && (
+            <div style={{ marginTop: 6, fontSize: 11, color: 'var(--text-muted)' }}>
+              <span className="msg-badge">VIDEO</span>
+              {fileName}
+            </div>
+          )}
         </div>
       );
     }

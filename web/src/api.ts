@@ -283,6 +283,13 @@ export const api = {
       { method: 'POST' }
     ),
   getDiagnostics: () => apiFetch<Record<string, unknown>>('/api/diagnostics'),
+  getAutostart: () =>
+    apiFetch<{ supported: boolean; enabled: boolean }>('/api/system/autostart'),
+  setAutostart: (enabled: boolean) =>
+    apiFetch<{ supported: boolean; enabled: boolean }>('/api/system/autostart', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
   getCollectorStatus: () => apiFetch<CollectorStatus>('/api/collector/status'),
   startCollectorLogin: () =>
     apiFetch<CollectorStatus>('/api/collector/login', { method: 'POST' }),
