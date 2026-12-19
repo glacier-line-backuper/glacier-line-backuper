@@ -24,11 +24,13 @@ import {
   ChatSummary,
   CollectorConfig,
   CollectorStatus,
+  hasInjectedDesktopToken,
   ImportResult,
   MediaItem,
   MessageRecord,
   RemoteChatEntry,
   SearchHit,
+  setServerSessionToken,
   SystemStatus,
 } from './api';
 import { Locale, messages as i18n } from './i18n';
@@ -98,11 +100,19 @@ export function App() {
   const prevSyncAtRef = useRef<string | null>(null);
   const prevPhaseRef = useRef<string | null>(null);
 
-  // M3 Autostart state
+  // M3 Autostart & Rule Pack & Server Auth state
   const [autostart, setAutostart] = useState<{ supported: boolean; enabled: boolean }>({
     supported: false,
     enabled: false,
   });
+  const [rulePack, setRulePack] = useState<{
+    rule_version: number;
+    target_extension_version: string;
+  } | null>(null);
+  const [ruleUrlInput, setRuleUrlInput] = useState('');
+  const [authLocked, setAuthLocked] = useState(false);
+  const [loginPassword, setLoginPassword] = useState('');
+  const [loginError, setLoginError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mediaInputRef = useRef<HTMLInputElement | null>(null);
@@ -163,9 +173,39 @@ export function App() {
   }, [selectedChatId]);
 
   useEffect(() => {
-    void refreshCoreData();
-    void api.getAutostart().then(setAutostart).catch(() => {});
+    const boot = async () => {
+      if (!hasInjectedDesktopToken()) {
+        try {
+          const authInfo = await api.checkAuthRequired();
+          if (authInfo.required && !sessionStorage.getItem('glb.serverToken')) {
+            setAuthLocked(true);
+            return;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      void refreshCoreData();
+      void api.getAutostart().then(setAutostart).catch(() => {});
+      void api.getRulePackMeta().then(setRulePack).catch(() => {});
+    };
+    void boot();
   }, [refreshCoreData]);
+
+  const handleServerUnlock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginError(null);
+    try {
+      const { token } = await api.loginWithPassword(loginPassword);
+      setServerSessionToken(token);
+      setAuthLocked(false);
+      setLoginPassword('');
+      void refreshCoreData();
+      void api.getRulePackMeta().then(setRulePack).catch(() => {});
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   // Poll Collector status (fast 1.5s during login/sync, gentle 10s when idle)
   useEffect(() => {
@@ -514,6 +554,54 @@ export function App() {
       )}
     </div>
   );
+
+  if (authLocked) {
+    return (
+      <div
+        style={{
+          height: '100vh',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: 20,
+        }}
+      >
+        <form
+          className="card"
+          style={{ width: '100%', maxWidth: 380 }}
+          onSubmit={(e) => void handleServerUnlock(e)}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 12 }}>
+            <Snowflake size={22} color="#38bdf8" />
+            <h2 style={{ margin: 0, fontSize: 18 }}>{t.serverLoginTitle}</h2>
+          </div>
+          <p style={{ fontSize: 13, color: 'var(--text-muted)', marginTop: 0 }}>
+            {t.serverLoginPrompt}
+          </p>
+          <input
+            type="password"
+            className="input"
+            style={{ width: '100%', marginBottom: 12 }}
+            value={loginPassword}
+            onChange={(e) => setLoginPassword(e.target.value)}
+            autoFocus
+          />
+          {loginError && (
+            <div style={{ color: '#ef4444', fontSize: 13, marginBottom: 10 }}>
+              {loginError}
+            </div>
+          )}
+          <button
+            type="submit"
+            className="btn btn-primary"
+            style={{ width: '100%', justifyContent: 'center' }}
+          >
+            {t.serverLoginBtn}
+          </button>
+        </form>
+      </div>
+    );
+  }
 
   return (
     <div className="layout">
@@ -1540,6 +1628,41 @@ export function App() {
                 <RefreshCw size={15} />
                 {t.rebuildBtn}
               </button>
+            </div>
+
+            <div className="card" style={{ marginBottom: 16 }}>
+              <h3 style={{ marginTop: 0, marginBottom: 6 }}>{t.rulesTitle}</h3>
+              <p style={{ fontSize: 13, color: 'var(--text-muted)', marginTop: 0 }}>
+                {t.rulesDesc}
+                {rulePack &&
+                  ` (v${rulePack.rule_version} · LINE ext ${rulePack.target_extension_version})`}
+              </p>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                <input
+                  className="input"
+                  style={{ flex: 1, minWidth: 240 }}
+                  value={ruleUrlInput}
+                  onChange={(e) => setRuleUrlInput(e.target.value)}
+                  placeholder={t.rulesUrlPlaceholder}
+                />
+                <button
+                  className="btn"
+                  onClick={() =>
+                    void api
+                      .updateRulePack(ruleUrlInput.trim())
+                      .then((meta) => {
+                        setRulePack(meta);
+                        setRuleUrlInput('');
+                      })
+                      .catch((err) =>
+                        setErrorBanner(err instanceof Error ? err.message : String(err))
+                      )
+                  }
+                >
+                  <RefreshCw size={14} />
+                  {t.rulesUpdateBtn}
+                </button>
+              </div>
             </div>
 
             <div className="card">

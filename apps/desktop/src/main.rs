@@ -111,6 +111,7 @@ fn main() {
                         collector: Arc::clone(&collector),
                         host: Some(host_controls),
                         session_token: Some(token_for_api),
+                        auth_password: None,
                         loopback_host_guard: true,
                         static_web_dir: None,
                     },

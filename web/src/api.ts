@@ -156,8 +156,26 @@ export interface CollectorStatus {
   config: CollectorConfig;
 }
 
+const SS_SERVER_TOKEN = 'glb.serverToken';
+
 function getConfig(): GlbBootstrap {
-  return window.__GLB_BOOTSTRAP__ ?? { apiBaseUrl: '' };
+  if (window.__GLB_BOOTSTRAP__) {
+    return window.__GLB_BOOTSTRAP__;
+  }
+  const savedToken = sessionStorage.getItem(SS_SERVER_TOKEN) ?? undefined;
+  return { apiBaseUrl: '', token: savedToken };
+}
+
+export function setServerSessionToken(token: string | null) {
+  if (token) {
+    sessionStorage.setItem(SS_SERVER_TOKEN, token);
+  } else {
+    sessionStorage.removeItem(SS_SERVER_TOKEN);
+  }
+}
+
+export function hasInjectedDesktopToken(): boolean {
+  return Boolean(window.__GLB_BOOTSTRAP__?.token);
 }
 
 export function buildMediaUrl(chatId: string, relMediaPath: string): string {
@@ -306,4 +324,23 @@ export const api = {
     }),
   triggerCollectorSync: () =>
     apiFetch<CollectorStatus>('/api/collector/sync', { method: 'POST' }),
+  checkAuthRequired: () =>
+    apiFetch<{ required: boolean }>('/api/auth/required'),
+  loginWithPassword: (password: string) =>
+    apiFetch<{ token: string }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+  getRulePackMeta: () =>
+    apiFetch<{ rule_version: number; target_extension_version: string }>(
+      '/api/collector/rules'
+    ),
+  updateRulePack: (url?: string) =>
+    apiFetch<{ rule_version: number; target_extension_version: string }>(
+      '/api/collector/rules/update',
+      {
+        method: 'POST',
+        body: JSON.stringify({ url: url || undefined }),
+      }
+    ),
 };

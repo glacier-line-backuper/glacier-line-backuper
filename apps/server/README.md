@@ -1,0 +1,28 @@
+# Glacier LINE Backuper — 專業版（Server / Docker）
+
+適合有 Linux 主機、VPS、Synology / QNAP / Unraid NAS 的進階使用者，支援 **24 小時持續備份**。
+
+## 打包模式
+- 基底映像檔：`jlesage/docker-baseimage-gui:ubuntu-24.04-v4`（內建 Xvnc + Openbox + noVNC）
+- 啟動時自動下載官方 Chrome for Testing 與 LINE 擴充功能至 `/config/collector/runtime/`，映像檔本身**不重新散布**第三方程式。
+- 與大眾版 Desktop 共用 100% 相同的核心程式碼、網頁介面與備份正本格式。
+
+## 快速啟動
+
+```bash
+cd apps/server
+# 1. 編輯 docker-compose.yml，務必修改 GLB_AUTH_PASSWORD 與 VNC_PASSWORD
+docker compose up -d --build
+```
+
+啟動後以瀏覽器開啟 `http://<你的主機IP>:8080`，輸入 `GLB_AUTH_PASSWORD` 即可登入管理介面並於「**自動備份**」頁面掃碼綁定 LINE。
+
+## 安全性建議
+> ⚠️ 容器內保存已登入的 LINE 工作階段，**切勿將 8080 或 5800 埠直接無保護暴露於公網**。
+
+- 務必設定強密碼 `GLB_AUTH_PASSWORD` 與 `VNC_PASSWORD`。
+- `docker-compose.yml` 預設將 noVNC（`:5800`）僅綁定於 `127.0.0.1`。
+- 建議透過 **Tailscale / WireGuard** 存取，或置於啟用 HTTPS（TLS）與雙重驗證的反向代理（Caddy / Nginx / Cloudflare Tunnel）後方。
+
+## 與大眾版 Desktop 互相遷移
+只要將大眾版的 `~/Documents/GLB/` 資料夾完整複製到伺服器的 `./backup/` 目錄，啟動容器時 `glb-server` 會自動從 `messages.jsonl` 重建 SQLite 全文搜尋索引；反之亦然。

@@ -1,0 +1,33 @@
+services:
+  glacier:
+    build:
+      context: ../..
+      dockerfile: apps/server/Dockerfile
+    container_name: glacier-line-backuper
+    restart: unless-stopped
+    shm_size: "1gb"
+    ports:
+      # Glacier Web UI & API (recommend placing behind Tailscale or HTTPS reverse proxy)
+      - "8080:8080"
+      # Optional jlesage noVNC debug display — bound ONLY to localhost for security
+      - "127.0.0.1:5800:5800"
+    volumes:
+      # Canonical JSONL + media backup folder (compatible 100% with GLB Desktop ~/Documents/GLB)
+      - ./backup:/backup
+      # Persistent SQLite index, Chrome for Testing runtime, LINE profile & collector settings
+      - ./config:/config
+    environment:
+      - USER_ID=1000
+      - GROUP_ID=1000
+      - TZ=Asia/Taipei
+      # REQUIRED: Protect Glacier Web UI with a strong password
+      - GLB_AUTH_PASSWORD=change-this-strong-password
+      # REQUIRED: Protect optional noVNC display
+      - VNC_PASSWORD=change-this-vnc-password
+      # Optional: Alert via Telegram Bot when LINE session expires or errors occur
+      # - GLB_TELEGRAM_BOT_TOKEN=123456:ABC-DEF...
+      # - GLB_TELEGRAM_CHAT_ID=987654321
+      # Optional: Alert via Discord / Slack / n8n / Home Assistant Webhook
+      # - GLB_WEBHOOK_URL=https://hooks.example.com/...
+      # Optional: Override remote DOM selector rule pack URL
+      # - GLB_RULES_URL=https://raw.githubusercontent.com/<owner>/glacier-line-backuper/main/rules/chrome-ext.json

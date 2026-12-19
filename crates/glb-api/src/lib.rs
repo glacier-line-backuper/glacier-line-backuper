@@ -23,6 +23,7 @@ use glb_model::{
 };
 use glb_store::{BackupStore, guess_mime_from_filename};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -43,6 +44,8 @@ pub struct ApiConfig {
     pub collector: Arc<CollectorManager>,
     pub host: Option<Arc<dyn HostControls>>,
     pub session_token: Option<String>,
+    /// Optional password for Server Edition web UI login (`GLB_AUTH_PASSWORD`).
+    pub auth_password: Option<String>,
     pub loopback_host_guard: bool,
     pub static_web_dir: Option<PathBuf>,
 }
@@ -53,6 +56,7 @@ struct AppState {
     collector: Arc<CollectorManager>,
     host: Option<Arc<dyn HostControls>>,
     session_token: Option<String>,
+    auth_password_hash: Option<[u8; 32]>,
     loopback_host_guard: bool,
 }
 
@@ -130,6 +134,32 @@ pub struct SetAutostartRequest {
     pub enabled: bool,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct AuthLoginRequest {
+    pub password: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AuthRequiredResponse {
+    pub required: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AuthLoginResponse {
+    pub token: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RulePackMeta {
+    pub rule_version: u32,
+    pub target_extension_version: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateRulesRequest {
+    pub url: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct DiagnosticBundle {
     pub app_version: &'static str,
@@ -143,11 +173,29 @@ pub struct DiagnosticBundle {
 }
 
 pub fn build_router(cfg: ApiConfig) -> Router {
+    let auth_password_hash = cfg
+        .auth_password
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .map(|p| -> [u8; 32] { Sha256::digest(p.as_bytes()).into() });
+
+    // If Server password auth is enabled without an explicit session_token, derive a deterministic
+    // bearer token from the password hash so browser sessions survive container restarts.
+    let session_token = cfg.session_token.or_else(|| {
+        auth_password_hash.map(|h| {
+            let mut hasher = Sha256::new();
+            hasher.update(b"glb-session-v1:");
+            hasher.update(h);
+            hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+        })
+    });
+
     let state = AppState {
         store: cfg.store,
         collector: cfg.collector,
         host: cfg.host,
-        session_token: cfg.session_token,
+        session_token,
+        auth_password_hash,
         loopback_host_guard: cfg.loopback_host_guard,
     };
 
@@ -168,6 +216,11 @@ pub fn build_router(cfg: ApiConfig) -> Router {
             header::AUTHORIZATION,
             header::HeaderName::from_static("x-glb-token"),
         ]);
+
+    let public_auth_routes = Router::new()
+        .route("/auth/required", get(get_auth_required))
+        .route("/auth/login", post(post_auth_login))
+        .with_state(state.clone());
 
     let api_routes = Router::new()
         .route("/capabilities", get(get_capabilities))
@@ -193,6 +246,8 @@ pub fn build_router(cfg: ApiConfig) -> Router {
         .route("/collector/chats", get(list_collector_chats))
         .route("/collector/config", post(save_collector_config))
         .route("/collector/sync", post(trigger_collector_sync))
+        .route("/collector/rules", get(get_collector_rules))
+        .route("/collector/rules/update", post(update_collector_rules))
         // Allow up to 128 MB `.txt` or media uploads
         .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .route_layer(middleware::from_fn_with_state(
@@ -201,7 +256,9 @@ pub fn build_router(cfg: ApiConfig) -> Router {
         ))
         .with_state(state);
 
-    let mut app = Router::new().nest("/api", api_routes).layer(cors);
+    let mut app = Router::new()
+        .nest("/api", public_auth_routes.merge(api_routes))
+        .layer(cors);
 
     if let Some(web_dir) = cfg.static_web_dir
         && web_dir.exists()
@@ -515,6 +572,70 @@ async fn set_autostart(
     Ok(Json(AutostartStatus {
         supported: true,
         enabled: payload.enabled,
+    }))
+}
+
+async fn get_auth_required(State(state): State<AppState>) -> Json<AuthRequiredResponse> {
+    Json(AuthRequiredResponse {
+        required: state.auth_password_hash.is_some(),
+    })
+}
+
+async fn post_auth_login(
+    State(state): State<AppState>,
+    Json(payload): Json<AuthLoginRequest>,
+) -> Result<Json<AuthLoginResponse>, ApiError> {
+    let Some(expected_hash) = state.auth_password_hash else {
+        return Ok(Json(AuthLoginResponse {
+            token: state.session_token.unwrap_or_default(),
+        }));
+    };
+    let provided_hash: [u8; 32] = Sha256::digest(payload.password.as_bytes()).into();
+    // Constant-time byte comparison
+    let mut diff = 0u8;
+    for (a, b) in expected_hash.iter().zip(provided_hash.iter()) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return Err(ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            message: "密碼錯誤".to_string(),
+        });
+    }
+    Ok(Json(AuthLoginResponse {
+        token: state.session_token.unwrap_or_default(),
+    }))
+}
+
+async fn get_collector_rules(State(state): State<AppState>) -> Json<RulePackMeta> {
+    let r = state.collector.current_rules();
+    Json(RulePackMeta {
+        rule_version: r.rule_version,
+        target_extension_version: r.target_extension_version,
+    })
+}
+
+async fn update_collector_rules(
+    State(state): State<AppState>,
+    Json(payload): Json<UpdateRulesRequest>,
+) -> Result<Json<RulePackMeta>, ApiError> {
+    let url = payload
+        .url
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("GLB_RULES_URL").ok())
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "尚未設定規則包更新網址（請於表單輸入或設定環境變數 GLB_RULES_URL）",
+            )
+        })?;
+    let updated = state
+        .collector
+        .update_rules_from_url(&url)
+        .await
+        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    Ok(Json(RulePackMeta {
+        rule_version: updated.rule_version,
+        target_extension_version: updated.target_extension_version,
     }))
 }
 

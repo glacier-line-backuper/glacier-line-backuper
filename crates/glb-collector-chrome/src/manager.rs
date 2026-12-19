@@ -80,7 +80,8 @@ struct ExtractedDomItem {
 pub struct CollectorManager {
     collector_dir: PathBuf,
     config_path: PathBuf,
-    rules: ChromeExtRulePack,
+    rules_path: PathBuf,
+    rules: Arc<RwLock<ChromeExtRulePack>>,
     store: Arc<BackupStore>,
     state: Arc<RwLock<SharedState>>,
     session: Arc<AsyncMutex<Option<LineBrowserSession>>>,
@@ -96,14 +97,15 @@ impl CollectorManager {
             .and_then(|s| serde_json::from_str::<CollectorConfig>(&s).ok())
             .unwrap_or_default();
 
-        let rules_override = collector_dir.join("chrome-ext.json");
-        let rules = ChromeExtRulePack::load_or_builtin(Some(&rules_override))
+        let rules_path = collector_dir.join("chrome-ext.json");
+        let rules = ChromeExtRulePack::load_or_builtin(Some(&rules_path))
             .unwrap_or_else(|_| ChromeExtRulePack::builtin());
 
         let mgr = Arc::new(Self {
             collector_dir,
             config_path,
-            rules,
+            rules_path,
+            rules: Arc::new(RwLock::new(rules)),
             store,
             state: Arc::new(RwLock::new(SharedState {
                 phase: CollectorPhase::Stopped,
@@ -193,6 +195,61 @@ impl CollectorManager {
             error_message: st.error_message.clone(),
             config: st.config.clone(),
         }
+    }
+
+    pub fn current_rules(&self) -> ChromeExtRulePack {
+        self.rules.read().unwrap().clone()
+    }
+
+    fn selectors_json(&self) -> Result<String> {
+        let guard = self.rules.read().unwrap();
+        Ok(serde_json::to_string(&guard.selectors)?)
+    }
+
+    /// Fetch, validate, persist, and hot-reload a newer DOM selector rule pack from an HTTPS URL.
+    pub async fn update_rules_from_url(&self, url: &str) -> Result<ChromeExtRulePack> {
+        let trimmed = url.trim();
+        let allowed_scheme = trimmed.starts_with("https://")
+            || trimmed.starts_with("http://127.0.0.1")
+            || trimmed.starts_with("http://localhost");
+        if !allowed_scheme {
+            anyhow::bail!("規則包網址必須使用 HTTPS");
+        }
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()?;
+        let body = client
+            .get(trimmed)
+            .send()
+            .await
+            .with_context(|| format!("無法下載規則包: {trimmed}"))?
+            .error_for_status()?
+            .text()
+            .await?;
+
+        let parsed: ChromeExtRulePack =
+            serde_json::from_str(&body).context("規則包 JSON 格式無效")?;
+
+        let cur_ver = self.rules.read().unwrap().rule_version;
+        if parsed.rule_version < cur_ver {
+            anyhow::bail!(
+                "遠端規則包版本 (v{}) 舊於目前版本 (v{})，已略過",
+                parsed.rule_version,
+                cur_ver
+            );
+        }
+
+        let tmp_path = self.rules_path.with_extension("json.tmp");
+        fs::write(&tmp_path, serde_json::to_string_pretty(&parsed)?)?;
+        fs::rename(&tmp_path, &self.rules_path)?;
+
+        *self.rules.write().unwrap() = parsed.clone();
+        info!(
+            "Hot-reloaded DOM rule pack v{} (target LINE ext {})",
+            parsed.rule_version, parsed.target_extension_version
+        );
+        Ok(parsed)
     }
 
     pub fn update_config(&self, next_cfg: CollectorConfig) -> Result<CollectorConfig> {
@@ -557,7 +614,7 @@ impl CollectorManager {
     }
 
     async fn probe_login_dom(&self, page: &Page) -> Result<LoginProbeResult> {
-        let sel_json = serde_json::to_string(&self.rules.selectors)?;
+        let sel_json = self.selectors_json()?;
         let js = format!(
             r#"(() => {{
                 const S = {sel_json};
@@ -605,7 +662,7 @@ impl CollectorManager {
     }
 
     async fn detect_own_profile_name(&self, page: &Page) -> Result<Option<String>> {
-        let sel_json = serde_json::to_string(&self.rules.selectors)?;
+        let sel_json = self.selectors_json()?;
         let js = format!(
             r#"(() => {{
                 const S = {sel_json};
@@ -620,7 +677,7 @@ impl CollectorManager {
     }
 
     async fn switch_to_chats_tab(&self, page: &Page) -> Result<()> {
-        let sel_json = serde_json::to_string(&self.rules.selectors)?;
+        let sel_json = self.selectors_json()?;
         let js = format!(
             r#"(() => {{
                 const S = {sel_json};
@@ -638,7 +695,7 @@ impl CollectorManager {
     }
 
     async fn scrape_chat_list(&self, page: &Page) -> Result<Vec<RawRemoteChat>> {
-        let sel_json = serde_json::to_string(&self.rules.selectors)?;
+        let sel_json = self.selectors_json()?;
         let js = format!(
             r#"(async () => {{
                 const S = {sel_json};
@@ -700,7 +757,7 @@ impl CollectorManager {
     }
 
     async fn click_chat_by_title(&self, page: &Page, target_title: &str) -> Result<bool> {
-        let sel_json = serde_json::to_string(&self.rules.selectors)?;
+        let sel_json = self.selectors_json()?;
         let target_json = serde_json::to_string(target_title)?;
         let js = format!(
             r#"(async () => {{
@@ -748,7 +805,7 @@ impl CollectorManager {
         fallback_title: &str,
         auto_download_media: bool,
     ) -> Result<ExtractedDomRoom> {
-        let sel_json = serde_json::to_string(&self.rules.selectors)?;
+        let sel_json = self.selectors_json()?;
         let fallback_json = serde_json::to_string(fallback_title)?;
         let img_budget = if auto_download_media { 40 } else { 0 };
         let js = format!(
