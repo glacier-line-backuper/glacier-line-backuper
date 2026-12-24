@@ -230,6 +230,29 @@ pub struct ImportResult {
     pub parsed_count: usize,
     pub appended_count: usize,
     pub duplicate_count: usize,
+    #[serde(default)]
+    pub unsent_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatLinkItem {
+    pub chat_id: String,
+    pub seq: u64,
+    pub timestamp: DateTime<FixedOffset>,
+    pub sender: Sender,
+    pub url: String,
+    pub context_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntegrityReport {
+    pub chats_checked: usize,
+    pub messages_checked: usize,
+    pub media_files_verified: usize,
+    pub media_missing: Vec<String>,
+    pub media_hash_mismatch: Vec<String>,
+    pub malformed_lines: Vec<String>,
+    pub healthy: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,6 +284,8 @@ pub struct CollectorConfig {
     #[serde(default = "default_true")]
     pub auto_download_media: bool,
     #[serde(default)]
+    pub preserve_unread_badge: bool,
+    #[serde(default)]
     pub paused_until: Option<DateTime<FixedOffset>>,
 }
 
@@ -275,6 +300,7 @@ impl Default for CollectorConfig {
             excluded_chat_titles: Vec::new(),
             self_display_name: None,
             auto_download_media: true,
+            preserve_unread_badge: false,
             paused_until: None,
         }
     }
@@ -299,8 +325,14 @@ pub struct RemoteChatEntry {
 pub struct SyncSummary {
     pub finished_at: DateTime<FixedOffset>,
     pub chats_synced: usize,
+    #[serde(default)]
+    pub chats_skipped_unchanged: usize,
+    #[serde(default)]
+    pub chats_deferred_unread: usize,
     pub messages_appended: usize,
     pub images_saved: usize,
+    #[serde(default)]
+    pub unsent_detected: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

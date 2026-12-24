@@ -1,17 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
   Download,
+  ExternalLink,
   FileText,
   FileUp,
   FolderArchive,
   Image as ImageIcon,
   LayoutDashboard,
   MessageSquare,
+  PanelRight,
   Paperclip,
+  Pin,
   QrCode,
   RefreshCw,
   Search,
   Settings,
+  ShieldCheck,
   Snowflake,
   UserCheck,
   X,
@@ -19,13 +24,16 @@ import {
 import {
   api,
   buildMediaUrl,
+  buildZipExportUrl,
   Capabilities,
   ChatInfo,
+  ChatLinkItem,
   ChatSummary,
   CollectorConfig,
   CollectorStatus,
   hasInjectedDesktopToken,
   ImportResult,
+  IntegrityReport,
   MediaItem,
   MessageRecord,
   RemoteChatEntry,
@@ -43,6 +51,7 @@ const LS_CHAT_SELF_MAP = 'glb.chatSelfMap';
 const LS_ONBOARDED = 'glb.onboarded';
 const LS_LOCALE = 'glb.locale';
 const LS_THEME = 'glb.theme';
+const LS_PINNED_CHATS = 'glb.pinnedChats';
 
 interface LightboxState {
   url: string;
@@ -146,6 +155,20 @@ export function App() {
   const [backupDirInput, setBackupDirInput] = useState('');
   const [showWizard, setShowWizard] = useState(false);
   const [wizardStep, setWizardStep] = useState<1 | 2 | 3 | 4>(1);
+  const [chatFilter, setChatFilter] = useState('');
+  const [pinnedChats, setPinnedChats] = useState<string[]>(() => {
+    try {
+      return JSON.parse(localStorage.getItem(LS_PINNED_CHATS) ?? '[]');
+    } catch {
+      return [];
+    }
+  });
+  const [showCabinet, setShowCabinet] = useState(false);
+  const [cabinetTab, setCabinetTab] = useState<'photos' | 'files' | 'links'>('photos');
+  const [cabinetMedia, setCabinetMedia] = useState<MediaItem[]>([]);
+  const [cabinetLinks, setCabinetLinks] = useState<ChatLinkItem[]>([]);
+  const [integrityReport, setIntegrityReport] = useState<IntegrityReport | null>(null);
+  const [verifyingIntegrity, setVerifyingIntegrity] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mediaInputRef = useRef<HTMLInputElement | null>(null);
@@ -509,6 +532,83 @@ export function App() {
       triggerBrowserBlobDownload(blob, filename);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleExportZip = async (chatId: string) => {
+    setErrorBanner(null);
+    try {
+      const saved = await api.saveChatZipToDownloads(
+        chatId,
+        activeSelfName || undefined
+      );
+      if (saved.supported && saved.saved_path) {
+        showSavedNotice(saved.saved_path);
+        return;
+      }
+      const zipUrl = buildZipExportUrl(chatId, activeSelfName || undefined);
+      const fetched = await fetch(zipUrl);
+      if (!fetched.ok) throw new Error(`HTTP ${fetched.status}`);
+      const blob = await fetched.blob();
+      const safeTitle = (selectedChatInfo?.title ?? 'chat').replace(/[/\\:*?"<>|]/g, '_');
+      triggerBrowserBlobDownload(blob, `${safeTitle}.zip`);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const togglePinChat = (chatId: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setPinnedChats((prev) => {
+      const exists = prev.includes(chatId);
+      const next = exists ? prev.filter((id) => id !== chatId) : [chatId, ...prev];
+      localStorage.setItem(LS_PINNED_CHATS, JSON.stringify(next));
+      return next;
+    });
+  };
+
+  const filteredAndSortedChats = useMemo(() => {
+    const q = chatFilter.trim().toLowerCase();
+    const pinnedSet = new Set(pinnedChats);
+    return chats
+      .filter((c) => {
+        if (!q) return true;
+        return (
+          c.title.toLowerCase().includes(q) ||
+          (c.last_message_preview ?? '').toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        const ap = pinnedSet.has(a.chat_id) ? 0 : 1;
+        const bp = pinnedSet.has(b.chat_id) ? 0 : 1;
+        return ap - bp;
+      });
+  }, [chats, chatFilter, pinnedChats]);
+
+  useEffect(() => {
+    if (tab === 'chats' && showCabinet && selectedChatId) {
+      void Promise.all([
+        api.listMedia(selectedChatId),
+        api.getChatLinks(selectedChatId),
+      ])
+        .then(([mList, lList]) => {
+          setCabinetMedia(mList);
+          setCabinetLinks(lList);
+        })
+        .catch(() => {});
+    }
+  }, [tab, showCabinet, selectedChatId, chatMessages.length]);
+
+  const handleVerifyIntegrity = async () => {
+    setVerifyingIntegrity(true);
+    setErrorBanner(null);
+    try {
+      const rep = await api.verifyIntegrity();
+      setIntegrityReport(rep);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    } finally {
+      setVerifyingIntegrity(false);
     }
   };
 
@@ -1179,7 +1279,14 @@ export function App() {
                         {t.lastSyncLabel}：{formatTimestamp(collector.last_sync.finished_at)}（
                         {collector.last_sync.chats_synced} chats · +
                         {collector.last_sync.messages_appended} msgs · +
-                        {collector.last_sync.images_saved} imgs）
+                        {collector.last_sync.images_saved} media
+                        {(collector.last_sync.chats_skipped_unchanged ?? 0) > 0 &&
+                          ` · ⚡ ${collector.last_sync.chats_skipped_unchanged} ${t.syncSkippedLabel}`}
+                        {(collector.last_sync.chats_deferred_unread ?? 0) > 0 &&
+                          ` · 🔴 ${collector.last_sync.chats_deferred_unread} ${t.syncDeferredUnreadLabel}`}
+                        {(collector.last_sync.unsent_detected ?? 0) > 0 &&
+                          ` · ⚠️ ${collector.last_sync.unsent_detected} ${t.syncUnsentCaughtLabel}`}
+                        ）
                       </div>
                     )}
                   </div>
@@ -1276,6 +1383,29 @@ export function App() {
                         }
                       />
                       <span>{t.autoDownloadMedia}</span>
+                    </label>
+                  </div>
+
+                  <div style={{ marginTop: 10 }}>
+                    <label
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        fontSize: 14,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={Boolean(collector.config.preserve_unread_badge)}
+                        onChange={(e) =>
+                          void updateCollectorCfg({
+                            preserve_unread_badge: e.target.checked,
+                          })
+                        }
+                      />
+                      <span>{t.preserveUnreadBadge}</span>
                     </label>
                   </div>
 
@@ -1453,10 +1583,19 @@ export function App() {
           <div className="chats-shell">
             <div className="chat-list-pane">
               <div className="chat-list-header">
-                {t.navChats} ({chats.length})
+                <div style={{ marginBottom: 8 }}>
+                  {t.navChats} ({filteredAndSortedChats.length}/{chats.length})
+                </div>
+                <input
+                  className="input"
+                  style={{ width: '100%', padding: '6px 10px', fontSize: 12 }}
+                  value={chatFilter}
+                  onChange={(e) => setChatFilter(e.target.value)}
+                  placeholder={t.chatFilterPlaceholder}
+                />
               </div>
               <div className="chat-list-scroll">
-                {chats.length === 0 ? (
+                {filteredAndSortedChats.length === 0 ? (
                   <div
                     style={{
                       padding: 20,
@@ -1464,31 +1603,61 @@ export function App() {
                       color: 'var(--text-muted)',
                     }}
                   >
-                    {t.noChatsYet}
+                    {chats.length === 0 ? t.noChatsYet : t.noSearchResults}
                   </div>
                 ) : (
-                  chats.map((c) => (
-                    <div
-                      key={c.chat_id}
-                      className={`chat-item ${
-                        selectedChatId === c.chat_id ? 'selected' : ''
-                      }`}
-                      onClick={() => {
-                        setHighlightSeq(null);
-                        setSelectedChatId(c.chat_id);
-                      }}
-                    >
-                      <div className="chat-item-top">
-                        <span className="chat-item-title">{c.title}</span>
-                        <span className="chat-item-count">
-                          {c.message_count.toLocaleString()}
-                        </span>
+                  filteredAndSortedChats.map((c) => {
+                    const isPinned = pinnedChats.includes(c.chat_id);
+                    return (
+                      <div
+                        key={c.chat_id}
+                        className={`chat-item ${
+                          selectedChatId === c.chat_id ? 'selected' : ''
+                        }`}
+                        onClick={() => {
+                          setHighlightSeq(null);
+                          setSelectedChatId(c.chat_id);
+                        }}
+                      >
+                        <div className="chat-item-top">
+                          <span
+                            className="chat-item-title"
+                            style={{ display: 'flex', alignItems: 'center', gap: 5 }}
+                          >
+                            {isPinned && (
+                              <Pin size={12} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                            )}
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                              {c.title}
+                            </span>
+                          </span>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            <span className="chat-item-count">
+                              {c.message_count.toLocaleString()}
+                            </span>
+                            <button
+                              type="button"
+                              title={t.pinChatTitle}
+                              onClick={(e) => togglePinChat(c.chat_id, e)}
+                              style={{
+                                border: 'none',
+                                background: 'transparent',
+                                cursor: 'pointer',
+                                padding: 2,
+                                color: isPinned ? 'var(--accent)' : 'var(--text-muted)',
+                                opacity: isPinned ? 1 : 0.45,
+                              }}
+                            >
+                              <Pin size={12} />
+                            </button>
+                          </span>
+                        </div>
+                        <div className="chat-item-preview">
+                          {c.last_message_preview ?? ''}
+                        </div>
                       </div>
-                      <div className="chat-item-preview">
-                        {c.last_message_preview ?? ''}
-                      </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>
@@ -1576,6 +1745,23 @@ export function App() {
                         <Download size={14} />
                         {t.exportHtml}
                       </button>
+
+                      <button
+                        className="btn"
+                        onClick={() => void handleExportZip(selectedChatInfo.chat_id)}
+                      >
+                        <Archive size={14} />
+                        {t.exportZip}
+                      </button>
+
+                      <button
+                        type="button"
+                        className={`btn ${showCabinet ? 'btn-primary' : ''}`}
+                        onClick={() => setShowCabinet((v) => !v)}
+                      >
+                        <PanelRight size={14} />
+                        {t.cabinetBtn}
+                      </button>
                     </div>
                   </div>
 
@@ -1607,25 +1793,229 @@ export function App() {
                     onChange={(e) => void handleMediaFilesSelected(e.target.files)}
                   />
 
-                  <div className="chat-messages-scroll" ref={scrollContainerRef}>
-                    {chatMessages.length > 0 && chatMessages[0].seq > 1 && (
-                      <div style={{ textAlign: 'center', marginBottom: 14 }}>
-                        <button className="btn" onClick={() => void handleLoadEarlier()}>
-                          {t.loadEarlier}
-                        </button>
-                      </div>
-                    )}
+                  <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
+                    <div className="chat-messages-scroll" ref={scrollContainerRef}>
+                      {chatMessages.length > 0 && chatMessages[0].seq > 1 && (
+                        <div style={{ textAlign: 'center', marginBottom: 14 }}>
+                          <button className="btn" onClick={() => void handleLoadEarlier()}>
+                            {t.loadEarlier}
+                          </button>
+                        </div>
+                      )}
 
-                    {renderMessageList({
-                      messages: chatMessages,
-                      highlightSeq,
-                      selfName: activeSelfName,
-                      attachLabel: t.attachOriginal,
-                      downloadLabel: t.downloadOriginal,
-                      onAttachSeq: (seq) => triggerAttachMedia(seq),
-                      onOpenLightbox: setLightbox,
-                      onDownloadMedia: handleDownloadMedia,
-                    })}
+                      {renderMessageList({
+                        messages: chatMessages,
+                        highlightSeq,
+                        selfName: activeSelfName,
+                        attachLabel: t.attachOriginal,
+                        downloadLabel: t.downloadOriginal,
+                        unsentLabel: t.unsentBadge,
+                        onAttachSeq: (seq) => triggerAttachMedia(seq),
+                        onOpenLightbox: setLightbox,
+                        onDownloadMedia: handleDownloadMedia,
+                      })}
+                    </div>
+
+                    {showCabinet && (
+                      <aside className="cabinet-drawer">
+                        <div className="cabinet-tabs">
+                          <button
+                            type="button"
+                            className={`cabinet-tab-btn ${cabinetTab === 'photos' ? 'active' : ''}`}
+                            onClick={() => setCabinetTab('photos')}
+                          >
+                            {t.cabinetPhotosTab}
+                          </button>
+                          <button
+                            type="button"
+                            className={`cabinet-tab-btn ${cabinetTab === 'files' ? 'active' : ''}`}
+                            onClick={() => setCabinetTab('files')}
+                          >
+                            {t.cabinetFilesTab}
+                          </button>
+                          <button
+                            type="button"
+                            className={`cabinet-tab-btn ${cabinetTab === 'links' ? 'active' : ''}`}
+                            onClick={() => setCabinetTab('links')}
+                          >
+                            {t.cabinetLinksTab} ({cabinetLinks.length})
+                          </button>
+                        </div>
+
+                        <div style={{ flex: 1, overflowY: 'auto', padding: 12 }}>
+                          {cabinetTab === 'photos' && (() => {
+                            const photos = cabinetMedia.filter(
+                              (m) =>
+                                m.type === 'image' ||
+                                m.type === 'gif' ||
+                                m.type === 'sticker' ||
+                                m.type === 'video' ||
+                                (m.media.mime ?? '').startsWith('image/')
+                            );
+                            if (photos.length === 0) {
+                              return (
+                                <div style={{ fontSize: 13, color: 'var(--text-muted)', textAlign: 'center', padding: 24 }}>
+                                  {t.cabinetEmpty}
+                                </div>
+                              );
+                            }
+                            return (
+                              <div
+                                style={{
+                                  display: 'grid',
+                                  gridTemplateColumns: 'repeat(2, 1fr)',
+                                  gap: 8,
+                                }}
+                              >
+                                {photos.map((item) => {
+                                  const url = buildMediaUrl(item.chat_id, item.media.path);
+                                  const fname =
+                                    item.media.path.split('/').pop() ?? item.media.path;
+                                  return (
+                                    <div
+                                      key={`${item.seq}-${item.media.path}`}
+                                      style={{
+                                        borderRadius: 8,
+                                        overflow: 'hidden',
+                                        border: '1px solid var(--border)',
+                                        cursor: 'pointer',
+                                        aspectRatio: '1 / 1',
+                                        background: 'var(--bg-hover)',
+                                      }}
+                                      onClick={() =>
+                                        setLightbox({
+                                          url,
+                                          title: `${item.sender.display_name} · #${item.seq}`,
+                                          chatId: item.chat_id,
+                                          seq: item.seq,
+                                          mediaPath: item.media.path,
+                                          fileName: fname,
+                                        })
+                                      }
+                                    >
+                                      <img
+                                        src={url}
+                                        alt={fname}
+                                        loading="lazy"
+                                        style={{
+                                          width: '100%',
+                                          height: '100%',
+                                          objectFit: 'cover',
+                                        }}
+                                      />
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            );
+                          })()}
+
+                          {cabinetTab === 'files' && (() => {
+                            const files = cabinetMedia.filter(
+                              (m) => m.type === 'file' || m.type === 'audio'
+                            );
+                            if (files.length === 0) {
+                              return (
+                                <div style={{ fontSize: 13, color: 'var(--text-muted)', textAlign: 'center', padding: 24 }}>
+                                  {t.cabinetEmpty}
+                                </div>
+                              );
+                            }
+                            return files.map((item) => {
+                              const fname =
+                                item.media.path.split('/').pop() ?? item.media.path;
+                              return (
+                                <div
+                                  key={`${item.seq}-${item.media.path}`}
+                                  style={{
+                                    padding: '10px 8px',
+                                    borderBottom: '1px solid var(--border)',
+                                    fontSize: 12,
+                                  }}
+                                >
+                                  <div style={{ fontWeight: 600, wordBreak: 'break-all' }}>
+                                    {item.text || fname}
+                                  </div>
+                                  <div style={{ color: 'var(--text-muted)', marginTop: 2 }}>
+                                    {item.sender.display_name} · {formatTimestamp(item.timestamp)}
+                                    {item.media.size != null && ` · ${formatBytes(item.media.size)}`}
+                                  </div>
+                                  <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm"
+                                      onClick={() =>
+                                        void handleDownloadMedia(
+                                          item.chat_id,
+                                          item.media.path,
+                                          fname
+                                        )
+                                      }
+                                    >
+                                      {t.downloadOriginal}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm"
+                                      onClick={() => jumpToMessage(item.chat_id, item.seq)}
+                                    >
+                                      #{item.seq}
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            });
+                          })()}
+
+                          {cabinetTab === 'links' && (
+                            cabinetLinks.length === 0 ? (
+                              <div style={{ fontSize: 13, color: 'var(--text-muted)', textAlign: 'center', padding: 24 }}>
+                                {t.cabinetEmpty}
+                              </div>
+                            ) : (
+                              cabinetLinks.map((lk, idx) => (
+                                <div
+                                  key={`${lk.seq}-${idx}`}
+                                  style={{
+                                    padding: '10px 8px',
+                                    borderBottom: '1px solid var(--border)',
+                                    fontSize: 12,
+                                  }}
+                                >
+                                  <a
+                                    href={lk.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="msg-link"
+                                    style={{
+                                      fontWeight: 600,
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: 4,
+                                    }}
+                                  >
+                                    <ExternalLink size={12} style={{ flexShrink: 0 }} />
+                                    <span>{lk.url}</span>
+                                  </a>
+                                  <div style={{ color: 'var(--text-muted)', marginTop: 3 }}>
+                                    {lk.sender.display_name} · {formatTimestamp(lk.timestamp)}
+                                  </div>
+                                  <div style={{ marginTop: 5 }}>
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm"
+                                      onClick={() => jumpToMessage(lk.chat_id, lk.seq)}
+                                    >
+                                      {t.jumpToChat} #{lk.seq}
+                                    </button>
+                                  </div>
+                                </div>
+                              ))
+                            )
+                          )}
+                        </div>
+                      </aside>
+                    )}
                   </div>
                 </>
               ) : (
@@ -2037,6 +2427,57 @@ export function App() {
             </div>
 
             <div className="card" style={{ marginBottom: 16 }}>
+              <h3 style={{ marginTop: 0, marginBottom: 6 }}>{t.integrityTitle}</h3>
+              <p style={{ fontSize: 13, color: 'var(--text-muted)', marginTop: 0 }}>
+                {t.integrityDesc}
+              </p>
+              <button
+                type="button"
+                className="btn"
+                disabled={verifyingIntegrity}
+                onClick={() => void handleVerifyIntegrity()}
+              >
+                <ShieldCheck size={15} />
+                {t.integrityBtn}
+              </button>
+              {integrityReport && (
+                <div
+                  style={{
+                    marginTop: 12,
+                    padding: '10px 14px',
+                    borderRadius: 10,
+                    fontSize: 13,
+                    background: integrityReport.healthy
+                      ? 'rgba(6, 199, 85, 0.12)'
+                      : 'rgba(245, 158, 11, 0.14)',
+                  }}
+                >
+                  <div style={{ fontWeight: 700 }}>
+                    {integrityReport.healthy ? t.integrityHealthy : t.integrityIssues}
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>
+                    Chats: {integrityReport.chats_checked} · Messages:{' '}
+                    {integrityReport.messages_checked.toLocaleString()} · Verified SHA-256 Media:{' '}
+                    {integrityReport.media_files_verified.toLocaleString()}
+                  </div>
+                  {!integrityReport.healthy && (
+                    <div style={{ fontSize: 12, marginTop: 6 }}>
+                      {[
+                        ...integrityReport.media_missing,
+                        ...integrityReport.media_hash_mismatch,
+                        ...integrityReport.malformed_lines,
+                      ]
+                        .slice(0, 8)
+                        .map((item) => (
+                          <div key={item}>• {item}</div>
+                        ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="card" style={{ marginBottom: 16 }}>
               <h3 style={{ marginTop: 0, marginBottom: 6 }}>{t.rebuildIndexTitle}</h3>
               <p style={{ fontSize: 13, color: 'var(--text-muted)', marginTop: 0 }}>
                 {t.rebuildIndexDesc}
@@ -2380,6 +2821,7 @@ interface RenderListArgs {
   selfName: string;
   attachLabel: string;
   downloadLabel: string;
+  unsentLabel: string;
   onAttachSeq: (seq: number) => void;
   onOpenLightbox: (lb: LightboxState) => void;
   onDownloadMedia: (chatId: string, mediaPath: string, fileName: string) => Promise<void>;
@@ -2391,6 +2833,7 @@ function renderMessageList({
   selfName,
   attachLabel,
   downloadLabel,
+  unsentLabel,
   onAttachSeq,
   onOpenLightbox,
   onDownloadMedia,
@@ -2401,6 +2844,10 @@ function renderMessageList({
   let prevMinuteKey = '';
 
   const trimmedSelf = selfName.trim();
+  const byId = new Map<string, MessageRecord>();
+  for (const m of messages) {
+    byId.set(m.id, m);
+  }
 
   for (const m of messages) {
     const datePart = m.timestamp.slice(0, 10);
@@ -2473,6 +2920,18 @@ function renderMessageList({
 
           <div className="bubble-line">
             <div className="msg-bubble">
+              {m.reply_to && (() => {
+                let quoteLabel = m.reply_to;
+                if (m.reply_to.startsWith('line_')) {
+                  const orig = byId.get(m.reply_to);
+                  quoteLabel = orig
+                    ? `${orig.sender.display_name}: ${orig.text ?? `[${orig.type}]`}`
+                    : '';
+                }
+                return quoteLabel ? (
+                  <div className="reply-quote-box">↩ {quoteLabel}</div>
+                ) : null;
+              })()}
               {renderBubbleInner(
                 m,
                 attachLabel,
@@ -2488,6 +2947,7 @@ function renderMessageList({
               <div style={{ opacity: 0.65 }}>#{m.seq}</div>
             </div>
           </div>
+          {m.unsent && <div className="unsent-pill">{unsentLabel}</div>}
         </div>
       </div>
     );
@@ -2592,7 +3052,7 @@ function renderBubbleInner(
       {m.type !== 'text' && (
         <span className="msg-badge">{m.type.toUpperCase()}</span>
       )}
-      {m.text}
+      {m.text ? linkifyText(m.text) : null}
       {canAttachOriginal && (
         <span style={{ marginLeft: 8 }}>
           <button
@@ -2605,6 +3065,27 @@ function renderBubbleInner(
         </span>
       )}
     </>
+  );
+}
+
+function linkifyText(text: string): React.ReactNode {
+  const urlRe = /(https?:\/\/[^\s<>"')\]]+)/g;
+  const parts = text.split(urlRe);
+  if (parts.length === 1) return text;
+  return parts.map((part, i) =>
+    /^https?:\/\//.test(part) ? (
+      <a
+        key={i}
+        href={part}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="msg-link"
+      >
+        {part}
+      </a>
+    ) : (
+      part
+    )
   );
 }
 

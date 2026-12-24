@@ -14,7 +14,7 @@ use crate::session::{LaunchOptions, LineBrowserSession, WindowMode};
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use chrono::{Datelike, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
+use chrono::{Datelike, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use chromiumoxide::page::Page;
 use glb_collector_txt::{derive_txt_chat_id, derive_txt_sender_id};
 use glb_model::{
@@ -23,7 +23,7 @@ use glb_model::{
     TimestampPrecision,
 };
 use glb_store::BackupStore;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -31,6 +31,12 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ChatListSnapshot {
+    preview: String,
+    date_label: String,
+}
 
 struct SharedState {
     phase: CollectorPhase,
@@ -43,6 +49,7 @@ struct SharedState {
     gaps: Vec<BackupGap>,
     config: CollectorConfig,
     cached_remote_chats: Vec<RawRemoteChat>,
+    chat_snapshots: BTreeMap<String, ChatListSnapshot>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -73,6 +80,10 @@ struct ExtractedDomItem {
     date_text: Option<String>,
     is_self: Option<bool>,
     sender: Option<String>,
+    sender_mid: Option<String>,
+    server_id: Option<String>,
+    created_time_ms: Option<i64>,
+    reply_quote: Option<String>,
     time_text: Option<String>,
     msg_type: Option<String>,
     text: Option<String>,
@@ -84,6 +95,7 @@ pub struct CollectorManager {
     config_path: PathBuf,
     cookies_path: PathBuf,
     gaps_path: PathBuf,
+    snapshots_path: PathBuf,
     rules_path: PathBuf,
     rules: Arc<RwLock<ChromeExtRulePack>>,
     store: Arc<BackupStore>,
@@ -98,6 +110,7 @@ impl CollectorManager {
         let config_path = collector_dir.join("collector_config.json");
         let cookies_path = collector_dir.join("session_cookies.json");
         let gaps_path = collector_dir.join("gaps.json");
+        let snapshots_path = collector_dir.join("chat_snapshots.json");
         let config = fs::read_to_string(&config_path)
             .ok()
             .and_then(|s| serde_json::from_str::<CollectorConfig>(&s).ok())
@@ -105,6 +118,10 @@ impl CollectorManager {
         let gaps = fs::read_to_string(&gaps_path)
             .ok()
             .and_then(|s| serde_json::from_str::<Vec<BackupGap>>(&s).ok())
+            .unwrap_or_default();
+        let chat_snapshots = fs::read_to_string(&snapshots_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<BTreeMap<String, ChatListSnapshot>>(&s).ok())
             .unwrap_or_default();
 
         let rules_path = collector_dir.join("chrome-ext.json");
@@ -122,6 +139,7 @@ impl CollectorManager {
             config_path,
             cookies_path,
             gaps_path,
+            snapshots_path,
             rules_path,
             rules: Arc::new(RwLock::new(rules)),
             store,
@@ -140,6 +158,7 @@ impl CollectorManager {
                 gaps,
                 config,
                 cached_remote_chats: Vec::new(),
+                chat_snapshots,
             })),
             session: Arc::new(AsyncMutex::new(None)),
             op_lock: Arc::new(AsyncMutex::new(())),
@@ -267,6 +286,12 @@ impl CollectorManager {
                     continue;
                 }
 
+                // Randomized ±15% scheduler jitter so background sync cadence looks natural
+                let jitter_pct: i64 =
+                    ((Utc::now().timestamp_subsec_nanos() % 31) as i64) - 15; // -15% .. +15%
+                let target_secs =
+                    (i64::from(interval_mins) * 60 * (100 + jitter_pct)) / 100;
+
                 let due = if woke_from_sleep && last_finished.is_some() {
                     true
                 } else {
@@ -274,17 +299,17 @@ impl CollectorManager {
                         None => false, // First sync is triggered explicitly by user
                         Some(last_ts) => {
                             let elapsed = Local::now().fixed_offset() - last_ts;
-                            elapsed.num_minutes() >= i64::from(interval_mins)
+                            elapsed.num_seconds() >= target_secs
                         }
                     }
                 };
 
                 if due {
                     info!(
-                        "Scheduled incremental LINE backup triggered (wake={}, interval={}m)",
-                        woke_from_sleep, interval_mins
+                        "Scheduled incremental LINE backup triggered (wake={}, interval={}m, jitter={}%)",
+                        woke_from_sleep, interval_mins, jitter_pct
                     );
-                    if let Err(err) = mgr.run_sync_now().await {
+                    if let Err(err) = mgr.run_sync_with_mode(true).await {
                         warn!("Scheduled sync error: {err:#}");
                     }
                 }
@@ -589,8 +614,13 @@ impl CollectorManager {
         Ok(())
     }
 
-    /// Execute an incremental backup pass across all selected chat rooms right now.
+    /// Execute a manual incremental backup pass across selected chat rooms right now
+    /// (`is_scheduled = false`, so unread chats are also backed up immediately).
     pub async fn run_sync_now(&self) -> Result<SyncSummary> {
+        self.run_sync_with_mode(false).await
+    }
+
+    pub async fn run_sync_with_mode(&self, is_scheduled: bool) -> Result<SyncSummary> {
         let _guard = self.op_lock.lock().await;
         {
             let mut st = self.state.write().unwrap();
@@ -602,7 +632,7 @@ impl CollectorManager {
             st.current_sync_chat = None;
         }
 
-        let res = self.sync_worker_inner().await;
+        let res = self.sync_worker_inner(is_scheduled).await;
         match res {
             Ok(summary) => {
                 let mut st = self.state.write().unwrap();
@@ -625,7 +655,7 @@ impl CollectorManager {
         }
     }
 
-    async fn sync_worker_inner(&self) -> Result<SyncSummary> {
+    async fn sync_worker_inner(&self, is_scheduled: bool) -> Result<SyncSummary> {
         let sess_guard = self.session.lock().await;
         let sess = sess_guard
             .as_ref()
@@ -641,7 +671,7 @@ impl CollectorManager {
         self.switch_to_chats_tab(&page).await?;
         let raw_chats = self.scrape_chat_list(&page).await?;
 
-        let (cfg, self_name) = {
+        let (cfg, self_name, mut snapshots) = {
             let mut st = self.state.write().unwrap();
             st.cached_remote_chats = raw_chats.clone();
             let self_name = st
@@ -650,7 +680,11 @@ impl CollectorManager {
                 .clone()
                 .or_else(|| st.account_name.clone())
                 .unwrap_or_else(|| "本人".to_string());
-            (st.config.clone(), self_name)
+            (
+                st.config.clone(),
+                self_name,
+                st.chat_snapshots.clone(),
+            )
         };
 
         let tmp_dl_dir = self.collector_dir.join("tmp_downloads");
@@ -660,17 +694,71 @@ impl CollectorManager {
 
         let existing_store_chats = self.store.list_chats().unwrap_or_default();
 
-        let target_titles: Vec<String> = raw_chats
-            .iter()
+        let target_chats: Vec<RawRemoteChat> = raw_chats
+            .into_iter()
             .filter(|c| is_chat_selected(&cfg, &c.title))
-            .map(|c| c.title.clone())
             .collect();
 
         let mut chats_synced = 0usize;
+        let mut chats_skipped_unchanged = 0usize;
+        let mut chats_deferred_unread = 0usize;
         let mut messages_appended = 0usize;
         let mut images_saved = 0usize;
+        let mut unsent_detected = 0usize;
+        let mut snapshots_dirty = false;
 
-        for title in target_titles {
+        for remote_chat in target_chats {
+            let title = remote_chat.title.clone();
+
+            // 1. Optional Unread Red-Dot Protection during scheduled background passes:
+            //    Leave unread chats untouched so the user's phone keeps its unread notification badge!
+            if is_scheduled && cfg.preserve_unread_badge && remote_chat.unread_count > 0 {
+                chats_deferred_unread += 1;
+                continue;
+            }
+
+            let existing_summary = existing_store_chats
+                .iter()
+                .find(|c| c.title.trim() == title.trim());
+            let candidate_id = existing_summary
+                .map(|c| c.chat_id.clone())
+                .unwrap_or_else(|| derive_txt_chat_id(&title));
+
+            // Check whether recent messages have any unattached media placeholders needing backfill
+            let recent_tail = self
+                .store
+                .query_messages(&candidate_id, None, None, 15)
+                .unwrap_or_default();
+            let needs_media_backfill = cfg.auto_download_media
+                && recent_tail.iter().any(|m| {
+                    m.media.is_none()
+                        && matches!(
+                            m.msg_type,
+                            MessageType::Image
+                                | MessageType::Sticker
+                                | MessageType::Video
+                                | MessageType::Audio
+                                | MessageType::File
+                        )
+                });
+
+            // 2. Smart Incremental Diff Skip:
+            //    If the chat already exists in BackupStore, has 0 unread messages, no missing media
+            //    needing backfill, and its chat-list (preview, date_label) matches our last snapshot,
+            //    skip clicking into it completely (0 DOM clicks, 10x faster sync)!
+            let current_snap = ChatListSnapshot {
+                preview: remote_chat.preview.clone(),
+                date_label: remote_chat.date_label.clone(),
+            };
+            if existing_summary.is_some()
+                && remote_chat.unread_count == 0
+                && !needs_media_backfill
+                && snapshots.get(&title) == Some(&current_snap)
+            {
+                chats_skipped_unchanged += 1;
+                continue;
+            }
+
             {
                 let mut st = self.state.write().unwrap();
                 st.current_sync_chat = Some(title.clone());
@@ -679,16 +767,10 @@ impl CollectorManager {
             if !self.click_chat_by_title(&page, &title).await? {
                 continue;
             }
-            // Gentle human-paced wait for messages + blob images to finish rendering
-            tokio::time::sleep(Duration::from_millis(1300)).await;
+            // Human-paced jittered wait (1150..1500 ms) for messages + blob images to finish rendering
+            let render_wait_ms = 1150 + (Utc::now().timestamp_subsec_millis() as u64 % 350);
+            tokio::time::sleep(Duration::from_millis(render_wait_ms)).await;
 
-            // Pre-resolve chat_id & existing messages so we can check anchor alignment and scroll
-            // upward automatically if >1 page of messages arrived since the last backup!
-            let candidate_id = existing_store_chats
-                .iter()
-                .find(|c| c.title.trim() == title.trim())
-                .map(|c| c.chat_id.clone())
-                .unwrap_or_else(|| derive_txt_chat_id(&title));
             let existing_msgs = self
                 .store
                 .read_messages_jsonl_on_disk(&candidate_id)
@@ -706,6 +788,8 @@ impl CollectorManager {
             };
 
             if extracted.items.is_empty() {
+                snapshots.insert(title, current_snap);
+                snapshots_dirty = true;
                 continue;
             }
 
@@ -772,78 +856,115 @@ impl CollectorManager {
             }
 
             let parsed_total = records.len();
+            let dom_records_snapshot = records.clone();
             let ingest_res = self.store.ingest_chat_messages(chat_info, records)?;
             messages_appended += ingest_res.appended_count;
+            unsent_detected += ingest_res.unsent_count;
             chats_synced += 1;
 
-            // Attach downloaded images & auto-download newly appended File attachments!
-            if ingest_res.appended_count > 0 {
+            // Attach newly downloaded images AND backfill any unattached recent media placeholders!
+            if cfg.auto_download_media && (ingest_res.appended_count > 0 || needs_media_backfill) {
                 let latest_msgs = self.store.read_messages_jsonl_on_disk(&chat_id)?;
                 let new_start_offset = parsed_total.saturating_sub(ingest_res.appended_count);
                 let appended_slice =
                     &latest_msgs[latest_msgs.len().saturating_sub(ingest_res.appended_count)..];
+                let mut attached_seqs = std::collections::HashSet::new();
 
                 for (dom_msg_idx, data_url) in pending_images {
-                    if dom_msg_idx >= new_start_offset {
+                    let target_saved = if dom_msg_idx >= new_start_offset {
                         let rel_idx = dom_msg_idx - new_start_offset;
-                        if let Some(saved_msg) = appended_slice.get(rel_idx)
-                            && let Some((mime, bytes)) = decode_data_url(&data_url)
+                        appended_slice.get(rel_idx)
+                    } else if needs_media_backfill
+                        && let Some(dom_rec) = dom_records_snapshot.get(dom_msg_idx)
+                    {
+                        // Match an earlier unattached placeholder in the recent tail by minute + sender + type
+                        let dom_min = dom_rec.timestamp.format("%Y-%m-%dT%H:%M").to_string();
+                        let tail_start = latest_msgs.len().saturating_sub(35);
+                        latest_msgs[tail_start..].iter().find(|m| {
+                            m.media.is_none()
+                                && !attached_seqs.contains(&m.seq)
+                                && m.msg_type == dom_rec.msg_type
+                                && m.sender.display_name.trim()
+                                    == dom_rec.sender.display_name.trim()
+                                && m.timestamp.format("%Y-%m-%dT%H:%M").to_string() == dom_min
+                        })
+                    } else {
+                        None
+                    };
+
+                    if let Some(saved_msg) = target_saved
+                        && saved_msg.media.is_none()
+                        && let Some((mime, bytes)) = decode_data_url(&data_url)
+                    {
+                        let ext = ext_for_mime(&mime);
+                        let prefix = match saved_msg.msg_type {
+                            MessageType::Sticker => "line_sticker",
+                            MessageType::Video => "line_video",
+                            MessageType::Audio => "line_audio",
+                            MessageType::Gif => "line_gif",
+                            _ => "line_img",
+                        };
+                        let fname = format!("{prefix}_{}.{ext}", saved_msg.seq);
+                        if self
+                            .store
+                            .attach_media_file(
+                                &chat_id,
+                                Some(saved_msg.seq),
+                                &fname,
+                                Some(mime),
+                                &bytes,
+                            )
+                            .is_ok()
                         {
-                            let ext = ext_for_mime(&mime);
-                            let prefix = match saved_msg.msg_type {
-                                MessageType::Sticker => "line_sticker",
-                                MessageType::Video => "line_video",
-                                MessageType::Audio => "line_audio",
-                                MessageType::Gif => "line_gif",
-                                _ => "line_img",
-                            };
-                            let fname = format!("{prefix}_{}.{ext}", saved_msg.seq);
-                            if self
-                                .store
-                                .attach_media_file(
-                                    &chat_id,
-                                    Some(saved_msg.seq),
-                                    &fname,
-                                    Some(mime),
-                                    &bytes,
-                                )
-                                .is_ok()
-                            {
-                                images_saved += 1;
-                            }
+                            attached_seqs.insert(saved_msg.seq);
+                            images_saved += 1;
                         }
                     }
                 }
 
-                // Auto-download newly appended File attachments (.pdf, .zip, etc.) via CDP downloads
-                if cfg.auto_download_media {
-                    for saved_msg in appended_slice {
-                        if saved_msg.msg_type == MessageType::File && saved_msg.media.is_none() {
-                            let label = saved_msg.text.as_deref().unwrap_or("");
-                            let clean_name = label.split(" (").next().unwrap_or(label).trim();
-                            if !clean_name.is_empty()
-                                && let Ok(Some((dl_name, dl_bytes))) =
-                                    self.download_file_from_dom(&page, &tmp_dl_dir, clean_name).await
-                                && self
-                                    .store
-                                    .attach_media_file(
-                                        &chat_id,
-                                        Some(saved_msg.seq),
-                                        &dl_name,
-                                        None,
-                                        &dl_bytes,
-                                    )
-                                    .is_ok()
-                            {
-                                images_saved += 1;
-                            }
+                // Auto-download newly appended or unattached recent File attachments (.pdf, .zip, etc.)
+                let file_scan_start = latest_msgs
+                    .len()
+                    .saturating_sub(ingest_res.appended_count.max(15));
+                for saved_msg in &latest_msgs[file_scan_start..] {
+                    if saved_msg.msg_type == MessageType::File && saved_msg.media.is_none() {
+                        let label = saved_msg.text.as_deref().unwrap_or("");
+                        let clean_name = label.split(" (").next().unwrap_or(label).trim();
+                        if !clean_name.is_empty()
+                            && let Ok(Some((dl_name, dl_bytes))) =
+                                self.download_file_from_dom(&page, &tmp_dl_dir, clean_name).await
+                            && self
+                                .store
+                                .attach_media_file(
+                                    &chat_id,
+                                    Some(saved_msg.seq),
+                                    &dl_name,
+                                    None,
+                                    &dl_bytes,
+                                )
+                                .is_ok()
+                        {
+                            images_saved += 1;
                         }
                     }
                 }
             }
 
-            // Gentle pause between chat rooms to respect rate limits
-            tokio::time::sleep(Duration::from_millis(700)).await;
+            snapshots.insert(title, current_snap);
+            snapshots_dirty = true;
+
+            // Human-paced jittered pause (600..950 ms) between chat rooms to respect rate limits
+            let gap_ms = 600 + (Utc::now().timestamp_subsec_millis() as u64 % 350);
+            tokio::time::sleep(Duration::from_millis(gap_ms)).await;
+        }
+
+        if snapshots_dirty {
+            let _ = fs::write(
+                &self.snapshots_path,
+                serde_json::to_string_pretty(&snapshots).unwrap_or_default(),
+            );
+            let mut st = self.state.write().unwrap();
+            st.chat_snapshots = snapshots;
         }
 
         let _ = sess.save_cookies(&self.cookies_path).await;
@@ -852,8 +973,11 @@ impl CollectorManager {
         Ok(SyncSummary {
             finished_at: Local::now().fixed_offset(),
             chats_synced,
+            chats_skipped_unchanged,
+            chats_deferred_unread,
             messages_appended,
             images_saved,
+            unsent_detected,
         })
     }
 
@@ -1255,6 +1379,73 @@ impl CollectorManager {
                 let imgBudget = {img_budget};
                 const imgStartIdx = Math.max(0, nodes.length - 35);
 
+                function extractFiberMeta(el) {{
+                    try {{
+                        let node = el;
+                        for (let d = 0; d < 4 && node; d++, node = node.parentElement) {{
+                            const fk = Object.keys(node).find(
+                                (k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')
+                            );
+                            if (!fk) continue;
+                            let fiber = node[fk];
+                            for (let hop = 0; hop < 14 && fiber; hop++, fiber = fiber.return) {{
+                                const p = fiber.memoizedProps;
+                                if (!p || typeof p !== 'object') continue;
+                                const cand = p.message || p.msg || p.chatMessage || p.item || p;
+                                if (cand && typeof cand === 'object') {{
+                                    const rawId = cand.id || cand.messageId || cand.serverId;
+                                    const rawTs = cand.createdTime || cand.deliveredTime || cand.timestamp;
+                                    const rawFrom = cand.from || cand.fromMid || cand.senderMid;
+                                    const meta = cand.contentMetadata || cand.metadata;
+                                    if (
+                                        rawId &&
+                                        (typeof rawId === 'string' || typeof rawId === 'number') &&
+                                        String(rawId).length >= 5
+                                    ) {{
+                                        const tsNum = Number(rawTs);
+                                        return {{
+                                            server_id: String(rawId),
+                                            created_time_ms:
+                                                Number.isFinite(tsNum) && tsNum > 1000000000000
+                                                    ? Math.trunc(tsNum)
+                                                    : null,
+                                            sender_mid: rawFrom ? String(rawFrom) : null,
+                                            sticker_id: meta && meta.STKID ? String(meta.STKID) : null,
+                                        }};
+                                    }}
+                                }}
+                            }}
+                        }}
+                    }} catch (_) {{}}
+                    return null;
+                }}
+
+                function extractReplyQuote(el) {{
+                    try {{
+                        const replyWrap = el.querySelector(
+                            '[class*="replyMessage-module__"], [class*="replyMessageContent-module__"], [class*="reply_message"]'
+                        );
+                        if (!replyWrap) return null;
+                        const mainTextEl = el.querySelector(S.text_body);
+                        const quoteAuthorEl = replyWrap.querySelector(
+                            '[class*="name"], [class*="sender"], [class*="author"], [class*="username"]'
+                        );
+                        const quoteTextEl =
+                            replyWrap.querySelector(
+                                '[class*="description"], [class*="quote"], [class*="org_message"]'
+                            ) || el.querySelector(S.reply_text);
+                        const qAuthor = quoteAuthorEl ? quoteAuthorEl.innerText.trim() : '';
+                        const qText = quoteTextEl ? quoteTextEl.innerText.trim() : '';
+                        if (mainTextEl && quoteTextEl && mainTextEl !== quoteTextEl && qText) {{
+                            return qAuthor ? `${{qAuthor}}: ${{qText}}` : qText;
+                        }}
+                        if (qAuthor && qText && (!mainTextEl || mainTextEl.innerText.trim() !== qText)) {{
+                            return `${{qAuthor}}: ${{qText}}`;
+                        }}
+                    }} catch (_) {{}}
+                    return null;
+                }}
+
                 for (let i = 0; i < nodes.length; i++) {{
                     const el = nodes[i];
                     if (el.matches(S.date_divider)) {{
@@ -1271,10 +1462,19 @@ impl CollectorManager {
                     const timeEl = el.querySelector(S.send_time);
                     const sender = senderEl ? senderEl.innerText.trim() : null;
                     const timeText = timeEl ? timeEl.innerText.trim() : null;
+                    const fmeta = extractFiberMeta(el);
+                    const replyQuote = extractReplyQuote(el);
+                    const baseMeta = {{
+                        sender_mid: fmeta ? fmeta.sender_mid : null,
+                        server_id: fmeta ? fmeta.server_id : null,
+                        created_time_ms: fmeta ? fmeta.created_time_ms : null,
+                        reply_quote: replyQuote,
+                    }};
 
                     const imgs = Array.from(el.querySelectorAll(S.image_el));
                     if (imgs.length > 0) {{
-                        for (const img of imgs) {{
+                        for (let k = 0; k < imgs.length; k++) {{
+                            const img = imgs[k];
                             let dataUrl = null;
                             if (i >= imgStartIdx && imgBudget > 0) {{
                                 dataUrl = await imgToDataUrl(img);
@@ -1284,6 +1484,11 @@ impl CollectorManager {
                                 item_kind: "message",
                                 is_self: isSelf,
                                 sender,
+                                ...baseMeta,
+                                server_id:
+                                    baseMeta.server_id && imgs.length > 1
+                                        ? `${{baseMeta.server_id}}_${{k}}`
+                                        : baseMeta.server_id,
                                 time_text: timeText,
                                 msg_type: "image",
                                 text: "圖片",
@@ -1298,12 +1503,21 @@ impl CollectorManager {
                         let dataUrl = null;
                         if (i >= imgStartIdx && imgBudget > 0) {{
                             dataUrl = await imgToDataUrl(stickerImg);
+                            if (!dataUrl && fmeta && fmeta.sticker_id) {{
+                                try {{
+                                    dataUrl = await fetchBlobWithTimeout(
+                                        `https://stickershop.line-scdn.net/stickershop/v1/sticker/${{fmeta.sticker_id}}/iPhone/sticker@2x.png`,
+                                        5 * 1024 * 1024
+                                    );
+                                }} catch (_) {{}}
+                            }}
                             if (dataUrl) imgBudget--;
                         }}
                         items.push({{
                             item_kind: "message",
                             is_self: isSelf,
                             sender,
+                            ...baseMeta,
                             time_text: timeText,
                             msg_type: "sticker",
                             text: "貼圖",
@@ -1321,6 +1535,7 @@ impl CollectorManager {
                             item_kind: "message",
                             is_self: isSelf,
                             sender,
+                            ...baseMeta,
                             time_text: timeText,
                             msg_type: "file",
                             text: fsize ? `${{fname}} (${{fsize}})` : fname,
@@ -1348,6 +1563,7 @@ impl CollectorManager {
                             item_kind: "message",
                             is_self: isSelf,
                             sender,
+                            ...baseMeta,
                             time_text: timeText,
                             msg_type: "video",
                             text: "影片",
@@ -1372,6 +1588,7 @@ impl CollectorManager {
                             item_kind: "message",
                             is_self: isSelf,
                             sender,
+                            ...baseMeta,
                             time_text: timeText,
                             msg_type: "audio",
                             text: "語音訊息",
@@ -1387,6 +1604,7 @@ impl CollectorManager {
                             item_kind: "message",
                             is_self: isSelf,
                             sender,
+                            ...baseMeta,
                             time_text: timeText,
                             msg_type: "text",
                             text: body,
@@ -1418,7 +1636,7 @@ fn build_records_from_dom(
     self_name: &str,
     items: Vec<ExtractedDomItem>,
 ) -> (ChatInfo, Vec<MessageRecord>, Vec<(usize, String)>) {
-    let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+    let tz: FixedOffset = *Local::now().fixed_offset().offset();
     let today = Local::now().date_naive();
     let mut current_date = today;
     let mut last_peer_sender = String::from("對方");
@@ -1487,8 +1705,12 @@ fn build_records_from_dom(
                     last_time = parsed_t;
                 }
 
+                let sender_id = item
+                    .sender_mid
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| derive_txt_sender_id(&sender_display));
                 let sender = Sender {
-                    id: derive_txt_sender_id(&sender_display),
+                    id: sender_id,
                     display_name: sender_display.clone(),
                 };
                 members_map
@@ -1497,29 +1719,46 @@ fn build_records_from_dom(
 
                 let msg_type = MessageType::from_db_str(item.msg_type.as_deref().unwrap_or("text"));
                 let seq = (records.len() as u64) + 1;
-                let ndt = NaiveDateTime::new(current_date, last_time);
-                let ts = tz
-                    .from_local_datetime(&ndt)
-                    .single()
-                    .unwrap_or_else(|| tz.from_utc_datetime(&ndt));
+
+                let (ts, precision) = if let Some(ms) = item.created_time_ms
+                    && let Some(utc_dt) = Utc.timestamp_millis_opt(ms).single()
+                {
+                    let local_dt = utc_dt.with_timezone(&tz);
+                    current_date = local_dt.date_naive();
+                    last_time = local_dt.time();
+                    (local_dt, TimestampPrecision::Millisecond)
+                } else {
+                    let ndt = NaiveDateTime::new(current_date, last_time);
+                    let fallback_ts = tz
+                        .from_local_datetime(&ndt)
+                        .single()
+                        .unwrap_or_else(|| tz.from_utc_datetime(&ndt));
+                    (fallback_ts, TimestampPrecision::Minute)
+                };
 
                 let msg_idx = records.len();
                 if let Some(data_url) = item.image_data_url {
                     pending_images.push((msg_idx, data_url));
                 }
 
+                let msg_id = if let Some(sid) = item.server_id.filter(|s| !s.trim().is_empty()) {
+                    format!("line_{sid}")
+                } else {
+                    format!("msg_dom_{}_{}_{}", ts.timestamp(), seq, &sender.id)
+                };
+
                 records.push(MessageRecord {
                     format_version: FORMAT_VERSION,
-                    id: format!("msg_dom_{}_{}_{}", ts.timestamp(), seq, &sender.id),
+                    id: msg_id,
                     chat_id: chat_id.to_string(),
                     seq,
                     timestamp: ts,
-                    timestamp_precision: TimestampPrecision::Minute,
+                    timestamp_precision: precision,
                     sender,
                     msg_type,
                     text: item.text,
                     media: None,
-                    reply_to: None,
+                    reply_to: item.reply_quote.filter(|s| !s.trim().is_empty()),
                     unsent: false,
                     edited: false,
                     reactions: Vec::new(),

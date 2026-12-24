@@ -138,7 +138,27 @@ export interface CollectorConfig {
   excluded_chat_titles: string[];
   self_display_name: string | null;
   auto_download_media: boolean;
+  preserve_unread_badge?: boolean;
   paused_until: string | null;
+}
+
+export interface ChatLinkItem {
+  chat_id: string;
+  seq: number;
+  timestamp: string;
+  sender: Sender;
+  url: string;
+  context_text: string;
+}
+
+export interface IntegrityReport {
+  chats_checked: number;
+  messages_checked: number;
+  media_files_verified: number;
+  media_missing: string[];
+  media_hash_mismatch: string[];
+  malformed_lines: string[];
+  healthy: boolean;
 }
 
 export interface BackupGap {
@@ -157,8 +177,11 @@ export interface RemoteChatEntry {
 export interface SyncSummary {
   finished_at: string;
   chats_synced: number;
+  chats_skipped_unchanged?: number;
+  chats_deferred_unread?: number;
   messages_appended: number;
   images_saved: number;
+  unsent_detected?: number;
 }
 
 export interface CollectorStatus {
@@ -206,6 +229,15 @@ export function buildMediaUrl(chatId: string, relMediaPath: string): string {
     .join('/');
   const qs = token ? `?token=${encodeURIComponent(token)}` : '';
   return `${apiBaseUrl}/api/chats/${encodeURIComponent(chatId)}/media/${encodedPath}${qs}`;
+}
+
+export function buildZipExportUrl(chatId: string, selfSender?: string): string {
+  const { apiBaseUrl, token } = getConfig();
+  const params = new URLSearchParams();
+  if (selfSender) params.set('self_sender', selfSender);
+  if (token) params.set('token', token);
+  const qs = params.toString();
+  return `${apiBaseUrl}/api/chats/${encodeURIComponent(chatId)}/export/zip${qs ? `?${qs}` : ''}`;
 }
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
@@ -336,6 +368,20 @@ export const api = {
       `/api/chats/${encodeURIComponent(chatId)}/export/html${qs ? `?${qs}` : ''}`
     );
   },
+  saveChatZipToDownloads: (chatId: string, selfSender?: string) =>
+    apiFetch<{ supported: boolean; saved_path: string | null }>(
+      `/api/chats/${encodeURIComponent(chatId)}/export/zip/save`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ self_sender: selfSender || undefined }),
+      }
+    ),
+  getChatLinks: (chatId: string) =>
+    apiFetch<ChatLinkItem[]>(
+      `/api/chats/${encodeURIComponent(chatId)}/links?limit=300`
+    ),
+  verifyIntegrity: () =>
+    apiFetch<IntegrityReport>('/api/integrity/verify', { method: 'POST' }),
   rebuildIndex: () =>
     apiFetch<{ chat_count: number; message_count: number }>(
       '/api/index/rebuild',

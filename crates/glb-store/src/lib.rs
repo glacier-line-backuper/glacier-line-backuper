@@ -10,14 +10,15 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, FixedOffset, Local};
 use glb_dedup::align_and_dedup;
 use glb_model::{
-    BackupManifest, ChatInfo, ChatSummary, Edition, FORMAT_VERSION, ImportResult, MediaAttachment,
-    MediaItem, MessageRecord, MessageSource, MessageType, SearchHit, Sender, TimestampPrecision,
+    BackupManifest, ChatInfo, ChatLinkItem, ChatSummary, Edition, FORMAT_VERSION, ImportResult,
+    IntegrityReport, MediaAttachment, MediaItem, MessageRecord, MessageSource, MessageType,
+    SearchHit, Sender, TimestampPrecision,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Cursor, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 use tracing::info;
@@ -195,10 +196,12 @@ impl BackupStore {
             incoming_chat
         };
 
-        let existing_messages = self.read_messages_jsonl_on_disk(&chat_id)?;
+        let mut existing_messages = self.read_messages_jsonl_on_disk(&chat_id)?;
         let outcome = align_and_dedup(&existing_messages, incoming_messages);
         let appended_count = outcome.to_append.len();
         let duplicate_count = outcome.duplicate_count;
+        let unsent_set: HashSet<u64> = outcome.newly_unsent_seqs.iter().copied().collect();
+        let unsent_count = unsent_set.len();
 
         // 1. Write updated chat.json
         fs::write(
@@ -206,9 +209,26 @@ impl BackupStore {
             serde_json::to_string_pretty(&merged_chat)?,
         )?;
 
-        // 2. Append new records to canonical messages.jsonl
-        if !outcome.to_append.is_empty() {
-            let jsonl_path = chat_dir.join("messages.jsonl");
+        // 2. Write / append canonical messages.jsonl (preserving original content of newly unsent rows!)
+        let jsonl_path = chat_dir.join("messages.jsonl");
+        if !unsent_set.is_empty() {
+            for m in &mut existing_messages {
+                if unsent_set.contains(&m.seq) {
+                    m.unsent = true;
+                }
+            }
+            let tmp_path = chat_dir.join("messages.jsonl.tmp");
+            {
+                let mut tmp = fs::File::create(&tmp_path)?;
+                for m in existing_messages.iter().chain(outcome.to_append.iter()) {
+                    let mut line = serde_json::to_string(m)?;
+                    line.push('\n');
+                    tmp.write_all(line.as_bytes())?;
+                }
+                tmp.flush()?;
+            }
+            fs::rename(&tmp_path, &jsonl_path)?;
+        } else if !outcome.to_append.is_empty() {
             let mut file = OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -238,6 +258,12 @@ impl BackupStore {
             let mut conn = self.conn.lock().unwrap();
             let tx = conn.transaction()?;
             upsert_chat_row(&tx, &merged_chat)?;
+            for seq in &outcome.newly_unsent_seqs {
+                tx.execute(
+                    "UPDATE messages SET unsent = 1 WHERE chat_id = ?1 AND seq = ?2",
+                    params![&chat_id, *seq as i64],
+                )?;
+            }
             for msg in &outcome.to_append {
                 insert_message_row(&tx, msg)?;
             }
@@ -251,6 +277,7 @@ impl BackupStore {
             parsed_count,
             appended_count,
             duplicate_count,
+            unsent_count,
         })
     }
 
@@ -548,6 +575,67 @@ impl BackupStore {
         Ok(Some((format!("{safe_name}.html"), html)))
     }
 
+    /// Export a complete self-contained offline `.zip` archive `(filename, zip_bytes)` containing
+    /// `index.html` (linked to local `media/...`), canonical `chat.json`, `messages.jsonl`, and
+    /// all original photos, videos, audio, stickers, and file attachments with zero size limit.
+    pub fn export_chat_zip(
+        &self,
+        chat_id: &str,
+        self_sender: Option<&str>,
+    ) -> Result<Option<(String, Vec<u8>)>> {
+        let Some(chat) = self.read_chat_info_on_disk(chat_id)? else {
+            return Ok(None);
+        };
+        let chat_dir = self.chat_dir(chat_id);
+        let messages = self.read_messages_jsonl_on_disk(chat_id)?;
+        let html = html_export::render_chat_html_with_mode(
+            &chat,
+            &messages,
+            self_sender,
+            Some(&chat_dir),
+            html_export::HtmlMediaMode::RelativePaths,
+        );
+
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let text_opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            let bin_opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+
+            zw.start_file("index.html", text_opts)?;
+            zw.write_all(html.as_bytes())?;
+
+            let chat_json = serde_json::to_string_pretty(&chat)?;
+            zw.start_file("chat.json", text_opts)?;
+            zw.write_all(chat_json.as_bytes())?;
+
+            let jsonl_path = chat_dir.join("messages.jsonl");
+            if jsonl_path.is_file() {
+                zw.start_file("messages.jsonl", text_opts)?;
+                zw.write_all(&fs::read(&jsonl_path)?)?;
+            }
+
+            let mut added_media_paths = HashSet::new();
+            for m in &messages {
+                if let Some(ref att) = m.media
+                    && added_media_paths.insert(att.path.clone())
+                    && let Some(full) = self.resolve_media_file(chat_id, &att.path)
+                    && let Ok(bytes) = fs::read(&full)
+                {
+                    let zip_entry_name = att.path.replace('\\', "/");
+                    zw.start_file(zip_entry_name, bin_opts)?;
+                    zw.write_all(&bytes)?;
+                }
+            }
+            zw.finish()?;
+        }
+
+        let safe_name = sanitize_path_segment(&chat.title);
+        Ok(Some((format!("{safe_name}.zip"), buf.into_inner())))
+    }
+
     /// Attach a media binary to a message in `chat_id` (either explicit `target_seq` or smart
     /// auto-matching by filename / unattached media placeholder), saving the file under
     /// `chats/<chat_id>/media/YYYY/MM/` and updating canonical `messages.jsonl` + SQLite index.
@@ -596,19 +684,38 @@ impl BackupStore {
 
         let ts = messages[target_idx].timestamp;
         let seq = messages[target_idx].seq;
-        let rel_dir = format!("media/{}/{}", ts.format("%Y"), ts.format("%m"));
-        let rel_path = format!("{rel_dir}/{seq}_{clean_filename}");
-
         let chat_dir = self.chat_dir(chat_id);
-        let full_media_dir = chat_dir.join(&rel_dir);
-        fs::create_dir_all(&full_media_dir)?;
-        let full_media_path = chat_dir.join(&rel_path);
-        fs::write(&full_media_path, bytes)?;
 
         let sha256_hex: String = Sha256::digest(bytes)
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
+
+        // Content-addressed deduplication within the chat folder: if an identical binary (e.g. a
+        // frequently used LINE sticker or re-forwarded file) already exists on disk in this chat,
+        // reuse its relative `media/...` path instead of duplicating bytes on disk!
+        let existing_same_hash_path = messages.iter().find_map(|m| {
+            let att = m.media.as_ref()?;
+            if att.sha256.as_deref() == Some(sha256_hex.as_str())
+                && chat_dir.join(&att.path).is_file()
+            {
+                Some(att.path.clone())
+            } else {
+                None
+            }
+        });
+
+        let rel_path = if let Some(reused) = existing_same_hash_path {
+            reused
+        } else {
+            let rel_dir = format!("media/{}/{}", ts.format("%Y"), ts.format("%m"));
+            let candidate = format!("{rel_dir}/{seq}_{clean_filename}");
+            let full_media_dir = chat_dir.join(&rel_dir);
+            fs::create_dir_all(&full_media_dir)?;
+            let full_media_path = chat_dir.join(&candidate);
+            fs::write(&full_media_path, bytes)?;
+            candidate
+        };
 
         let attachment = MediaAttachment {
             path: rel_path,
@@ -720,6 +827,167 @@ impl BackupStore {
         }
         Ok(items)
     }
+
+    /// Extract all HTTP/HTTPS URLs shared inside `chat_id` (newest first) for the Chat Cabinet Links drawer.
+    pub fn list_chat_links(&self, chat_id: &str, limit: usize) -> Result<Vec<ChatLinkItem>> {
+        let limit = limit.clamp(1, 500);
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, chat_id, seq, timestamp_rfc3339, timestamp_precision, sender_id, sender_name,
+                    msg_type, text, media_json, reply_to, unsent, edited, reactions_json, source
+             FROM messages
+             WHERE chat_id = ?1
+               AND text IS NOT NULL
+               AND (text LIKE '%http://%' OR text LIKE '%https://%')
+             ORDER BY seq DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![chat_id, (limit * 2) as i64], map_message_row)?;
+
+        let mut links = Vec::new();
+        for r in rows {
+            let rec = r?;
+            let Some(ref text) = rec.text else {
+                continue;
+            };
+            for url in extract_urls_from_text(text) {
+                links.push(ChatLinkItem {
+                    chat_id: rec.chat_id.clone(),
+                    seq: rec.seq,
+                    timestamp: rec.timestamp,
+                    sender: rec.sender.clone(),
+                    url,
+                    context_text: text.clone(),
+                });
+                if links.len() >= limit {
+                    return Ok(links);
+                }
+            }
+        }
+        Ok(links)
+    }
+
+    /// Scrub and verify all canonical `chat.json`, `messages.jsonl`, and `media/*` SHA-256 digests.
+    pub fn verify_backup_integrity(&self) -> Result<IntegrityReport> {
+        let chats_root = self.backup_dir.read().unwrap().join("chats");
+        let mut chats_checked = 0usize;
+        let mut messages_checked = 0usize;
+        let mut media_files_verified = 0usize;
+        let mut media_missing = Vec::new();
+        let mut media_hash_mismatch = Vec::new();
+        let mut malformed_lines = Vec::new();
+
+        if chats_root.exists() {
+            for entry in fs::read_dir(&chats_root)? {
+                let entry = entry?;
+                let dir = entry.path();
+                if !dir.is_dir() {
+                    continue;
+                }
+                let chat_json_path = dir.join("chat.json");
+                if !chat_json_path.exists() {
+                    continue;
+                }
+                let dir_name = dir
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+
+                if serde_json::from_str::<ChatInfo>(&fs::read_to_string(&chat_json_path)?).is_err()
+                {
+                    malformed_lines.push(format!("{dir_name}/chat.json"));
+                    continue;
+                }
+                chats_checked += 1;
+
+                let jsonl_path = dir.join("messages.jsonl");
+                if !jsonl_path.exists() {
+                    continue;
+                }
+                let mut verified_hashes: HashSet<String> = HashSet::new();
+                let reader = BufReader::new(fs::File::open(&jsonl_path)?);
+                for (line_idx, line) in reader.lines().enumerate() {
+                    let line = line?;
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let msg: MessageRecord = match serde_json::from_str(trimmed) {
+                        Ok(m) => m,
+                        Err(_) => {
+                            malformed_lines
+                                .push(format!("{dir_name}/messages.jsonl:L{}", line_idx + 1));
+                            continue;
+                        }
+                    };
+                    messages_checked += 1;
+
+                    if let Some(ref att) = msg.media {
+                        let full = dir.join(&att.path);
+                        if !full.is_file() {
+                            media_missing.push(format!("{dir_name}/{}", att.path));
+                        } else if let Some(ref expected_sha) = att.sha256 {
+                            let cache_key = format!("{}:{expected_sha}", att.path);
+                            if verified_hashes.contains(&cache_key) {
+                                media_files_verified += 1;
+                            } else if let Ok(bytes) = fs::read(&full) {
+                                let actual_sha: String = Sha256::digest(&bytes)
+                                    .iter()
+                                    .map(|b| format!("{b:02x}"))
+                                    .collect();
+                                if &actual_sha != expected_sha {
+                                    media_hash_mismatch.push(format!("{dir_name}/{}", att.path));
+                                } else {
+                                    verified_hashes.insert(cache_key);
+                                    media_files_verified += 1;
+                                }
+                            }
+                        } else {
+                            media_files_verified += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let healthy = media_missing.is_empty()
+            && media_hash_mismatch.is_empty()
+            && malformed_lines.is_empty();
+
+        Ok(IntegrityReport {
+            chats_checked,
+            messages_checked,
+            media_files_verified,
+            media_missing,
+            media_hash_mismatch,
+            malformed_lines,
+            healthy,
+        })
+    }
+}
+
+fn extract_urls_from_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in text.split_whitespace() {
+        let pos = token.find("https://").or_else(|| token.find("http://"));
+        let Some(start) = pos else {
+            continue;
+        };
+        let slice = &token[start..];
+        // Stop before CJK characters, closing parens/brackets, or trailing punctuation
+        let mut end = slice.len();
+        for (idx, ch) in slice.char_indices() {
+            if !ch.is_ascii() || matches!(ch, '"' | '\'' | '<' | '>' | '`' | ')' | ']') {
+                end = idx;
+                break;
+            }
+        }
+        let cleaned = slice[..end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        if cleaned.len() > "https://a.b".len() && !out.iter().any(|u| u == cleaned) {
+            out.push(cleaned.to_string());
+        }
+    }
+    out
 }
 
 fn init_schema(conn: &Connection) -> Result<()> {
@@ -1070,25 +1338,76 @@ mod tests {
         assert!(html.contains("護照掃描檔也放這裡"));
         assert!(html.contains("msg self"));
 
-        // Media attachment works and persists across index rebuilds
-        let attached = store
+        // Media attachment works, deduplicates identical SHA-256 binaries, and persists across index rebuilds
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake_sticker";
+        let attached1 = store
             .attach_media_file(
                 "chat_id_docs",
                 Some(1),
                 "id_front.png",
                 Some("image/png".into()),
-                b"\x89PNG\r\n\x1a\nfake",
+                png_bytes,
             )
             .unwrap();
-        assert_eq!(attached.msg_type, MessageType::Image);
-        assert!(attached.media.is_some());
-        assert_eq!(store.list_media(None, 20).unwrap().len(), 1);
+        let attached2 = store
+            .attach_media_file(
+                "chat_id_docs",
+                Some(2),
+                "duplicate_sticker.png",
+                Some("image/png".into()),
+                png_bytes,
+            )
+            .unwrap();
+        assert_eq!(attached1.msg_type, MessageType::Image);
+        // Second identical binary reuses the first file's path via SHA-256 content addressing!
+        assert_eq!(
+            attached1.media.as_ref().unwrap().path,
+            attached2.media.as_ref().unwrap().path
+        );
+        assert_eq!(store.list_media(None, 20).unwrap().len(), 2);
+
+        // Link extraction & full ZIP export & integrity scrub work
+        let batch_link = vec![
+            mk(1, "2026-12-15T10:00:00+08:00", "這是身分證正面備份"),
+            // Note: seq 2 omitted here simulates user unsending message #2!
+            mk(3, "2026-12-15T10:05:00+08:00", "護照掃描檔也放這裡"),
+            mk(
+                4,
+                "2026-12-15T10:06:00+08:00",
+                "請參考官網 https://glacier.example.com/docs?v=1 說明",
+            ),
+        ];
+        let chat_again = store.get_chat("chat_id_docs").unwrap().unwrap();
+        let res_unsent = store.ingest_chat_messages(chat_again, batch_link).unwrap();
+        assert_eq!(res_unsent.unsent_count, 1);
+        let all_msgs = store.query_messages("chat_id_docs", None, None, 20).unwrap();
+        // Message #2 is STILL preserved with its original text AND marked unsent!
+        let msg2 = all_msgs.iter().find(|m| m.seq == 2).unwrap();
+        assert!(msg2.unsent);
+        assert_eq!(msg2.text.as_deref(), Some("這是學生證反面備份"));
+
+        let links = store.list_chat_links("chat_id_docs", 20).unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].url, "https://glacier.example.com/docs?v=1");
+
+        let (zip_name, zip_bytes) = store
+            .export_chat_zip("chat_id_docs", Some("王小明"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(zip_name, "身分證 學生證.zip");
+        assert!(zip_bytes.starts_with(b"PK\x03\x04"));
+
+        let integrity = store.verify_backup_integrity().unwrap();
+        assert!(integrity.healthy);
+        assert_eq!(integrity.chats_checked, 1);
+        assert_eq!(integrity.messages_checked, 4);
+        assert_eq!(integrity.media_files_verified, 2);
 
         // Drop store, delete index.db, reopen -> auto-rebuilds index from messages.jsonl!
         drop(store);
         fs::remove_file(&index_path).unwrap();
         let reopened = BackupStore::open(backup_dir.clone(), index_path, Edition::Desktop).unwrap();
-        assert_eq!(reopened.stats().unwrap(), (1, 3));
+        assert_eq!(reopened.stats().unwrap(), (1, 4));
         assert_eq!(
             reopened
                 .search_messages("學生證反面", None, None, None, None, 20)
@@ -1101,7 +1420,7 @@ mod tests {
         let alt_dir = dir.path().join("alt_backup");
         assert_eq!(reopened.relocate_backup_dir(alt_dir).unwrap(), (0, 0));
         assert_eq!(reopened.stats().unwrap(), (0, 0));
-        assert_eq!(reopened.relocate_backup_dir(backup_dir).unwrap(), (1, 3));
+        assert_eq!(reopened.relocate_backup_dir(backup_dir).unwrap(), (1, 4));
 
         // Cloud-synced path detection
         assert!(is_cloud_synced_path(Path::new(

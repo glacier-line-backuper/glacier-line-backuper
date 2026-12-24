@@ -22,9 +22,9 @@ use glb_collector_bot::{
 use glb_collector_chrome::CollectorManager;
 use glb_collector_txt::{ParseOptions, parse_line_txt};
 use glb_model::{
-    BackupGap, Capabilities, ChatInfo, ChatSummary, CollectorConfig, CollectorPhase,
-    CollectorStatus, Edition, ImportResult, MediaItem, MessageRecord, RemoteChatEntry, SearchHit,
-    SystemStatus,
+    BackupGap, Capabilities, ChatInfo, ChatLinkItem, ChatSummary, CollectorConfig, CollectorPhase,
+    CollectorStatus, Edition, ImportResult, IntegrityReport, MediaItem, MessageRecord,
+    RemoteChatEntry, SearchHit, SystemStatus,
 };
 use glb_store::{
     BackupStore, available_disk_bytes, guess_mime_from_filename, is_cloud_synced_path,
@@ -125,6 +125,16 @@ pub struct RemoteChatsQuery {
 
 #[derive(Debug, Deserialize)]
 pub struct ExportHtmlQuery {
+    pub self_sender: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChatLinksQuery {
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SaveZipRequest {
     pub self_sender: Option<String>,
 }
 
@@ -308,7 +318,13 @@ pub fn build_router(cfg: ApiConfig) -> Router {
         .route("/chats", get(list_chats))
         .route("/chats/{chat_id}", get(get_chat))
         .route("/chats/{chat_id}/messages", get(get_chat_messages))
+        .route("/chats/{chat_id}/links", get(get_chat_links))
         .route("/chats/{chat_id}/export/html", get(export_chat_html))
+        .route("/chats/{chat_id}/export/zip", get(export_chat_zip))
+        .route(
+            "/chats/{chat_id}/export/zip/save",
+            post(save_chat_zip_to_downloads),
+        )
         .route("/chats/{chat_id}/media", post(attach_chat_media))
         .route("/chats/{chat_id}/media/save", post(save_chat_media_to_downloads))
         .route("/chats/{chat_id}/media/{*media_path}", get(serve_chat_media))
@@ -316,6 +332,7 @@ pub fn build_router(cfg: ApiConfig) -> Router {
         .route("/import/txt", post(import_txt))
         .route("/search", get(search_messages))
         .route("/index/rebuild", post(rebuild_index))
+        .route("/integrity/verify", post(verify_integrity))
         .route("/diagnostics", get(get_diagnostics))
         .route("/system/save-text", post(save_text_to_downloads))
         .route("/system/pick-folder", post(pick_backup_folder))
@@ -582,6 +599,78 @@ async fn export_chat_html(
         Some((filename, html)) => Ok(Json(HtmlExportJson { filename, html })),
         None => Err(ApiError::not_found("找不到該聊天室")),
     }
+}
+
+async fn get_chat_links(
+    State(state): State<AppState>,
+    AxumPath(chat_id): AxumPath<String>,
+    Query(q): Query<ChatLinksQuery>,
+) -> Result<Json<Vec<ChatLinkItem>>, ApiError> {
+    let limit = q.limit.unwrap_or(200);
+    Ok(Json(state.store.list_chat_links(&chat_id, limit)?))
+}
+
+async fn export_chat_zip(
+    State(state): State<AppState>,
+    AxumPath(chat_id): AxumPath<String>,
+    Query(q): Query<ExportHtmlQuery>,
+) -> Result<Response, ApiError> {
+    let store = Arc::clone(&state.store);
+    let self_sender = q.self_sender.clone();
+    let exported =
+        tokio::task::spawn_blocking(move || store.export_chat_zip(&chat_id, self_sender.as_deref()))
+            .await
+            .map_err(|e| anyhow::anyhow!("ZIP export task failed: {e}"))??;
+    let Some((filename, zip_bytes)) = exported else {
+        return Err(ApiError::not_found("找不到該聊天室"));
+    };
+
+    let mut resp = Response::new(axum::body::Body::from(zip_bytes));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, disp);
+    }
+    Ok(resp)
+}
+
+async fn save_chat_zip_to_downloads(
+    State(state): State<AppState>,
+    AxumPath(chat_id): AxumPath<String>,
+    Json(payload): Json<SaveZipRequest>,
+) -> Result<Json<SaveToDownloadsResponse>, ApiError> {
+    let Some(ref host) = state.host else {
+        return Ok(Json(SaveToDownloadsResponse {
+            supported: false,
+            saved_path: None,
+        }));
+    };
+    let store = Arc::clone(&state.store);
+    let self_sender = payload.self_sender.clone();
+    let exported =
+        tokio::task::spawn_blocking(move || store.export_chat_zip(&chat_id, self_sender.as_deref()))
+            .await
+            .map_err(|e| anyhow::anyhow!("ZIP export task failed: {e}"))??;
+    let Some((filename, zip_bytes)) = exported else {
+        return Err(ApiError::not_found("找不到該聊天室"));
+    };
+    let saved = host.save_to_downloads(&filename, &zip_bytes)?;
+    Ok(Json(SaveToDownloadsResponse {
+        supported: true,
+        saved_path: Some(saved.display().to_string()),
+    }))
+}
+
+async fn verify_integrity(
+    State(state): State<AppState>,
+) -> Result<Json<IntegrityReport>, ApiError> {
+    let store = Arc::clone(&state.store);
+    let report = tokio::task::spawn_blocking(move || store.verify_backup_integrity())
+        .await
+        .map_err(|e| anyhow::anyhow!("Integrity verify task failed: {e}"))??;
+    Ok(Json(report))
 }
 
 async fn attach_chat_media(
@@ -1181,7 +1270,27 @@ mod tests {
         let hits: Vec<SearchHit> = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(hits.len(), 1);
 
-        // 4. Prometheus /metrics endpoint reports accurate counters
+        // 4. Integrity check endpoint verifies JSONL & media hashes
+        let integ_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/integrity/verify")
+                    .header("Host", "127.0.0.1:8080")
+                    .header("X-GLB-Token", "secret-tok-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(integ_resp.status(), StatusCode::OK);
+        let ibytes = integ_resp.into_body().collect().await.unwrap().to_bytes();
+        let report: IntegrityReport = serde_json::from_slice(&ibytes).unwrap();
+        assert!(report.healthy);
+        assert_eq!(report.chats_checked, 1);
+
+        // 5. Prometheus /metrics endpoint reports accurate counters
         let metrics_resp = app
             .oneshot(
                 HttpRequest::builder()

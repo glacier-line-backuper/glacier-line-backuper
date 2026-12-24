@@ -1,14 +1,24 @@
 //! Standalone, offline-capable HTML static viewer exporter for a backed-up LINE chat room.
-//! Supports left/right LINE-style conversation bubbles (`self_sender`) and inline image previews.
+//! Supports left/right LINE-style conversation bubbles (`self_sender`), reply quote blocks,
+//! unsent preservation badges, and both single-file Base64 inline media and ZIP relative media paths.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use glb_model::{ChatInfo, MessageRecord, MessageType};
+use glb_model::{ChatInfo, MediaAttachment, MessageRecord, MessageType};
 use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
 const MAX_INLINE_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HtmlMediaMode {
+    /// Embed images <= 8 MB as `data:` URIs so a single `.html` file works standalone.
+    InlineBase64,
+    /// Link directly to relative `media/...` paths (used inside full `.zip` offline archives so
+    /// large photos, videos, audio, and PDFs work with zero size limits).
+    RelativePaths,
+}
 
 pub fn render_chat_html(
     chat: &ChatInfo,
@@ -16,7 +26,23 @@ pub fn render_chat_html(
     self_sender: Option<&str>,
     chat_dir: Option<&Path>,
 ) -> String {
-    let mut html = String::with_capacity(16_384 + messages.len() * 360);
+    render_chat_html_with_mode(
+        chat,
+        messages,
+        self_sender,
+        chat_dir,
+        HtmlMediaMode::InlineBase64,
+    )
+}
+
+pub fn render_chat_html_with_mode(
+    chat: &ChatInfo,
+    messages: &[MessageRecord],
+    self_sender: Option<&str>,
+    chat_dir: Option<&Path>,
+    mode: HtmlMediaMode,
+) -> String {
+    let mut html = String::with_capacity(16_384 + messages.len() * 380);
     let self_name = self_sender.map(str::trim).filter(|s| !s.is_empty());
 
     let title_esc = escape_html(&chat.title);
@@ -40,6 +66,8 @@ pub fn render_chat_html(
   --border: #e2e8f0;
   --badge: #e0f2fe;
   --badge-text: #0369a1;
+  --unsent-bg: #fef3c7;
+  --unsent-text: #b45309;
 }}
 @media (prefers-color-scheme: dark) {{
   :root {{
@@ -53,6 +81,8 @@ pub fn render_chat_html(
     --border: #334155;
     --badge: #0c4a6e;
     --badge-text: #bae6fd;
+    --unsent-bg: rgba(245, 158, 11, 0.2);
+    --unsent-text: #fcd34d;
   }}
 }}
 * {{ box-sizing: border-box; }}
@@ -139,12 +169,30 @@ main {{
   border-top-left-radius: 16px;
   border-top-right-radius: 4px;
 }}
-.bubble img {{
+.bubble img, .bubble video {{
   display: block;
-  max-width: 320px;
-  max-height: 360px;
+  max-width: 340px;
+  max-height: 380px;
   border-radius: 10px;
   margin-bottom: 6px;
+}}
+.reply-quote {{
+  font-size: 12px;
+  color: var(--muted);
+  border-left: 3px solid #38bdf8;
+  padding: 4px 8px;
+  margin-bottom: 6px;
+  background: rgba(148, 163, 184, 0.12);
+  border-radius: 4px;
+}}
+.unsent-badge {{
+  display: inline-block;
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: var(--unsent-bg);
+  color: var(--unsent-text);
+  font-weight: 600;
 }}
 .type-badge {{
   display: inline-block;
@@ -154,6 +202,13 @@ main {{
   background: var(--badge);
   color: var(--badge-text);
   margin-right: 6px;
+  font-weight: 600;
+}}
+.file-link {{
+  display: inline-block;
+  margin-top: 4px;
+  color: #0284c7;
+  text-decoration: none;
   font-weight: 600;
 }}
 .system-msg {{
@@ -206,13 +261,20 @@ main {{
         let is_self = self_name.is_some_and(|me| me == m.sender.display_name.trim());
         let sender_esc = escape_html(&m.sender.display_name);
 
-        let inline_img_html = m
-            .media
-            .as_ref()
-            .and_then(|att| try_inline_image(chat_dir, &att.path, att.mime.as_deref()))
+        let reply_html = m
+            .reply_to
+            .as_deref()
+            .filter(|r| !r.trim().is_empty() && !r.starts_with("line_"))
+            .map(|r| format!(r#"<div class="reply-quote">↩ {}</div>"#, escape_html(r)))
             .unwrap_or_default();
 
-        let badge = if !inline_img_html.is_empty() {
+        let media_html = m
+            .media
+            .as_ref()
+            .and_then(|att| render_media_tag(mode, chat_dir, att, m.msg_type))
+            .unwrap_or_default();
+
+        let badge = if !media_html.is_empty() {
             ""
         } else {
             match m.msg_type {
@@ -230,24 +292,34 @@ main {{
             }
         };
 
+        let unsent_html = if m.unsent {
+            r#"<span class="unsent-badge">⚠️ 已收回（已保留原內容）</span>"#
+        } else {
+            ""
+        };
+
         let search_blob = format!(
-            "{} {}",
+            "{} {} {}",
             m.sender.display_name.to_lowercase(),
-            m.text.as_deref().unwrap_or("").to_lowercase()
+            m.text.as_deref().unwrap_or("").to_lowercase(),
+            m.reply_to.as_deref().unwrap_or("").to_lowercase()
         );
         let self_cls = if is_self { " self" } else { "" };
         let header_html = if is_self {
-            format!(r#"<span>{time_str}</span><span>#{seq}</span>"#, seq = m.seq)
+            format!(
+                r#"{unsent_html}<span>{time_str}</span><span>#{seq}</span>"#,
+                seq = m.seq
+            )
         } else {
             format!(
-                r#"<span class="sender">{sender_esc}</span><span>{time_str}</span><span>#{seq}</span>"#,
+                r#"<span class="sender">{sender_esc}</span><span>{time_str}</span><span>#{seq}</span>{unsent_html}"#,
                 seq = m.seq
             )
         };
 
         let _ = writeln!(
             html,
-            r#"<div class="msg{self_cls}" data-q="{q}"><div class="msg-header">{header_html}</div><div class="bubble">{inline_img_html}{badge}{body_esc}</div></div>"#,
+            r#"<div class="msg{self_cls}" data-q="{q}"><div class="msg-header">{header_html}</div><div class="bubble">{reply_html}{media_html}{badge}{body_esc}</div></div>"#,
             q = escape_attr(&search_blob),
         );
     }
@@ -276,7 +348,43 @@ function filterMsgs(q) {
     html
 }
 
-fn try_inline_image(chat_dir: Option<&Path>, rel_path: &str, mime_opt: Option<&str>) -> Option<String> {
+fn render_media_tag(
+    mode: HtmlMediaMode,
+    chat_dir: Option<&Path>,
+    att: &MediaAttachment,
+    msg_type: MessageType,
+) -> Option<String> {
+    let mime = att.mime.as_deref().unwrap_or_else(|| guess_mime(&att.path));
+    match mode {
+        HtmlMediaMode::InlineBase64 => try_inline_image(chat_dir, &att.path, Some(mime)),
+        HtmlMediaMode::RelativePaths => {
+            let escaped_src = escape_attr(&att.path);
+            if mime.starts_with("image/") || msg_type == MessageType::Sticker {
+                Some(format!(r#"<img src="{escaped_src}" alt="" loading="lazy" />"#))
+            } else if mime.starts_with("video/") || msg_type == MessageType::Video {
+                Some(format!(
+                    r#"<video src="{escaped_src}" controls preload="metadata"></video>"#
+                ))
+            } else if mime.starts_with("audio/") || msg_type == MessageType::Audio {
+                Some(format!(
+                    r#"<audio src="{escaped_src}" controls preload="metadata"></audio>"#
+                ))
+            } else {
+                let fname = att.path.rsplit('/').next().unwrap_or(&att.path);
+                Some(format!(
+                    r#"<div><a class="file-link" href="{escaped_src}" download>📎 {}</a></div>"#,
+                    escape_html(fname)
+                ))
+            }
+        }
+    }
+}
+
+fn try_inline_image(
+    chat_dir: Option<&Path>,
+    rel_path: &str,
+    mime_opt: Option<&str>,
+) -> Option<String> {
     let dir = chat_dir?;
     let mime = mime_opt.unwrap_or_else(|| guess_mime(rel_path));
     if !mime.starts_with("image/") {
@@ -302,6 +410,12 @@ fn guess_mime(path: &str) -> &'static str {
         "image/gif"
     } else if lower.ends_with(".webp") {
         "image/webp"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else if lower.ends_with(".m4a") {
+        "audio/mp4"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
     } else {
         "application/octet-stream"
     }

@@ -1827,6 +1827,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tracing",
+ "zip 2.6.1",
 ]
 
 [[package]]
