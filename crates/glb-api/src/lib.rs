@@ -37,6 +37,7 @@ use tracing::info;
 pub trait HostControls: Send + Sync {
     fn get_autostart(&self) -> Result<bool>;
     fn set_autostart(&self, enabled: bool) -> Result<()>;
+    fn save_to_downloads(&self, filename: &str, bytes: &[u8]) -> Result<PathBuf>;
 }
 
 pub struct ApiConfig {
@@ -160,6 +161,24 @@ pub struct UpdateRulesRequest {
     pub url: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SaveMediaToDownloadsRequest {
+    pub media_path: String,
+    pub filename: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SaveTextToDownloadsRequest {
+    pub filename: String,
+    pub content: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SaveToDownloadsResponse {
+    pub supported: bool,
+    pub saved_path: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct DiagnosticBundle {
     pub app_version: &'static str,
@@ -230,12 +249,14 @@ pub fn build_router(cfg: ApiConfig) -> Router {
         .route("/chats/{chat_id}/messages", get(get_chat_messages))
         .route("/chats/{chat_id}/export/html", get(export_chat_html))
         .route("/chats/{chat_id}/media", post(attach_chat_media))
+        .route("/chats/{chat_id}/media/save", post(save_chat_media_to_downloads))
         .route("/chats/{chat_id}/media/{*media_path}", get(serve_chat_media))
         .route("/media", get(list_all_media))
         .route("/import/txt", post(import_txt))
         .route("/search", get(search_messages))
         .route("/index/rebuild", post(rebuild_index))
         .route("/diagnostics", get(get_diagnostics))
+        .route("/system/save-text", post(save_text_to_downloads))
         .route(
             "/system/autostart",
             get(get_autostart).post(set_autostart),
@@ -441,6 +462,62 @@ async fn attach_chat_media(
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
     Ok(Json(updated))
+}
+
+async fn save_chat_media_to_downloads(
+    State(state): State<AppState>,
+    AxumPath(chat_id): AxumPath<String>,
+    Json(payload): Json<SaveMediaToDownloadsRequest>,
+) -> Result<Json<SaveToDownloadsResponse>, ApiError> {
+    let Some(ref host) = state.host else {
+        return Ok(Json(SaveToDownloadsResponse {
+            supported: false,
+            saved_path: None,
+        }));
+    };
+    let trimmed = payload.media_path.trim_start_matches('/');
+    let rel_path = if trimmed.starts_with("media/") {
+        trimmed.to_string()
+    } else {
+        format!("media/{trimmed}")
+    };
+    let Some(full_path) = state.store.resolve_media_file(&chat_id, &rel_path) else {
+        return Err(ApiError::not_found("找不到媒體檔案"));
+    };
+    let bytes = tokio::fs::read(&full_path)
+        .await
+        .map_err(anyhow::Error::from)?;
+    let fallback_name = full_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "media.bin".to_string());
+    let fname = payload
+        .filename
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fallback_name);
+
+    let saved = host.save_to_downloads(&fname, &bytes)?;
+    Ok(Json(SaveToDownloadsResponse {
+        supported: true,
+        saved_path: Some(saved.display().to_string()),
+    }))
+}
+
+async fn save_text_to_downloads(
+    State(state): State<AppState>,
+    Json(payload): Json<SaveTextToDownloadsRequest>,
+) -> Result<Json<SaveToDownloadsResponse>, ApiError> {
+    let Some(ref host) = state.host else {
+        return Ok(Json(SaveToDownloadsResponse {
+            supported: false,
+            saved_path: None,
+        }));
+    };
+    let saved = host.save_to_downloads(&payload.filename, payload.content.as_bytes())?;
+    Ok(Json(SaveToDownloadsResponse {
+        supported: true,
+        saved_path: Some(saved.display().to_string()),
+    }))
 }
 
 async fn serve_chat_media(

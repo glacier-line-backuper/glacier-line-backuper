@@ -5,12 +5,13 @@ use glb_collector_chrome::CollectorManager;
 use glb_model::{CollectorPhase, Edition};
 use glb_store::BackupStore;
 use rand::Rng;
+use std::fs;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tauri::{
-    AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
@@ -40,6 +41,58 @@ impl HostControls for DesktopHostControls {
                 .map_err(|e| anyhow::anyhow!("Failed to disable autostart: {e}"))
         }
     }
+
+    fn save_to_downloads(&self, filename: &str, bytes: &[u8]) -> anyhow::Result<PathBuf> {
+        let downloads_dir = self
+            .app
+            .path()
+            .download_dir()
+            .or_else(|_| self.app.path().document_dir())
+            .unwrap_or_else(|_| PathBuf::from("."));
+        fs::create_dir_all(&downloads_dir)?;
+
+        let safe_name: String = filename
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
+                _ => c,
+            })
+            .collect();
+        let safe_name = if safe_name.trim().is_empty() {
+            "download.bin".to_string()
+        } else {
+            safe_name.trim().to_string()
+        };
+
+        let dest = unique_dest_path(&downloads_dir, &safe_name);
+        fs::write(&dest, bytes)?;
+        Ok(dest)
+    }
+}
+
+fn unique_dest_path(dir: &Path, filename: &str) -> PathBuf {
+    let initial = dir.join(filename);
+    if !initial.exists() {
+        return initial;
+    }
+    let p = Path::new(filename);
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| filename.to_string());
+    let ext = p.extension().map(|e| e.to_string_lossy().to_string());
+
+    for n in 1..10_000 {
+        let candidate_name = match &ext {
+            Some(e) => format!("{stem} ({n}).{e}"),
+            None => format!("{stem} ({n})"),
+        };
+        let candidate = dir.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    initial
 }
 
 fn generate_session_token() -> String {
@@ -64,7 +117,9 @@ fn main() {
         )
         .init();
 
-    tauri::Builder::default()
+    static GLOBAL_COLLECTOR: OnceLock<Arc<CollectorManager>> = OnceLock::new();
+
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             focus_main_window(app);
         }))
@@ -120,6 +175,8 @@ fn main() {
                 Ok::<_, anyhow::Error>((addr, collector))
             })?;
 
+            let _ = GLOBAL_COLLECTOR.set(Arc::clone(&collector));
+
             let bootstrap_payload = serde_json::json!({
                 "apiBaseUrl": format!("http://127.0.0.1:{}", bound_addr.port()),
                 "token": token,
@@ -165,7 +222,7 @@ fn main() {
                     "quit" => {
                         let c = Arc::clone(&collector_for_menu);
                         tauri::async_runtime::block_on(async move {
-                            let _ = c.logout_and_stop().await;
+                            let _ = c.shutdown_preserve_session().await;
                         });
                         app_handle.exit(0);
                     }
@@ -238,6 +295,17 @@ fn main() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Glacier desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building Glacier desktop application");
+
+    app.run(|_app_handle, event| {
+        if let RunEvent::Exit = event
+            && let Some(c) = GLOBAL_COLLECTOR.get()
+        {
+            let c = Arc::clone(c);
+            tauri::async_runtime::block_on(async move {
+                let _ = c.shutdown_preserve_session().await;
+            });
+        }
+    });
 }

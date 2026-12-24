@@ -4,6 +4,7 @@
 
 use anyhow::{Context, Result};
 use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::cdp::browser_protocol::network::CookieParam;
 use chromiumoxide::page::Page;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -354,6 +355,51 @@ impl LineBrowserSession {
             }
         }
         Ok(())
+    }
+
+    /// Persist all current browser cookies (including session cookies such as LINE's `lct`)
+    /// to `cookie_file` (owner-only `0600` on Unix) so login survives app & OS restarts.
+    pub async fn save_cookies(&self, cookie_file: &Path) -> Result<usize> {
+        let cookies = self.browser.get_cookies().await?;
+        let params: Vec<CookieParam> = cookies
+            .into_iter()
+            .map(|c| {
+                let mut p = CookieParam::new(c.name, c.value);
+                p.domain = Some(c.domain);
+                p.path = Some(c.path);
+                p.secure = Some(c.secure);
+                p.http_only = Some(c.http_only);
+                p.same_site = c.same_site;
+                p
+            })
+            .collect();
+        let count = params.len();
+        if let Some(parent) = cookie_file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = cookie_file.with_extension("json.tmp");
+        fs::write(&tmp, serde_json::to_string(&params)?)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp, cookie_file)?;
+        Ok(count)
+    }
+
+    /// Restore previously saved cookies into Chromium's cookie jar BEFORE opening `index.html`.
+    pub async fn restore_cookies(&self, cookie_file: &Path) -> Result<usize> {
+        if !cookie_file.exists() {
+            return Ok(0);
+        }
+        let raw = fs::read_to_string(cookie_file)?;
+        let params: Vec<CookieParam> = serde_json::from_str(&raw)?;
+        let count = params.len();
+        if count > 0 {
+            self.browser.set_cookies(params).await?;
+        }
+        Ok(count)
     }
 
     pub async fn close(mut self) -> Result<()> {

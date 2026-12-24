@@ -281,6 +281,22 @@ export const api = {
     const qs = params.toString();
     return apiFetch<MediaItem[]>(`/api/media${qs ? `?${qs}` : ''}`);
   },
+  saveMediaToDownloads: (chatId: string, mediaPath: string, filename?: string) =>
+    apiFetch<{ supported: boolean; saved_path: string | null }>(
+      `/api/chats/${encodeURIComponent(chatId)}/media/save`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ media_path: mediaPath, filename }),
+      }
+    ),
+  saveTextToDownloads: (filename: string, content: string) =>
+    apiFetch<{ supported: boolean; saved_path: string | null }>(
+      '/api/system/save-text',
+      {
+        method: 'POST',
+        body: JSON.stringify({ filename, content }),
+      }
+    ),
   search: (q: string, chatId?: string, msgType?: string) => {
     const params = new URLSearchParams({ q });
     if (chatId) params.set('chat_id', chatId);

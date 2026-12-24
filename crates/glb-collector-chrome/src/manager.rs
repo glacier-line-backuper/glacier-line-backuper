@@ -80,6 +80,7 @@ struct ExtractedDomItem {
 pub struct CollectorManager {
     collector_dir: PathBuf,
     config_path: PathBuf,
+    cookies_path: PathBuf,
     rules_path: PathBuf,
     rules: Arc<RwLock<ChromeExtRulePack>>,
     store: Arc<BackupStore>,
@@ -92,6 +93,7 @@ impl CollectorManager {
     pub fn new(collector_dir: PathBuf, store: Arc<BackupStore>) -> Arc<Self> {
         let _ = fs::create_dir_all(&collector_dir);
         let config_path = collector_dir.join("collector_config.json");
+        let cookies_path = collector_dir.join("session_cookies.json");
         let config = fs::read_to_string(&config_path)
             .ok()
             .and_then(|s| serde_json::from_str::<CollectorConfig>(&s).ok())
@@ -101,14 +103,25 @@ impl CollectorManager {
         let rules = ChromeExtRulePack::load_or_builtin(Some(&rules_path))
             .unwrap_or_else(|_| ChromeExtRulePack::builtin());
 
+        let has_saved_session = cookies_path.exists()
+            || collector_dir
+                .join("profile")
+                .join("DevToolsActivePort")
+                .exists();
+
         let mgr = Arc::new(Self {
             collector_dir,
             config_path,
+            cookies_path,
             rules_path,
             rules: Arc::new(RwLock::new(rules)),
             store,
             state: Arc::new(RwLock::new(SharedState {
-                phase: CollectorPhase::Stopped,
+                phase: if has_saved_session {
+                    CollectorPhase::Provisioning
+                } else {
+                    CollectorPhase::Stopped
+                },
                 qr_data_url: None,
                 pin_code: None,
                 account_name: None,
@@ -122,8 +135,77 @@ impl CollectorManager {
             op_lock: Arc::new(AsyncMutex::new(())),
         });
 
+        if has_saved_session {
+            Self::spawn_auto_resume(Arc::clone(&mgr));
+        }
         Self::spawn_scheduler(Arc::clone(&mgr));
         mgr
+    }
+
+    fn spawn_auto_resume(mgr: Arc<Self>) {
+        tokio::spawn(async move {
+            info!("Attempting automatic LINE session resume on startup...");
+            if let Err(err) = mgr.try_resume_worker().await {
+                warn!("Auto-resume on startup did not find an active session: {err:#}");
+                let mut st = mgr.state.write().unwrap();
+                if st.phase == CollectorPhase::Provisioning {
+                    st.phase = CollectorPhase::Stopped;
+                }
+            }
+        });
+    }
+
+    async fn try_resume_worker(&self) -> Result<()> {
+        let _guard = self.op_lock.lock().await;
+        let runtime_dir = self.collector_dir.join("runtime");
+        let profile_dir = self.collector_dir.join("profile");
+
+        let chrome_bin = ensure_chrome_for_testing(&runtime_dir).await?;
+        let ext_dir = ensure_line_extension(&runtime_dir, false).await?;
+
+        {
+            let mut sess_guard = self.session.lock().await;
+            if sess_guard.is_none() {
+                let launched = LineBrowserSession::launch(LaunchOptions {
+                    chrome_executable: chrome_bin,
+                    extension_dir: ext_dir,
+                    user_data_dir: profile_dir,
+                    window_mode: WindowMode::HeadlessNew,
+                })
+                .await?;
+                if let Err(e) = launched.restore_cookies(&self.cookies_path).await {
+                    warn!("Failed to restore saved cookies: {e:#}");
+                }
+                *sess_guard = Some(launched);
+            }
+        }
+
+        let sess_guard = self.session.lock().await;
+        let sess = sess_guard.as_ref().context("Browser session missing")?;
+        let page = sess.open_line_page().await?;
+
+        if self.check_logged_in(&page).await? {
+            info!("LINE session auto-resumed without QR scan!");
+            let _ = sess.save_cookies(&self.cookies_path).await;
+            let profile_name = self.detect_own_profile_name(&page).await.ok().flatten();
+            self.switch_to_chats_tab(&page).await?;
+            let chats = self.scrape_chat_list(&page).await.unwrap_or_default();
+            let _ = sess.park_idle().await;
+
+            let mut st = self.state.write().unwrap();
+            st.phase = CollectorPhase::LoggedIn;
+            if let Some(name) = profile_name {
+                st.account_name = Some(name);
+            }
+            st.cached_remote_chats = chats;
+        } else {
+            info!("Saved LINE session is no longer authenticated on server");
+            let _ = fs::remove_file(&self.cookies_path);
+            let _ = sess.park_idle().await;
+            let mut st = self.state.write().unwrap();
+            st.phase = CollectorPhase::Stopped;
+        }
+        Ok(())
     }
 
     fn spawn_scheduler(mgr: Arc<Self>) {
@@ -343,6 +425,7 @@ impl CollectorManager {
                     window_mode: WindowMode::HeadlessNew,
                 })
                 .await?;
+                let _ = launched.restore_cookies(&self.cookies_path).await;
                 *sess_guard = Some(launched);
             }
         }
@@ -362,6 +445,7 @@ impl CollectorManager {
             match probe.kind.as_str() {
                 "logged_in" => {
                     info!("LINE Chrome extension login confirmed!");
+                    let _ = sess.save_cookies(&self.cookies_path).await;
                     let profile_name = self.detect_own_profile_name(&page).await.ok().flatten();
                     self.switch_to_chats_tab(&page).await?;
                     let chats = self.scrape_chat_list(&page).await.unwrap_or_default();
@@ -409,16 +493,36 @@ impl CollectorManager {
         anyhow::bail!("登入等待逾時（5 分鐘），請點擊重新產生 QR Code")
     }
 
+    /// Explicit user sign-out: deletes persisted session cookies and closes headless Chrome.
     pub async fn logout_and_stop(&self) -> Result<()> {
+        let _ = fs::remove_file(&self.cookies_path);
         {
             let mut st = self.state.write().unwrap();
             st.phase = CollectorPhase::Stopped;
             st.qr_data_url = None;
             st.pin_code = None;
+            st.account_name = None;
             st.current_sync_chat = None;
         }
         let mut sess_guard = self.session.lock().await;
         if let Some(sess) = sess_guard.take() {
+            let _ = sess.close().await;
+        }
+        Ok(())
+    }
+
+    /// Graceful app exit (`結束 Glacier`): saves session cookies before closing headless Chrome
+    /// so reopening the app automatically resumes the logged-in session without QR scan.
+    pub async fn shutdown_preserve_session(&self) -> Result<()> {
+        let is_logged_in = matches!(
+            self.state.read().unwrap().phase,
+            CollectorPhase::LoggedIn | CollectorPhase::Syncing
+        );
+        let mut sess_guard = self.session.lock().await;
+        if let Some(sess) = sess_guard.take() {
+            if is_logged_in {
+                let _ = sess.save_cookies(&self.cookies_path).await;
+            }
             let _ = sess.close().await;
         }
         Ok(())
@@ -595,6 +699,7 @@ impl CollectorManager {
             tokio::time::sleep(Duration::from_millis(700)).await;
         }
 
+        let _ = sess.save_cookies(&self.cookies_path).await;
         let _ = sess.park_idle().await;
 
         Ok(SyncSummary {
@@ -606,6 +711,7 @@ impl CollectorManager {
     }
 
     fn mark_session_expired(&self) {
+        let _ = fs::remove_file(&self.cookies_path);
         let mut st = self.state.write().unwrap();
         st.phase = CollectorPhase::SessionExpired;
         st.qr_data_url = None;
@@ -815,19 +921,29 @@ impl CollectorManager {
                 const headerEl = document.querySelector(S.chatroom_header_title);
                 const title = (headerEl && headerEl.innerText.trim()) || {fallback_json};
 
-                async function imgToDataUrl(img) {{
-                    if (!img || !img.src) return null;
-                    if (img.src.startsWith('data:image/')) return img.src;
+                async function fetchBlobWithTimeout(url, maxBytes, timeoutMs = 6000) {{
+                    const ctrl = new AbortController();
+                    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
                     try {{
-                        const resp = await fetch(img.src);
+                        const resp = await fetch(url, {{ signal: ctrl.signal }});
                         const blob = await resp.blob();
-                        if (blob.size > 15 * 1024 * 1024) return null;
+                        if (blob.size > maxBytes) return null;
                         return await new Promise((resolve) => {{
                             const reader = new FileReader();
                             reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : null);
                             reader.onerror = () => resolve(null);
                             reader.readAsDataURL(blob);
                         }});
+                    }} finally {{
+                        clearTimeout(timer);
+                    }}
+                }}
+
+                async function imgToDataUrl(img) {{
+                    if (!img || !img.src) return null;
+                    if (img.src.startsWith('data:image/')) return img.src;
+                    try {{
+                        return await fetchBlobWithTimeout(img.src, 15 * 1024 * 1024);
                     }} catch (_) {{
                         try {{
                             if (img.naturalWidth > 0 && img.naturalHeight > 0) {{
@@ -953,16 +1069,7 @@ impl CollectorManager {
                             const thumbImg = videoWrap.querySelector('img');
                             if (vidEl && vidEl.src && vidEl.src.startsWith('blob:')) {{
                                 try {{
-                                    const resp = await fetch(vidEl.src);
-                                    const blob = await resp.blob();
-                                    if (blob.size <= 25 * 1024 * 1024) {{
-                                        dataUrl = await new Promise((resolve) => {{
-                                            const r = new FileReader();
-                                            r.onloadend = () => resolve(typeof r.result === 'string' ? r.result : null);
-                                            r.onerror = () => resolve(null);
-                                            r.readAsDataURL(blob);
-                                        }});
-                                    }}
+                                    dataUrl = await fetchBlobWithTimeout(vidEl.src, 25 * 1024 * 1024);
                                 }} catch (_) {{}}
                             }}
                             if (!dataUrl && thumbImg) {{
@@ -989,16 +1096,7 @@ impl CollectorManager {
                             const audEl = audioWrap.querySelector('audio');
                             if (audEl && audEl.src && audEl.src.startsWith('blob:')) {{
                                 try {{
-                                    const resp = await fetch(audEl.src);
-                                    const blob = await resp.blob();
-                                    if (blob.size <= 15 * 1024 * 1024) {{
-                                        dataUrl = await new Promise((resolve) => {{
-                                            const r = new FileReader();
-                                            r.onloadend = () => resolve(typeof r.result === 'string' ? r.result : null);
-                                            r.onerror = () => resolve(null);
-                                            r.readAsDataURL(blob);
-                                        }});
-                                    }}
+                                    dataUrl = await fetchBlobWithTimeout(audEl.src, 15 * 1024 * 1024);
                                 }} catch (_) {{}}
                             }}
                             if (dataUrl) imgBudget--;

@@ -45,6 +45,8 @@ interface LightboxState {
   title: string;
   chatId: string;
   seq: number;
+  mediaPath: string;
+  fileName: string;
 }
 
 export function App() {
@@ -85,6 +87,7 @@ export function App() {
   const [importing, setImporting] = useState(false);
   const [importResults, setImportResults] = useState<ImportResult[]>([]);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [infoBanner, setInfoBanner] = useState<string | null>(null);
 
   // Search state
   const [searchQ, setSearchQ] = useState('');
@@ -414,19 +417,62 @@ export function App() {
     }
   };
 
+  const showSavedNotice = (savedPath: string) => {
+    setInfoBanner(`${t.savedToDownloads}${savedPath}`);
+    window.setTimeout(() => {
+      setInfoBanner((cur) =>
+        cur === `${t.savedToDownloads}${savedPath}` ? null : cur
+      );
+    }, 4500);
+  };
+
+  const triggerBrowserBlobDownload = (blob: Blob, filename: string) => {
+    const blobUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(blobUrl);
+  };
+
+  const handleDownloadMedia = async (
+    chatId: string,
+    mediaPath: string,
+    fileName: string
+  ) => {
+    setErrorBanner(null);
+    try {
+      const res = await api.saveMediaToDownloads(chatId, mediaPath, fileName);
+      if (res.supported && res.saved_path) {
+        showSavedNotice(res.saved_path);
+        return;
+      }
+      // Browser / Server edition fallback: fetch as same-origin Blob without navigating
+      const mediaUrl = buildMediaUrl(chatId, mediaPath);
+      const fetched = await fetch(mediaUrl);
+      if (!fetched.ok) throw new Error(`HTTP ${fetched.status}`);
+      const blob = await fetched.blob();
+      triggerBrowserBlobDownload(blob, fileName);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleExportHtml = async (chatId: string) => {
     try {
       const { filename, html } = await api.exportHtml(
         chatId,
         activeSelfName || undefined
       );
+      const saved = await api.saveTextToDownloads(filename, html);
+      if (saved.supported && saved.saved_path) {
+        showSavedNotice(saved.saved_path);
+        return;
+      }
       const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      a.click();
-      URL.revokeObjectURL(url);
+      triggerBrowserBlobDownload(blob, filename);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : String(err));
     }
@@ -462,16 +508,20 @@ export function App() {
   };
 
   const handleDownloadDiagnostics = async () => {
-    const diag = await api.getDiagnostics();
-    const blob = new Blob([JSON.stringify(diag, null, 2)], {
-      type: 'application/json',
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `glb-diagnostics-${Date.now()}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      const diag = await api.getDiagnostics();
+      const json = JSON.stringify(diag, null, 2);
+      const filename = `glb-diagnostics-${Date.now()}.json`;
+      const saved = await api.saveTextToDownloads(filename, json);
+      if (saved.supported && saved.saved_path) {
+        showSavedNotice(saved.saved_path);
+        return;
+      }
+      const blob = new Blob([json], { type: 'application/json' });
+      triggerBrowserBlobDownload(blob, filename);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const renderImportWidget = () => (
@@ -686,6 +736,32 @@ export function App() {
       </aside>
 
       <main className="content">
+        {infoBanner && (
+          <div
+            style={{
+              background: '#dcfce7',
+              color: '#166534',
+              padding: '10px 20px',
+              fontSize: 13,
+              display: 'flex',
+              justifyContent: 'space-between',
+            }}
+          >
+            <span>{infoBanner}</span>
+            <button
+              style={{
+                border: 'none',
+                background: 'transparent',
+                cursor: 'pointer',
+                fontWeight: 700,
+              }}
+              onClick={() => setInfoBanner(null)}
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
         {errorBanner && (
           <div
             style={{
@@ -1340,6 +1416,7 @@ export function App() {
                       downloadLabel: t.downloadOriginal,
                       onAttachSeq: (seq) => triggerAttachMedia(seq),
                       onOpenLightbox: setLightbox,
+                      onDownloadMedia: handleDownloadMedia,
                     })}
                   </div>
                 </>
@@ -1410,6 +1487,8 @@ export function App() {
                               title: `${item.chat_title} · #${item.seq}`,
                               chatId: item.chat_id,
                               seq: item.seq,
+                              mediaPath: item.media.path,
+                              fileName,
                             });
                           } else {
                             jumpToMessage(item.chat_id, item.seq);
@@ -1442,9 +1521,19 @@ export function App() {
                           >
                             {t.jumpToChat}
                           </button>
-                          <a className="btn btn-sm" href={url} download={fileName}>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() =>
+                              void handleDownloadMedia(
+                                item.chat_id,
+                                item.media.path,
+                                fileName
+                              )
+                            }
+                          >
                             {t.downloadOriginal}
-                          </a>
+                          </button>
                         </div>
                       </div>
                     </div>
@@ -1695,10 +1784,20 @@ export function App() {
             >
               {t.jumpToChat}
             </button>
-            <a className="btn btn-sm" href={lightbox.url} download>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() =>
+                void handleDownloadMedia(
+                  lightbox.chatId,
+                  lightbox.mediaPath,
+                  lightbox.fileName
+                )
+              }
+            >
               <Download size={13} />
               {t.downloadOriginal}
-            </a>
+            </button>
             <button className="btn btn-sm" onClick={() => setLightbox(null)}>
               <X size={13} />
             </button>
@@ -1717,6 +1816,7 @@ interface RenderListArgs {
   downloadLabel: string;
   onAttachSeq: (seq: number) => void;
   onOpenLightbox: (lb: LightboxState) => void;
+  onDownloadMedia: (chatId: string, mediaPath: string, fileName: string) => Promise<void>;
 }
 
 function renderMessageList({
@@ -1727,6 +1827,7 @@ function renderMessageList({
   downloadLabel,
   onAttachSeq,
   onOpenLightbox,
+  onDownloadMedia,
 }: RenderListArgs) {
   const elements: React.ReactNode[] = [];
   let lastDate = '';
@@ -1812,6 +1913,7 @@ function renderMessageList({
                 downloadLabel,
                 onAttachSeq,
                 onOpenLightbox,
+                onDownloadMedia,
                 canAttachOriginal
               )}
             </div>
@@ -1834,12 +1936,14 @@ function renderBubbleInner(
   downloadLabel: string,
   onAttachSeq: (seq: number) => void,
   onOpenLightbox: (lb: LightboxState) => void,
+  onDownloadMedia: (chatId: string, mediaPath: string, fileName: string) => Promise<void>,
   canAttachOriginal: boolean
 ) {
   if (m.media) {
-    const url = buildMediaUrl(m.chat_id, m.media.path);
-    const mime = m.media.mime ?? '';
-    const fileName = m.media.path.split('/').pop() ?? m.media.path;
+    const mediaAtt = m.media;
+    const url = buildMediaUrl(m.chat_id, mediaAtt.path);
+    const mime = mediaAtt.mime ?? '';
+    const fileName = mediaAtt.path.split('/').pop() ?? mediaAtt.path;
 
     if (mime.startsWith('image/') || m.type === 'image' || m.type === 'gif') {
       const isSticker = m.type === 'sticker';
@@ -1862,6 +1966,8 @@ function renderBubbleInner(
                 title: `${m.sender.display_name} · #${m.seq}`,
                 chatId: m.chat_id,
                 seq: m.seq,
+                mediaPath: mediaAtt.path,
+                fileName,
               })
             }
           />
@@ -1904,9 +2010,13 @@ function renderBubbleInner(
             </div>
           )}
         </div>
-        <a className="btn btn-sm" href={url} download={fileName}>
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => void onDownloadMedia(m.chat_id, mediaAtt.path, fileName)}
+        >
           {downloadLabel}
-        </a>
+        </button>
       </div>
     );
   }
