@@ -49,8 +49,23 @@ pub struct ExtensionProbeReport {
 
 impl LineBrowserSession {
     /// Launch Chrome for Testing with the unpacked LINE extension and persistent user profile.
+    /// If an orphaned Chrome for Testing instance from a previous run is still alive on the same
+    /// `user_data_dir`, tries to reconnect via `DevToolsActivePort` first (preserving LINE login!);
+    /// otherwise terminates any stale lock holder and cleans `Singleton*` before launching fresh.
     pub async fn launch(opts: LaunchOptions) -> Result<Self> {
         fs::create_dir_all(&opts.user_data_dir)?;
+
+        // 1. Try reconnecting to an already-running headless Chrome on this exact profile
+        if let Some(reconnected) = try_reconnect_existing(&opts.user_data_dir).await {
+            info!(
+                "Reconnected to existing Chrome for Testing session on {}",
+                opts.user_data_dir.display()
+            );
+            return Ok(reconnected);
+        }
+
+        // 2. Otherwise clean up any orphaned Chrome process / stale SingletonLock
+        cleanup_orphaned_profile(&opts.user_data_dir).await;
 
         let ext_path_str = opts
             .extension_dir
@@ -64,12 +79,12 @@ impl LineBrowserSession {
             .user_data_dir(&opts.user_data_dir)
             .viewport(None)
             .extension(&ext_path_str)
-            .arg(format!("--disable-extensions-except={ext_path_str}"))
-            .arg("--disable-background-timer-throttling")
-            .arg("--disable-backgrounding-occluded-windows")
-            .arg("--disable-renderer-backgrounding")
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check");
+            .arg(format!("disable-extensions-except={ext_path_str}"))
+            .arg("disable-background-timer-throttling")
+            .arg("disable-backgrounding-occluded-windows")
+            .arg("disable-renderer-backgrounding")
+            .arg("no-first-run")
+            .arg("no-default-browser-check");
 
         builder = match opts.window_mode {
             WindowMode::Headed => builder.with_head().window_size(1000, 720),
@@ -77,7 +92,7 @@ impl LineBrowserSession {
             WindowMode::Offscreen => builder
                 .with_head()
                 .window_size(1000, 720)
-                .arg("--window-position=-32000,-32000"),
+                .arg("window-position=-32000,-32000"),
         };
 
         let config = builder
@@ -405,4 +420,67 @@ async fn discover_line_extension_id(browser: &mut Browser, user_data_dir: &Path)
 
     // 3. Default to official Web Store ID (valid whenever manifest.json preserves `key`)
     Ok(crate::crx::LINE_EXTENSION_ID.to_string())
+}
+
+/// Attempt to reconnect to an already-running Chrome for Testing instance via its
+/// `DevToolsActivePort` file so a previous logged-in LINE session is seamlessly reused.
+async fn try_reconnect_existing(user_data_dir: &Path) -> Option<LineBrowserSession> {
+    let port_file = user_data_dir.join("DevToolsActivePort");
+    let raw = fs::read_to_string(&port_file).ok()?;
+    let mut lines = raw.lines();
+    let port: u16 = lines.next()?.trim().parse().ok()?;
+    let ws_path = lines.next()?.trim();
+    if ws_path.is_empty() {
+        return None;
+    }
+    let ws_url = format!("ws://127.0.0.1:{port}{ws_path}");
+    let connect_fut = Browser::connect(ws_url);
+    let (mut browser, mut handler) = tokio::time::timeout(Duration::from_secs(3), connect_fut)
+        .await
+        .ok()?
+        .ok()?;
+
+    let handler_task = tokio::spawn(async move {
+        while let Some(event) = handler.next().await {
+            if let Err(err) = event {
+                warn!("CDP handler stream warning: {err}");
+            }
+        }
+    });
+
+    let extension_id = discover_line_extension_id(&mut browser, user_data_dir)
+        .await
+        .ok()?;
+    let extension_origin = format!("chrome-extension://{extension_id}");
+
+    Some(LineBrowserSession {
+        browser,
+        handler_task,
+        extension_origin,
+    })
+}
+
+/// Terminate any orphaned Chrome process recorded in `SingletonLock` and remove stale lock files.
+async fn cleanup_orphaned_profile(user_data_dir: &Path) {
+    #[cfg(unix)]
+    {
+        let lock_path = user_data_dir.join("SingletonLock");
+        if let Ok(target) = fs::read_link(&lock_path)
+            && let Some(pid_str) = target.to_string_lossy().rsplit('-').next()
+            && let Ok(pid) = pid_str.parse::<u32>()
+        {
+            info!("Cleaning up orphaned Chrome process (pid={pid}) holding SingletonLock...");
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+    }
+
+    for name in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+        let p = user_data_dir.join(name);
+        if p.symlink_metadata().is_ok() {
+            let _ = fs::remove_file(&p);
+        }
+    }
 }
