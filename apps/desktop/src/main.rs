@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use chrono::{Duration as ChronoDuration, Local, NaiveTime, TimeZone};
-use glb_api::{ApiConfig, HostControls, spawn_server};
+use glb_api::{ApiConfig, AppUpdateCheckResult, HostControls, spawn_server};
 use glb_collector_chrome::CollectorManager;
 use glb_model::{CollectorPhase, Edition};
 use glb_store::BackupStore;
@@ -21,7 +21,9 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartExt};
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_updater::UpdaterExt;
 use tracing::info;
 use tracing_subscriber::fmt::MakeWriter;
 
@@ -171,6 +173,52 @@ impl HostControls for DesktopHostControls {
         let dest = unique_dest_path(&downloads_dir, &safe_name);
         fs::write(&dest, bytes)?;
         Ok(dest)
+    }
+
+    fn pick_folder(&self) -> anyhow::Result<Option<PathBuf>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.app.dialog().file().pick_folder(move |picked| {
+            let resolved = picked.and_then(|fp| fp.into_path().ok());
+            let _ = tx.send(resolved);
+        });
+        Ok(rx.recv().ok().flatten())
+    }
+
+    fn check_app_update(&self) -> anyhow::Result<AppUpdateCheckResult> {
+        let Ok(updater) = self.app.updater() else {
+            return Ok(AppUpdateCheckResult {
+                supported: true,
+                configured: false,
+                update_available: false,
+                latest_version: None,
+                release_notes: None,
+            });
+        };
+
+        let checked = tauri::async_runtime::block_on(async move { updater.check().await });
+        match checked {
+            Ok(Some(upd)) => Ok(AppUpdateCheckResult {
+                supported: true,
+                configured: true,
+                update_available: true,
+                latest_version: Some(upd.version.clone()),
+                release_notes: upd.body.clone(),
+            }),
+            Ok(None) => Ok(AppUpdateCheckResult {
+                supported: true,
+                configured: true,
+                update_available: false,
+                latest_version: None,
+                release_notes: None,
+            }),
+            Err(_) => Ok(AppUpdateCheckResult {
+                supported: true,
+                configured: false,
+                update_available: false,
+                latest_version: None,
+                release_notes: None,
+            }),
+        }
     }
 
     fn set_persisted_backup_dir(&self, path: &Path) -> anyhow::Result<()> {
@@ -327,7 +375,9 @@ fn main() {
             MacosLauncher::LaunchAgent,
             None,
         ))
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .setup(move |app| {
             let app_data_dir = app

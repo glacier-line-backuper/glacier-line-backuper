@@ -9,7 +9,7 @@
 //! - Periodic background scheduler
 
 use crate::provision::{ensure_chrome_for_testing, ensure_line_extension};
-use crate::rules::ChromeExtRulePack;
+use crate::rules::{ChromeExtRulePack, is_semver_at_least};
 use crate::session::{LaunchOptions, LineBrowserSession, WindowMode};
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -357,6 +357,14 @@ impl CollectorManager {
                 "遠端規則包版本 (v{}) 舊於目前版本 (v{})，已略過",
                 parsed.rule_version,
                 cur_ver
+            );
+        }
+        let app_ver = env!("CARGO_PKG_VERSION");
+        if !is_semver_at_least(app_ver, &parsed.min_app_version) {
+            anyhow::bail!(
+                "此規則包需要 Glacier v{} 以上版本（目前為 v{}），請先更新主程式",
+                parsed.min_app_version,
+                app_ver
             );
         }
 

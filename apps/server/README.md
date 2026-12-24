@@ -26,3 +26,15 @@ docker compose up -d --build
 
 ## 與大眾版 Desktop 互相遷移
 只要將大眾版的 `~/Documents/GLB/` 資料夾完整複製到伺服器的 `./backup/` 目錄，啟動容器時 `glb-server` 會自動從 `messages.jsonl` 重建 SQLite 全文搜尋索引；反之亦然。
+
+## 官方帳號 Bot Webhook 採集器（採集器 C）
+若您擁有 LINE Official Account 並想將機器人邀入群組進行 **100% 合規、即時、毫秒級** 的文字與原始媒體備份：
+1. 在 `docker-compose.yml` 設定 `GLB_LINE_CHANNEL_SECRET` 與 `GLB_LINE_CHANNEL_ACCESS_TOKEN`。
+2. 將 LINE Developers Console 的 Webhook URL 指向 `https://<您的網域>/api/webhook/line`（由 `X-Line-Signature` `HMAC-SHA256` 自動驗證）。
+
+## Prometheus 監控指標
+`GET /metrics` 提供標準 Prometheus Exposition 格式指標：
+- `glb_chats_total` / `glb_messages_total`
+- `glb_collector_up`
+- `glb_last_sync_timestamp_seconds`
+- `glb_backup_gaps_total`

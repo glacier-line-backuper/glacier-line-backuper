@@ -430,19 +430,25 @@ impl BackupStore {
         rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    /// Full-text CJK-aware search across messages.
+    /// Full-text CJK-aware search across messages with optional `chat_id`, `msg_type`,
+    /// `date_from` (`YYYY-MM-DD`), and `date_to` (`YYYY-MM-DD`) filters.
     /// - Queries with `>= 3` Unicode scalar values use SQLite FTS5 `trigram` index (`MATCH`).
     /// - Queries with `1..=2` characters (e.g. `"身分"` or `"好"`) seamlessly use `LIKE` so short
     ///   Chinese/Japanese two-character words work with 100% recall!
+    /// - Empty query with active date/type filters returns matching messages directly.
     pub fn search_messages(
         &self,
         query: &str,
         chat_id: Option<&str>,
         msg_type: Option<&str>,
+        date_from: Option<&str>,
+        date_to: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
         let q = query.trim();
-        if q.is_empty() {
+        let df = date_from.map(str::trim).filter(|s| !s.is_empty());
+        let dt = date_to.map(str::trim).filter(|s| !s.is_empty());
+        if q.is_empty() && df.is_none() && dt.is_none() && msg_type.is_none() {
             return Ok(Vec::new());
         }
         let limit = limit.clamp(1, 500) as i64;
@@ -462,16 +468,21 @@ impl BackupStore {
                  WHERE messages_fts MATCH ?1
                    AND (?2 IS NULL OR m.chat_id = ?2)
                    AND (?3 IS NULL OR m.msg_type = ?3)
+                   AND (?4 IS NULL OR substr(m.timestamp_rfc3339, 1, 10) >= ?4)
+                   AND (?5 IS NULL OR substr(m.timestamp_rfc3339, 1, 10) <= ?5)
                  ORDER BY m.timestamp_epoch_ms DESC, m.seq DESC
-                 LIMIT ?4",
+                 LIMIT ?6",
             )?;
-            let rows = stmt.query_map(params![fts_phrase, chat_id, msg_type, limit], |row| {
-                let message = map_message_row(row)?;
-                let chat_title: String = row.get(15)?;
-                Ok(SearchHit { message, chat_title })
-            })?;
+            let rows = stmt.query_map(
+                params![fts_phrase, chat_id, msg_type, df, dt, limit],
+                |row| {
+                    let message = map_message_row(row)?;
+                    let chat_title: String = row.get(15)?;
+                    Ok(SearchHit { message, chat_title })
+                },
+            )?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
-        } else {
+        } else if !q.is_empty() {
             let like_pat = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
             let mut stmt = conn.prepare(
                 "SELECT m.id, m.chat_id, m.seq, m.timestamp_rfc3339, m.timestamp_precision,
@@ -482,10 +493,35 @@ impl BackupStore {
                  WHERE (m.text LIKE ?1 ESCAPE '\\' OR m.sender_name LIKE ?1 ESCAPE '\\')
                    AND (?2 IS NULL OR m.chat_id = ?2)
                    AND (?3 IS NULL OR m.msg_type = ?3)
+                   AND (?4 IS NULL OR substr(m.timestamp_rfc3339, 1, 10) >= ?4)
+                   AND (?5 IS NULL OR substr(m.timestamp_rfc3339, 1, 10) <= ?5)
                  ORDER BY m.timestamp_epoch_ms DESC, m.seq DESC
-                 LIMIT ?4",
+                 LIMIT ?6",
             )?;
-            let rows = stmt.query_map(params![like_pat, chat_id, msg_type, limit], |row| {
+            let rows = stmt.query_map(
+                params![like_pat, chat_id, msg_type, df, dt, limit],
+                |row| {
+                    let message = map_message_row(row)?;
+                    let chat_title: String = row.get(15)?;
+                    Ok(SearchHit { message, chat_title })
+                },
+            )?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.chat_id, m.seq, m.timestamp_rfc3339, m.timestamp_precision,
+                        m.sender_id, m.sender_name, m.msg_type, m.text, m.media_json,
+                        m.reply_to, m.unsent, m.edited, m.reactions_json, m.source, c.title
+                 FROM messages m
+                 JOIN chats c ON c.chat_id = m.chat_id
+                 WHERE (?1 IS NULL OR m.chat_id = ?1)
+                   AND (?2 IS NULL OR m.msg_type = ?2)
+                   AND (?3 IS NULL OR substr(m.timestamp_rfc3339, 1, 10) >= ?3)
+                   AND (?4 IS NULL OR substr(m.timestamp_rfc3339, 1, 10) <= ?4)
+                 ORDER BY m.timestamp_epoch_ms DESC, m.seq DESC
+                 LIMIT ?5",
+            )?;
+            let rows = stmt.query_map(params![chat_id, msg_type, df, dt, limit], |row| {
                 let message = map_message_row(row)?;
                 let chat_title: String = row.get(15)?;
                 Ok(SearchHit { message, chat_title })
@@ -879,6 +915,14 @@ fn sanitize_path_segment(s: &str) -> String {
     }
 }
 
+pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+    let mut probe = path;
+    while !probe.exists() {
+        probe = probe.parent()?;
+    }
+    fs2::available_space(probe).ok()
+}
+
 pub fn is_cloud_synced_path(path: &Path) -> bool {
     let lower = path.to_string_lossy().to_ascii_lowercase();
     lower.contains("mobile documents")
@@ -995,12 +1039,27 @@ mod tests {
         assert_eq!(res2.duplicate_count, 2);
 
         // 3+ char CJK search (hits FTS5 trigram!)
-        let hits3 = store.search_messages("身分證正面", None, None, 20).unwrap();
+        let hits3 = store
+            .search_messages("身分證正面", None, None, None, None, 20)
+            .unwrap();
         assert_eq!(hits3.len(), 1);
 
         // 2-char CJK search (hits LIKE fallback!)
-        let hits2 = store.search_messages("護照", None, None, 20).unwrap();
+        let hits2 = store
+            .search_messages("護照", None, None, None, None, 20)
+            .unwrap();
         assert_eq!(hits2.len(), 1);
+
+        // Date-range filtering works
+        let hits_date_miss = store
+            .search_messages("護照", None, None, Some("2026-12-16"), None, 20)
+            .unwrap();
+        assert_eq!(hits_date_miss.len(), 0);
+        let hits_date_hit = store
+            .search_messages("", None, None, Some("2026-12-15"), Some("2026-12-15"), 20)
+            .unwrap();
+        assert_eq!(hits_date_hit.len(), 3);
+        assert!(available_disk_bytes(&backup_dir).unwrap_or(0) > 0);
 
         // HTML export works (with right-aligned self bubble)
         let (fname, html) = store
@@ -1030,7 +1089,13 @@ mod tests {
         fs::remove_file(&index_path).unwrap();
         let reopened = BackupStore::open(backup_dir.clone(), index_path, Edition::Desktop).unwrap();
         assert_eq!(reopened.stats().unwrap(), (1, 3));
-        assert_eq!(reopened.search_messages("學生證反面", None, None, 20).unwrap().len(), 1);
+        assert_eq!(
+            reopened
+                .search_messages("學生證反面", None, None, None, None, 20)
+                .unwrap()
+                .len(),
+            1
+        );
 
         // Dynamic backup folder relocation switches index to empty target and back cleanly
         let alt_dir = dir.path().join("alt_backup");

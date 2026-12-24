@@ -31,3 +31,6 @@ services:
       # - GLB_WEBHOOK_URL=https://hooks.example.com/...
       # Optional: Override remote DOM selector rule pack URL
       # - GLB_RULES_URL=https://raw.githubusercontent.com/<owner>/glacier-line-backuper/main/rules/chrome-ext.json
+      # Optional: Official Account Bot Webhook Collector (Collector C, POST /api/webhook/line)
+      # - GLB_LINE_CHANNEL_SECRET=your-line-channel-secret
+      # - GLB_LINE_CHANNEL_ACCESS_TOKEN=your-line-channel-access-token

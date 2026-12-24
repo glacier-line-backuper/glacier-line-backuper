@@ -1,5 +1,6 @@
 {
   "rule_version": 1,
+  "min_app_version": "0.1.0",
   "target_extension_version": "3.7.2",
   "selectors": {
     "login_page": "[class*=\"loginPage-module__page_login__\"]",

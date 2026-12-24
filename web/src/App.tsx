@@ -36,10 +36,13 @@ import {
 import { Locale, messages as i18n } from './i18n';
 
 type Tab = 'overview' | 'auto' | 'chats' | 'media' | 'search' | 'import' | 'settings';
+type ThemeMode = 'system' | 'light' | 'dark';
 
 const LS_DEFAULT_SELF = 'glb.defaultSelfName';
 const LS_CHAT_SELF_MAP = 'glb.chatSelfMap';
 const LS_ONBOARDED = 'glb.onboarded';
+const LS_LOCALE = 'glb.locale';
+const LS_THEME = 'glb.theme';
 
 interface LightboxState {
   url: string;
@@ -51,8 +54,26 @@ interface LightboxState {
 }
 
 export function App() {
-  const [locale, setLocale] = useState<Locale>('zh-TW');
-  const t = i18n[locale];
+  const [locale, setLocale] = useState<Locale>(
+    () => (localStorage.getItem(LS_LOCALE) as Locale) || 'zh-TW'
+  );
+  const [themeMode, setThemeMode] = useState<ThemeMode>(
+    () => (localStorage.getItem(LS_THEME) as ThemeMode) || 'system'
+  );
+  const t = i18n[locale] ?? i18n['zh-TW'];
+
+  useEffect(() => {
+    localStorage.setItem(LS_LOCALE, locale);
+  }, [locale]);
+
+  useEffect(() => {
+    localStorage.setItem(LS_THEME, themeMode);
+    if (themeMode === 'system') {
+      document.documentElement.removeAttribute('data-theme');
+    } else {
+      document.documentElement.setAttribute('data-theme', themeMode);
+    }
+  }, [themeMode]);
 
   const [tab, setTab] = useState<Tab>('overview');
   const [caps, setCaps] = useState<Capabilities | null>(null);
@@ -94,6 +115,8 @@ export function App() {
   const [searchQ, setSearchQ] = useState('');
   const [searchChatId, setSearchChatId] = useState('');
   const [searchType, setSearchType] = useState('');
+  const [searchDateFrom, setSearchDateFrom] = useState('');
+  const [searchDateTo, setSearchDateTo] = useState('');
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
   const [searchedOnce, setSearchedOnce] = useState(false);
 
@@ -111,9 +134,12 @@ export function App() {
   });
   const [rulePack, setRulePack] = useState<{
     rule_version: number;
+    min_app_version?: string;
     target_extension_version: string;
   } | null>(null);
   const [ruleUrlInput, setRuleUrlInput] = useState('');
+  const [updateMsg, setUpdateMsg] = useState<string | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [authLocked, setAuthLocked] = useState(false);
   const [loginPassword, setLoginPassword] = useState('');
   const [loginError, setLoginError] = useState<string | null>(null);
@@ -488,10 +514,23 @@ export function App() {
 
   const handleSearch = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!searchQ.trim()) return;
+    if (
+      !searchQ.trim() &&
+      !searchDateFrom &&
+      !searchDateTo &&
+      !searchType
+    ) {
+      return;
+    }
     setErrorBanner(null);
     try {
-      const hits = await api.search(searchQ, searchChatId, searchType);
+      const hits = await api.search(
+        searchQ,
+        searchChatId,
+        searchType,
+        searchDateFrom,
+        searchDateTo
+      );
       setSearchHits(hits);
       setSearchedOnce(true);
     } catch (err) {
@@ -532,6 +571,38 @@ export function App() {
       setInfoBanner(`${t.backupDirSwitched}${nextStatus.backup_dir}`);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleBrowseFolder = async () => {
+    setErrorBanner(null);
+    try {
+      const res = await api.pickFolder();
+      if (res.supported && res.path) {
+        setBackupDirInput(res.path);
+        await handleApplyBackupDir(res.path);
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    setUpdateMsg(null);
+    try {
+      const res = await api.checkAppUpdate();
+      if (!res.configured) {
+        setUpdateMsg(t.updaterNotConfigured);
+      } else if (res.update_available && res.latest_version) {
+        setUpdateMsg(`${t.updaterAvailablePrefix}${res.latest_version}`);
+      } else {
+        setUpdateMsg(t.updaterUpToDate);
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCheckingUpdate(false);
     }
   };
 
@@ -852,6 +923,12 @@ export function App() {
               <div className="card">
                 <div className="stat-label">{t.statStorage}</div>
                 <div className="stat-path">{status?.backup_dir ?? '...'}</div>
+                {status?.free_disk_bytes != null && (
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 6 }}>
+                    {t.freeSpaceLabel}
+                    {formatBytes(status.free_disk_bytes)}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1678,10 +1755,14 @@ export function App() {
         {tab === 'search' && (
           <div className="page-wrap">
             <h1 className="page-title">{t.navSearch}</h1>
-            <form className="search-bar" onSubmit={(e) => void handleSearch(e)}>
+            <form
+              className="search-bar"
+              style={{ flexWrap: 'wrap' }}
+              onSubmit={(e) => void handleSearch(e)}
+            >
               <input
                 className="input"
-                style={{ flex: 1, minWidth: 240 }}
+                style={{ flex: 1, minWidth: 220 }}
                 value={searchQ}
                 onChange={(e) => setSearchQ(e.target.value)}
                 placeholder={t.searchPlaceholder}
@@ -1710,6 +1791,20 @@ export function App() {
                 <option value="file">File</option>
                 <option value="sticker">Sticker</option>
               </select>
+              <input
+                type="date"
+                className="input"
+                title={t.dateFromLabel}
+                value={searchDateFrom}
+                onChange={(e) => setSearchDateFrom(e.target.value)}
+              />
+              <input
+                type="date"
+                className="input"
+                title={t.dateToLabel}
+                value={searchDateTo}
+                onChange={(e) => setSearchDateTo(e.target.value)}
+              />
               <button type="submit" className="btn btn-primary">
                 <Search size={15} />
                 {t.searchBtn}
@@ -1816,29 +1911,63 @@ export function App() {
               </div>
             )}
 
-            <div className="card" style={{ marginBottom: 16 }}>
-              <div className="stat-label">{t.languageLabel}</div>
-              <select
-                className="select"
-                value={locale}
-                onChange={(e) => setLocale(e.target.value as Locale)}
-              >
-                <option value="zh-TW">繁體中文</option>
-                <option value="en">English</option>
-              </select>
+            <div
+              className="card"
+              style={{
+                marginBottom: 16,
+                display: 'flex',
+                flexWrap: 'wrap',
+                gap: 24,
+              }}
+            >
+              <div>
+                <div className="stat-label">{t.languageLabel}</div>
+                <select
+                  className="select"
+                  value={locale}
+                  onChange={(e) => setLocale(e.target.value as Locale)}
+                >
+                  <option value="zh-TW">繁體中文</option>
+                  <option value="en">English</option>
+                  <option value="ja">日本語</option>
+                  <option value="th">ภาษาไทย</option>
+                </select>
+              </div>
+
+              <div>
+                <div className="stat-label">{t.themeLabel}</div>
+                <select
+                  className="select"
+                  value={themeMode}
+                  onChange={(e) => setThemeMode(e.target.value as ThemeMode)}
+                >
+                  <option value="system">{t.themeSystem}</option>
+                  <option value="light">{t.themeLight}</option>
+                  <option value="dark">{t.themeDark}</option>
+                </select>
+              </div>
             </div>
 
             <div className="card" style={{ marginBottom: 16 }}>
               <div className="stat-label" style={{ marginBottom: 6 }}>
                 {t.settingsBackupDir}
               </div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
                 <input
                   className="input"
                   style={{ flex: 1, minWidth: 260 }}
                   value={backupDirInput}
                   onChange={(e) => setBackupDirInput(e.target.value)}
                 />
+                {caps?.edition === 'desktop' && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void handleBrowseFolder()}
+                  >
+                    {t.browseFolderBtn}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn"
@@ -1847,6 +1976,12 @@ export function App() {
                   {t.backupDirApplyBtn}
                 </button>
               </div>
+              {status?.free_disk_bytes != null && (
+                <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 10 }}>
+                  {t.freeSpaceLabel}
+                  {formatBytes(status.free_disk_bytes)}
+                </div>
+              )}
               {status?.is_cloud_synced && (
                 <div
                   style={{
@@ -1864,6 +1999,40 @@ export function App() {
               <div className="stat-label">{t.settingsLinePcDetected}</div>
               <div style={{ fontSize: 14 }}>
                 {status?.line_pc_installed ? t.linePcYes : t.linePcNo}
+              </div>
+            </div>
+
+            {caps?.edition === 'desktop' && (
+              <div className="card" style={{ marginBottom: 16 }}>
+                <h3 style={{ marginTop: 0, marginBottom: 6 }}>{t.updaterTitle}</h3>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={checkingUpdate}
+                    onClick={() => void handleCheckUpdate()}
+                  >
+                    <RefreshCw size={14} />
+                    {t.updaterCheckBtn}
+                  </button>
+                  {updateMsg && (
+                    <span style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+                      {updateMsg}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="card" style={{ marginBottom: 16 }}>
+              <h3 style={{ marginTop: 0, marginBottom: 6 }}>{t.privacyTitle}</h3>
+              <p style={{ fontSize: 13, color: 'var(--text-muted)', marginTop: 0 }}>
+                {t.privacyDesc}
+              </p>
+              <div style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.7 }}>
+                <div>{t.privacyEndpoint1}</div>
+                <div>{t.privacyEndpoint2}</div>
+                <div>{t.privacyEndpoint3}</div>
               </div>
             </div>
 
@@ -2054,13 +2223,22 @@ export function App() {
                 <p style={{ fontSize: 13, color: 'var(--text-muted)', marginTop: 0 }}>
                   {t.wizardStep3Desc}
                 </p>
-                <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
+                <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
                   <input
                     className="input"
                     style={{ flex: 1 }}
                     value={backupDirInput}
                     onChange={(e) => setBackupDirInput(e.target.value)}
                   />
+                  {caps?.edition === 'desktop' && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => void handleBrowseFolder()}
+                    >
+                      {t.browseFolderBtn}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn"
@@ -2069,6 +2247,12 @@ export function App() {
                     {t.backupDirApplyBtn}
                   </button>
                 </div>
+                {status?.free_disk_bytes != null && (
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 8 }}>
+                    {t.freeSpaceLabel}
+                    {formatBytes(status.free_disk_bytes)}
+                  </div>
+                )}
                 {status?.is_cloud_synced && (
                   <div
                     style={{

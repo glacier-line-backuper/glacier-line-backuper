@@ -21,9 +21,18 @@ export interface Capabilities {
 export interface SystemStatus {
   backup_dir: string;
   is_cloud_synced: boolean;
+  free_disk_bytes: number | null;
   chat_count: number;
   message_count: number;
   line_pc_installed: boolean;
+}
+
+export interface AppUpdateCheckResult {
+  supported: boolean;
+  configured: boolean;
+  update_available: boolean;
+  latest_version: string | null;
+  release_notes: string | null;
 }
 
 export interface Sender {
@@ -305,10 +314,18 @@ export const api = {
         body: JSON.stringify({ filename, content }),
       }
     ),
-  search: (q: string, chatId?: string, msgType?: string) => {
+  search: (
+    q: string,
+    chatId?: string,
+    msgType?: string,
+    dateFrom?: string,
+    dateTo?: string
+  ) => {
     const params = new URLSearchParams({ q });
     if (chatId) params.set('chat_id', chatId);
     if (msgType) params.set('msg_type', msgType);
+    if (dateFrom) params.set('date_from', dateFrom);
+    if (dateTo) params.set('date_to', dateTo);
     return apiFetch<SearchHit[]>(`/api/search?${params.toString()}`);
   },
   exportHtml: (chatId: string, selfSender?: string) => {
@@ -336,6 +353,15 @@ export const api = {
     apiFetch<SystemStatus>('/api/system/backup-dir', {
       method: 'POST',
       body: JSON.stringify({ backup_dir }),
+    }),
+  pickFolder: () =>
+    apiFetch<{ supported: boolean; path: string | null }>(
+      '/api/system/pick-folder',
+      { method: 'POST' }
+    ),
+  checkAppUpdate: () =>
+    apiFetch<AppUpdateCheckResult>('/api/system/update-check', {
+      method: 'POST',
     }),
   pauseCollector: (mode: '1h' | 'tomorrow' | 'indefinite' | 'resume') =>
     apiFetch<CollectorStatus>('/api/collector/pause', {
@@ -366,15 +392,18 @@ export const api = {
       body: JSON.stringify({ password }),
     }),
   getRulePackMeta: () =>
-    apiFetch<{ rule_version: number; target_extension_version: string }>(
-      '/api/collector/rules'
-    ),
+    apiFetch<{
+      rule_version: number;
+      min_app_version: string;
+      target_extension_version: string;
+    }>('/api/collector/rules'),
   updateRulePack: (url?: string) =>
-    apiFetch<{ rule_version: number; target_extension_version: string }>(
-      '/api/collector/rules/update',
-      {
-        method: 'POST',
-        body: JSON.stringify({ url: url || undefined }),
-      }
-    ),
+    apiFetch<{
+      rule_version: number;
+      min_app_version: string;
+      target_extension_version: string;
+    }>('/api/collector/rules/update', {
+      method: 'POST',
+      body: JSON.stringify({ url: url || undefined }),
+    }),
 };

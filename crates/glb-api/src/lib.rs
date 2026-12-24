@@ -26,7 +26,9 @@ use glb_model::{
     CollectorStatus, Edition, ImportResult, MediaItem, MessageRecord, RemoteChatEntry, SearchHit,
     SystemStatus,
 };
-use glb_store::{BackupStore, guess_mime_from_filename, is_cloud_synced_path};
+use glb_store::{
+    BackupStore, available_disk_bytes, guess_mime_from_filename, is_cloud_synced_path,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
@@ -37,12 +39,33 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::ServeDir;
 use tracing::info;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppUpdateCheckResult {
+    pub supported: bool,
+    pub configured: bool,
+    pub update_available: bool,
+    pub latest_version: Option<String>,
+    pub release_notes: Option<String>,
+}
+
 /// Platform-specific host controls (implemented by `apps/desktop` via Tauri plugins;
 /// `None` in headless `glb-server` mode so the frontend stays 100% HTTP-only).
 pub trait HostControls: Send + Sync {
     fn get_autostart(&self) -> Result<bool>;
     fn set_autostart(&self, enabled: bool) -> Result<()>;
     fn save_to_downloads(&self, filename: &str, bytes: &[u8]) -> Result<PathBuf>;
+    fn pick_folder(&self) -> Result<Option<PathBuf>> {
+        Ok(None)
+    }
+    fn check_app_update(&self) -> Result<AppUpdateCheckResult> {
+        Ok(AppUpdateCheckResult {
+            supported: false,
+            configured: false,
+            update_available: false,
+            latest_version: None,
+            release_notes: None,
+        })
+    }
     fn set_persisted_backup_dir(&self, _path: &std::path::Path) -> Result<()> {
         Ok(())
     }
@@ -86,9 +109,12 @@ pub struct MessagesQuery {
 
 #[derive(Debug, Deserialize)]
 pub struct SearchQuery {
+    #[serde(default)]
     pub q: String,
     pub chat_id: Option<String>,
     pub msg_type: Option<String>,
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
     pub limit: Option<usize>,
 }
 
@@ -164,6 +190,7 @@ pub struct AuthLoginResponse {
 #[derive(Debug, Serialize)]
 pub struct RulePackMeta {
     pub rule_version: u32,
+    pub min_app_version: String,
     pub target_extension_version: String,
 }
 
@@ -188,6 +215,12 @@ pub struct SaveTextToDownloadsRequest {
 pub struct SaveToDownloadsResponse {
     pub supported: bool,
     pub saved_path: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PickFolderResponse {
+    pub supported: bool,
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -285,6 +318,8 @@ pub fn build_router(cfg: ApiConfig) -> Router {
         .route("/index/rebuild", post(rebuild_index))
         .route("/diagnostics", get(get_diagnostics))
         .route("/system/save-text", post(save_text_to_downloads))
+        .route("/system/pick-folder", post(pick_backup_folder))
+        .route("/system/update-check", post(check_desktop_update))
         .route("/system/backup-dir", post(set_backup_dir))
         .route(
             "/system/autostart",
@@ -425,11 +460,50 @@ async fn get_status(
     let bdir = state.store.backup_dir();
     Ok(Json(SystemStatus {
         is_cloud_synced: is_cloud_synced_path(&bdir),
+        free_disk_bytes: available_disk_bytes(&bdir),
         backup_dir: bdir.display().to_string(),
         chat_count,
         message_count,
         line_pc_installed: detect_line_pc_installed(),
     }))
+}
+
+async fn pick_backup_folder(
+    State(state): State<AppState>,
+) -> Result<Json<PickFolderResponse>, ApiError> {
+    let Some(ref host) = state.host else {
+        return Ok(Json(PickFolderResponse {
+            supported: false,
+            path: None,
+        }));
+    };
+    let host_clone = Arc::clone(host);
+    let picked = tokio::task::spawn_blocking(move || host_clone.pick_folder())
+        .await
+        .map_err(|e| anyhow::anyhow!("Folder picker task failed: {e}"))??;
+    Ok(Json(PickFolderResponse {
+        supported: true,
+        path: picked.map(|p| p.display().to_string()),
+    }))
+}
+
+async fn check_desktop_update(
+    State(state): State<AppState>,
+) -> Result<Json<AppUpdateCheckResult>, ApiError> {
+    let Some(ref host) = state.host else {
+        return Ok(Json(AppUpdateCheckResult {
+            supported: false,
+            configured: false,
+            update_available: false,
+            latest_version: None,
+            release_notes: None,
+        }));
+    };
+    let host_clone = Arc::clone(host);
+    let res = tokio::task::spawn_blocking(move || host_clone.check_app_update())
+        .await
+        .map_err(|e| anyhow::anyhow!("Update check task failed: {e}"))??;
+    Ok(Json(res))
 }
 
 async fn set_backup_dir(
@@ -460,6 +534,7 @@ async fn set_backup_dir(
 
     Ok(Json(SystemStatus {
         is_cloud_synced: is_cloud_synced_path(&expanded),
+        free_disk_bytes: available_disk_bytes(&expanded),
         backup_dir: expanded.display().to_string(),
         chat_count,
         message_count,
@@ -654,10 +729,12 @@ async fn search_messages(
 ) -> Result<Json<Vec<SearchHit>>, ApiError> {
     let chat_filter = q.chat_id.as_deref().filter(|s| !s.is_empty());
     let type_filter = q.msg_type.as_deref().filter(|s| !s.is_empty());
+    let df = q.date_from.as_deref().filter(|s| !s.is_empty());
+    let dt = q.date_to.as_deref().filter(|s| !s.is_empty());
     let limit = q.limit.unwrap_or(100);
     let hits = state
         .store
-        .search_messages(&q.q, chat_filter, type_filter, limit)?;
+        .search_messages(&q.q, chat_filter, type_filter, df, dt, limit)?;
     Ok(Json(hits))
 }
 
@@ -696,6 +773,7 @@ async fn get_diagnostics(
         collector_phase: st.phase,
         rule_pack: RulePackMeta {
             rule_version: rules.rule_version,
+            min_app_version: rules.min_app_version,
             target_extension_version: rules.target_extension_version,
         },
         gaps: st.gaps,
@@ -843,6 +921,7 @@ async fn get_collector_rules(State(state): State<AppState>) -> Json<RulePackMeta
     let r = state.collector.current_rules();
     Json(RulePackMeta {
         rule_version: r.rule_version,
+        min_app_version: r.min_app_version,
         target_extension_version: r.target_extension_version,
     })
 }
@@ -867,6 +946,7 @@ async fn update_collector_rules(
         .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
     Ok(Json(RulePackMeta {
         rule_version: updated.rule_version,
+        min_app_version: updated.min_app_version,
         target_extension_version: updated.target_extension_version,
     }))
 }
@@ -998,5 +1078,131 @@ impl IntoResponse for ApiError {
             Json(serde_json::json!({ "error": self.message })),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use http_body_util::BodyExt;
+    use tempfile::tempdir;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn enforces_security_guards_and_serves_import_search_and_metrics() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(
+            BackupStore::open(
+                dir.path().join("backup"),
+                dir.path().join("index.db"),
+                Edition::Desktop,
+            )
+            .unwrap(),
+        );
+        let collector = CollectorManager::new(dir.path().join("collector"), Arc::clone(&store));
+
+        let app = build_router(ApiConfig {
+            store,
+            collector,
+            host: None,
+            session_token: Some("secret-tok-123".into()),
+            auth_password: None,
+            loopback_host_guard: true,
+            static_web_dir: None,
+        });
+
+        // 1. DNS rebinding protection rejects external Host header
+        let bad_host_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/status")
+                    .header("Host", "evil.example.com")
+                    .header("X-GLB-Token", "secret-tok-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_host_resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Missing token is rejected with 401
+        let no_tok_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/status")
+                    .header("Host", "127.0.0.1:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_tok_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Valid token imports TXT and searches with date filter
+        let sample_txt = "2026.12.24 星期四\n10:30 王小明 測試整合搜尋關鍵字\n";
+        let import_body = serde_json::json!({
+            "content": sample_txt,
+            "filename": "[LINE] 與專案群組的聊天.txt"
+        });
+        let import_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/import/txt")
+                    .header("Host", "127.0.0.1:8080")
+                    .header("X-GLB-Token", "secret-tok-123")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(import_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(import_resp.status(), StatusCode::OK);
+
+        let search_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/search?q=%E6%95%B4%E5%90%88%E6%90%9C%E5%B0%8B&date_from=2026-12-24&date_to=2026-12-24")
+                    .header("Host", "localhost:8080")
+                    .header("X-GLB-Token", "secret-tok-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_resp.status(), StatusCode::OK);
+        let bytes = search_resp.into_body().collect().await.unwrap().to_bytes();
+        let hits: Vec<SearchHit> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(hits.len(), 1);
+
+        // 4. Prometheus /metrics endpoint reports accurate counters
+        let metrics_resp = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(metrics_resp.status(), StatusCode::OK);
+        let m_text = String::from_utf8(
+            metrics_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(m_text.contains("glb_chats_total 1"));
+        assert!(m_text.contains("glb_messages_total 1"));
     }
 }

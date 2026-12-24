@@ -185,6 +185,8 @@ pub struct SystemStatus {
     pub backup_dir: String,
     #[serde(default)]
     pub is_cloud_synced: bool,
+    #[serde(default)]
+    pub free_disk_bytes: Option<u64>,
     pub chat_count: usize,
     pub message_count: usize,
     pub line_pc_installed: bool,
