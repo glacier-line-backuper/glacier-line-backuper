@@ -4,6 +4,9 @@
 
 use anyhow::{Context, Result};
 use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::cdp::browser_protocol::browser::{
+    SetDownloadBehaviorBehavior, SetDownloadBehaviorParams,
+};
 use chromiumoxide::cdp::browser_protocol::network::CookieParam;
 use chromiumoxide::page::Page;
 use futures::StreamExt;
@@ -400,6 +403,25 @@ impl LineBrowserSession {
             self.browser.set_cookies(params).await?;
         }
         Ok(count)
+    }
+
+    /// Configure Chrome via CDP to automatically save any triggered downloads (e.g. LINE File
+    /// attachments) directly into `download_dir` without prompting.
+    pub async fn configure_download_dir(&self, download_dir: &Path) -> Result<()> {
+        fs::create_dir_all(download_dir)?;
+        let abs = download_dir
+            .canonicalize()
+            .unwrap_or_else(|_| download_dir.to_path_buf());
+        self.browser
+            .execute(SetDownloadBehaviorParams {
+                behavior: SetDownloadBehaviorBehavior::Allow,
+                browser_context_id: None,
+                download_path: Some(abs.to_string_lossy().to_string()),
+                events_enabled: Some(false),
+            })
+            .await
+            .context("Failed to set CDP download directory")?;
+        Ok(())
     }
 
     pub async fn close(mut self) -> Result<()> {

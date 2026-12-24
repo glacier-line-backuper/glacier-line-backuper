@@ -44,6 +44,23 @@ fn normalize_text(s: &str) -> String {
     s.replace("\r\n", "\n").trim().to_string()
 }
 
+/// Check whether `incoming` contains a valid anchor overlap with the tail of `existing`.
+/// Used by Collector A to decide whether to scroll upward inside a chat room to load older history.
+pub fn has_anchor_overlap(existing: &[MessageRecord], incoming: &[MessageRecord]) -> bool {
+    if existing.is_empty() || incoming.is_empty() {
+        return true;
+    }
+    let existing_fps: Vec<[u8; 32]> = existing
+        .iter()
+        .map(|m| message_fingerprint(m, true))
+        .collect();
+    let incoming_fps: Vec<[u8; 32]> = incoming
+        .iter()
+        .map(|m| message_fingerprint(m, true))
+        .collect();
+    find_anchor_cut(&existing_fps, &incoming_fps).is_some()
+}
+
 fn uses_synthetic_id(msg: &MessageRecord) -> bool {
     msg.source == MessageSource::TxtImport
         || msg.id.starts_with("msg_txt_")

@@ -5,6 +5,7 @@ members = [
     "crates/glb-dedup",
     "crates/glb-collector-txt",
     "crates/glb-collector-chrome",
+    "crates/glb-collector-bot",
     "crates/glb-store",
     "crates/glb-api",
     "crates/glb-server",
@@ -37,5 +38,6 @@ glb-model = { path = "crates/glb-model" }
 glb-dedup = { path = "crates/glb-dedup" }
 glb-collector-txt = { path = "crates/glb-collector-txt" }
 glb-collector-chrome = { path = "crates/glb-collector-chrome" }
+glb-collector-bot = { path = "crates/glb-collector-bot" }
 glb-store = { path = "crates/glb-store" }
 glb-api = { path = "crates/glb-api" }

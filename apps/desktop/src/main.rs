@@ -1,26 +1,130 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use chrono::{Duration as ChronoDuration, Local, NaiveTime, TimeZone};
 use glb_api::{ApiConfig, HostControls, spawn_server};
 use glb_collector_chrome::CollectorManager;
 use glb_model::{CollectorPhase, Edition};
 use glb_store::BackupStore;
 use rand::Rng;
-use std::fs;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{
     AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent,
-    menu::{Menu, MenuItem},
+    image::Image,
+    menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartExt};
 use tauri_plugin_notification::NotificationExt;
 use tracing::info;
+use tracing_subscriber::fmt::MakeWriter;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedAppSettings {
+    pub backup_dir: Option<String>,
+}
+
+/// Thread-safe in-memory log ring buffer + optional rolling file sink (`logs/glb.log`, <= 5 MB).
+#[derive(Clone)]
+struct RingLogBuffer {
+    lines: Arc<Mutex<VecDeque<String>>>,
+    log_file: Arc<Mutex<Option<fs::File>>>,
+}
+
+impl RingLogBuffer {
+    fn new() -> Self {
+        Self {
+            lines: Arc::new(Mutex::new(VecDeque::with_capacity(220))),
+            log_file: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn attach_file(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        // Rotate if log file exceeds 5 MB on startup
+        if let Ok(meta) = fs::metadata(path)
+            && meta.len() > 5 * 1024 * 1024
+        {
+            let prev = path.with_extension("log.1");
+            let _ = fs::rename(path, prev);
+        }
+        if let Ok(file) = OpenOptions::new().create(true).append(true).open(path) {
+            *self.log_file.lock().unwrap() = Some(file);
+        }
+    }
+
+    fn sanitized_recent_lines(&self) -> Vec<String> {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_default();
+        let guard = self.lines.lock().unwrap();
+        guard
+            .iter()
+            .map(|line| {
+                if !home.is_empty() {
+                    line.replace(&home, "~")
+                } else {
+                    line.clone()
+                }
+            })
+            .collect()
+    }
+}
+
+struct RingLogWriter {
+    buf: RingLogBuffer,
+}
+
+impl Write for RingLogWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let _ = io::stderr().write_all(data);
+        if let Some(ref mut f) = *self.buf.log_file.lock().unwrap() {
+            let _ = f.write_all(data);
+        }
+        let text = String::from_utf8_lossy(data);
+        let mut guard = self.buf.lines.lock().unwrap();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if guard.len() >= 200 {
+                guard.pop_front();
+            }
+            guard.push_back(trimmed.to_string());
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let _ = io::stderr().flush();
+        if let Some(ref mut f) = *self.buf.log_file.lock().unwrap() {
+            let _ = f.flush();
+        }
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for RingLogBuffer {
+    type Writer = RingLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        RingLogWriter { buf: self.clone() }
+    }
+}
 
 struct DesktopHostControls {
     app: AppHandle,
+    settings_path: PathBuf,
+    log_buffer: RingLogBuffer,
 }
 
 impl HostControls for DesktopHostControls {
@@ -68,6 +172,97 @@ impl HostControls for DesktopHostControls {
         fs::write(&dest, bytes)?;
         Ok(dest)
     }
+
+    fn set_persisted_backup_dir(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = self.settings_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let settings = PersistedAppSettings {
+            backup_dir: Some(path.display().to_string()),
+        };
+        fs::write(
+            &self.settings_path,
+            serde_json::to_string_pretty(&settings)?,
+        )?;
+        Ok(())
+    }
+
+    fn recent_logs(&self) -> Vec<String> {
+        self.log_buffer.sanitized_recent_lines()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayBadgeColor {
+    Green, // LoggedIn & active
+    Blue,  // Syncing / Provisioning
+    Amber, // Paused / WaitingForQr / WaitingForPin / SessionExpired / Stopped
+    Red,   // Error
+}
+
+/// Render a crisp 32x32 RGBA tray icon (ice-blue Glacier crystal tile + colored status dot).
+fn build_tray_status_icon(badge: TrayBadgeColor) -> Image<'static> {
+    let size = 32usize;
+    let mut rgba = vec![0u8; size * size * 4];
+    let dot_rgb: [u8; 3] = match badge {
+        TrayBadgeColor::Green => [34, 197, 94],  // #22c55e
+        TrayBadgeColor::Blue => [56, 189, 248],  // #38bdf8
+        TrayBadgeColor::Amber => [245, 158, 11], // #f59e0b
+        TrayBadgeColor::Red => [239, 68, 68],    // #ef4444
+    };
+
+    for y in 0..size {
+        for x in 0..size {
+            let idx = (y * size + x) * 4;
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+
+            // Status indicator dot in bottom-right corner (center 24.5, 24.5, radius 6.2)
+            let dx_dot = fx - 24.5;
+            let dy_dot = fy - 24.5;
+            let dist_dot = (dx_dot * dx_dot + dy_dot * dy_dot).sqrt();
+            if dist_dot <= 5.4 {
+                rgba[idx] = dot_rgb[0];
+                rgba[idx + 1] = dot_rgb[1];
+                rgba[idx + 2] = dot_rgb[2];
+                rgba[idx + 3] = 255;
+                continue;
+            } else if dist_dot <= 6.8 {
+                // Dark halo border around status dot for legibility on both light & dark menu bars
+                rgba[idx] = 15;
+                rgba[idx + 1] = 23;
+                rgba[idx + 2] = 42;
+                rgba[idx + 3] = 240;
+                continue;
+            }
+
+            // Rounded square Glacier tile (4..27, corner radius 6)
+            let cx = fx.clamp(9.0, 22.0);
+            let cy = fy.clamp(9.0, 22.0);
+            let dist_box = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+            if dist_box <= 6.0 {
+                // Crisp snowflake cross / diamond inside the Glacier tile
+                let gx = (fx - 15.5).abs();
+                let gy = (fy - 15.5).abs();
+                let on_snowflake = (gx <= 1.2 && gy <= 6.5)
+                    || (gy <= 1.2 && gx <= 6.5)
+                    || ((gx - gy).abs() <= 1.15 && gx <= 4.6);
+                if on_snowflake {
+                    rgba[idx] = 255;
+                    rgba[idx + 1] = 255;
+                    rgba[idx + 2] = 255;
+                    rgba[idx + 3] = 255;
+                } else {
+                    rgba[idx] = 14;
+                    rgba[idx + 1] = 116;
+                    rgba[idx + 2] = 144;
+                    rgba[idx + 3] = 235;
+                }
+            }
+        }
+    }
+
+    Image::new_owned(rgba, size as u32, size as u32)
 }
 
 fn unique_dest_path(dir: &Path, filename: &str) -> PathBuf {
@@ -110,7 +305,12 @@ fn focus_main_window(app: &AppHandle) {
 }
 
 fn main() {
+    let log_buffer = RingLogBuffer::new();
+    let log_buffer_for_setup = log_buffer.clone();
+
     tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(log_buffer)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info".into()),
@@ -128,17 +328,29 @@ fn main() {
             None,
         ))
         .plugin(tauri_plugin_notification::init())
-        .setup(|app| {
-            let backup_dir = app
-                .path()
-                .document_dir()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .join("GLB");
-
+        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .setup(move |app| {
             let app_data_dir = app
                 .path()
                 .app_local_data_dir()
                 .unwrap_or_else(|_| PathBuf::from(".glb-index"));
+            log_buffer_for_setup.attach_file(&app_data_dir.join("logs").join("glb.log"));
+
+            let settings_path = app_data_dir.join("app_settings.json");
+            let persisted_backup_dir = fs::read_to_string(&settings_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<PersistedAppSettings>(&s).ok())
+                .and_then(|cfg| cfg.backup_dir)
+                .filter(|p| !p.trim().is_empty())
+                .map(PathBuf::from);
+
+            let default_backup_dir = app
+                .path()
+                .document_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join("GLB");
+            let backup_dir = persisted_backup_dir.unwrap_or(default_backup_dir);
+
             let index_path = app_data_dir.join("index.db");
             let collector_dir = app_data_dir.join("collector");
 
@@ -155,6 +367,8 @@ fn main() {
             let store_for_api = Arc::clone(&store);
             let host_controls: Arc<dyn HostControls> = Arc::new(DesktopHostControls {
                 app: app.handle().clone(),
+                settings_path,
+                log_buffer: log_buffer_for_setup.clone(),
             });
 
             let (bound_addr, collector) = tauri::async_runtime::block_on(async move {
@@ -199,14 +413,38 @@ fn main() {
                 }
             });
 
-            // Build system tray / menu bar icon
+            // Build system tray / menu bar icon with quick pause controls
             let sync_item = MenuItem::with_id(app, "sync", "立即備份", true, None::<&str>)?;
+            let pause_1h_item =
+                MenuItem::with_id(app, "pause_1h", "暫停備份 1 小時", true, None::<&str>)?;
+            let pause_tom_item = MenuItem::with_id(
+                app,
+                "pause_tomorrow",
+                "暫停直到明天上午 9:00",
+                true,
+                None::<&str>,
+            )?;
+            let resume_item =
+                MenuItem::with_id(app, "resume", "恢復自動備份", true, None::<&str>)?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
             let open_item = MenuItem::with_id(app, "open", "開啟 Glacier", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "結束 Glacier", true, None::<&str>)?;
-            let tray_menu = Menu::with_items(app, &[&sync_item, &open_item, &quit_item])?;
+            let tray_menu = Menu::with_items(
+                app,
+                &[
+                    &sync_item,
+                    &pause_1h_item,
+                    &pause_tom_item,
+                    &resume_item,
+                    &sep1,
+                    &open_item,
+                    &quit_item,
+                ],
+            )?;
 
             let collector_for_menu = Arc::clone(&collector);
-            let mut tray_builder = TrayIconBuilder::with_id("glb-tray")
+            let tray_builder = TrayIconBuilder::with_id("glb-tray")
+                .icon(build_tray_status_icon(TrayBadgeColor::Amber))
                 .menu(&tray_menu)
                 .tooltip("Glacier for LINE")
                 .on_menu_event(move |app_handle, event| match event.id.as_ref() {
@@ -215,6 +453,23 @@ fn main() {
                         tauri::async_runtime::spawn(async move {
                             let _ = c.run_sync_now().await;
                         });
+                    }
+                    "pause_1h" => {
+                        let until = (Local::now() + ChronoDuration::hours(1)).fixed_offset();
+                        let _ = collector_for_menu.set_paused_until(Some(until));
+                    }
+                    "pause_tomorrow" => {
+                        let now = Local::now();
+                        let tomorrow = (now + ChronoDuration::days(1)).date_naive();
+                        let morning = NaiveTime::from_hms_opt(9, 0, 0).unwrap();
+                        let target = Local
+                            .from_local_datetime(&tomorrow.and_time(morning))
+                            .single()
+                            .unwrap_or_else(|| now + ChronoDuration::hours(16));
+                        let _ = collector_for_menu.set_paused_until(Some(target.fixed_offset()));
+                    }
+                    "resume" => {
+                        let _ = collector_for_menu.set_paused_until(None);
                     }
                     "open" => {
                         focus_main_window(app_handle);
@@ -239,56 +494,83 @@ fn main() {
                     }
                 });
 
-            if let Some(default_icon) = app.default_window_icon().cloned() {
-                tray_builder = tray_builder.icon(default_icon);
-            }
             let _tray = tray_builder.build(app)?;
 
-            // Background observer: update tray tooltip & send native OS notification only when
-            // user action is required (session expired or collector error).
+            // Background observer: update colored tray badge, tooltip & OS notifications
             let app_for_obs = app.handle().clone();
             let collector_for_obs = Arc::clone(&collector);
             tauri::async_runtime::spawn(async move {
                 let mut prev_phase = CollectorPhase::Stopped;
+                let mut prev_badge = TrayBadgeColor::Amber;
+                let mut prev_paused = false;
                 let mut tick = tokio::time::interval(Duration::from_secs(3));
                 loop {
                     tick.tick().await;
                     let st = collector_for_obs.status();
-                    if st.phase != prev_phase {
-                        let tooltip = match st.phase {
-                            CollectorPhase::LoggedIn => "Glacier for LINE — 已連線（待命中）",
-                            CollectorPhase::Syncing => "Glacier for LINE — 正在備份中...",
-                            CollectorPhase::WaitingForQr => "Glacier for LINE — 等待掃碼登入",
-                            CollectorPhase::WaitingForPin => "Glacier for LINE — 請輸入手機認證碼",
-                            CollectorPhase::SessionExpired => {
-                                "Glacier for LINE — LINE 已登出，請重新登入"
+                    let is_paused = st
+                        .config
+                        .paused_until
+                        .is_some_and(|u| Local::now().fixed_offset() < u);
+
+                    let badge = match st.phase {
+                        CollectorPhase::Error => TrayBadgeColor::Red,
+                        CollectorPhase::Syncing | CollectorPhase::Provisioning => {
+                            TrayBadgeColor::Blue
+                        }
+                        CollectorPhase::LoggedIn if !is_paused => TrayBadgeColor::Green,
+                        _ => TrayBadgeColor::Amber,
+                    };
+
+                    if st.phase != prev_phase || badge != prev_badge || is_paused != prev_paused {
+                        let tooltip = if is_paused && st.phase == CollectorPhase::LoggedIn {
+                            "Glacier for LINE — 已暫停自動排程"
+                        } else {
+                            match st.phase {
+                                CollectorPhase::LoggedIn => "Glacier for LINE — 已連線（待命中）",
+                                CollectorPhase::Syncing => "Glacier for LINE — 正在備份中...",
+                                CollectorPhase::Provisioning => {
+                                    "Glacier for LINE — 正在初始化備份引擎..."
+                                }
+                                CollectorPhase::WaitingForQr => "Glacier for LINE — 等待掃碼登入",
+                                CollectorPhase::WaitingForPin => {
+                                    "Glacier for LINE — 請輸入手機認證碼"
+                                }
+                                CollectorPhase::SessionExpired => {
+                                    "Glacier for LINE — LINE 已登出，請重新登入"
+                                }
+                                CollectorPhase::Error => "Glacier for LINE — 備份發生異常",
+                                CollectorPhase::Stopped => "Glacier for LINE — 尚未啟動自動備份",
                             }
-                            CollectorPhase::Error => "Glacier for LINE — 備份發生異常",
-                            _ => "Glacier for LINE",
                         };
+
                         if let Some(tray) = app_for_obs.tray_by_id("glb-tray") {
                             let _ = tray.set_tooltip(Some(tooltip));
+                            let _ = tray.set_icon(Some(build_tray_status_icon(badge)));
                         }
 
-                        if st.phase == CollectorPhase::SessionExpired {
-                            let _ = app_for_obs
-                                .notification()
-                                .builder()
-                                .title("Glacier for LINE：需要重新登入")
-                                .body("LINE 工作階段已登出，請開啟 Glacier 重新掃碼以繼續自動備份。")
-                                .show();
-                        } else if st.phase == CollectorPhase::Error
-                            && let Some(ref msg) = st.error_message
-                        {
-                            let _ = app_for_obs
-                                .notification()
-                                .builder()
-                                .title("Glacier for LINE：備份異常")
-                                .body(msg)
-                                .show();
+                        if st.phase != prev_phase {
+                            if st.phase == CollectorPhase::SessionExpired {
+                                let _ = app_for_obs
+                                    .notification()
+                                    .builder()
+                                    .title("Glacier for LINE：需要重新登入")
+                                    .body("LINE 工作階段已登出，請開啟 Glacier 重新掃碼以繼續自動備份。")
+                                    .show();
+                            } else if st.phase == CollectorPhase::Error
+                                && let Some(ref msg) = st.error_message
+                            {
+                                let _ = app_for_obs
+                                    .notification()
+                                    .builder()
+                                    .title("Glacier for LINE：備份異常")
+                                    .body(msg)
+                                    .show();
+                            }
                         }
 
                         prev_phase = st.phase;
+                        prev_badge = badge;
+                        prev_paused = is_paused;
                     }
                 }
             });

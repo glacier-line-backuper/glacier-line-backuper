@@ -18,8 +18,9 @@ use chrono::{Datelike, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, 
 use chromiumoxide::page::Page;
 use glb_collector_txt::{derive_txt_chat_id, derive_txt_sender_id};
 use glb_model::{
-    ChatInfo, CollectorConfig, CollectorPhase, CollectorStatus, FORMAT_VERSION, MessageRecord,
-    MessageSource, MessageType, RemoteChatEntry, Sender, SyncSummary, TimestampPrecision,
+    BackupGap, ChatInfo, CollectorConfig, CollectorPhase, CollectorStatus, FORMAT_VERSION,
+    MessageRecord, MessageSource, MessageType, RemoteChatEntry, Sender, SyncSummary,
+    TimestampPrecision,
 };
 use glb_store::BackupStore;
 use serde::Deserialize;
@@ -39,6 +40,7 @@ struct SharedState {
     current_sync_chat: Option<String>,
     last_sync: Option<SyncSummary>,
     error_message: Option<String>,
+    gaps: Vec<BackupGap>,
     config: CollectorConfig,
     cached_remote_chats: Vec<RawRemoteChat>,
 }
@@ -81,6 +83,7 @@ pub struct CollectorManager {
     collector_dir: PathBuf,
     config_path: PathBuf,
     cookies_path: PathBuf,
+    gaps_path: PathBuf,
     rules_path: PathBuf,
     rules: Arc<RwLock<ChromeExtRulePack>>,
     store: Arc<BackupStore>,
@@ -94,9 +97,14 @@ impl CollectorManager {
         let _ = fs::create_dir_all(&collector_dir);
         let config_path = collector_dir.join("collector_config.json");
         let cookies_path = collector_dir.join("session_cookies.json");
+        let gaps_path = collector_dir.join("gaps.json");
         let config = fs::read_to_string(&config_path)
             .ok()
             .and_then(|s| serde_json::from_str::<CollectorConfig>(&s).ok())
+            .unwrap_or_default();
+        let gaps = fs::read_to_string(&gaps_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<BackupGap>>(&s).ok())
             .unwrap_or_default();
 
         let rules_path = collector_dir.join("chrome-ext.json");
@@ -113,6 +121,7 @@ impl CollectorManager {
             collector_dir,
             config_path,
             cookies_path,
+            gaps_path,
             rules_path,
             rules: Arc::new(RwLock::new(rules)),
             store,
@@ -128,6 +137,7 @@ impl CollectorManager {
                 current_sync_chat: None,
                 last_sync: None,
                 error_message: None,
+                gaps,
                 config,
                 cached_remote_chats: Vec::new(),
             })),
@@ -227,8 +237,25 @@ impl CollectorManager {
                 }
 
                 let (should_run, interval_mins, last_finished) = {
-                    let st = mgr.state.read().unwrap();
-                    let ok = st.phase == CollectorPhase::LoggedIn && st.config.schedule_enabled;
+                    let mut st = mgr.state.write().unwrap();
+                    let now_fixed = Local::now().fixed_offset();
+                    let is_paused = if let Some(until) = st.config.paused_until {
+                        if now_fixed < until {
+                            true
+                        } else {
+                            st.config.paused_until = None;
+                            let _ = fs::write(
+                                &mgr.config_path,
+                                serde_json::to_string_pretty(&st.config).unwrap_or_default(),
+                            );
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    let ok = st.phase == CollectorPhase::LoggedIn
+                        && st.config.schedule_enabled
+                        && !is_paused;
                     (
                         ok,
                         st.config.interval_minutes.max(5),
@@ -275,8 +302,19 @@ impl CollectorManager {
             current_sync_chat: st.current_sync_chat.clone(),
             last_sync: st.last_sync.clone(),
             error_message: st.error_message.clone(),
+            gaps: st.gaps.clone(),
             config: st.config.clone(),
         }
+    }
+
+    /// Set or clear temporary backup pause (`paused_until`).
+    pub fn set_paused_until(
+        &self,
+        until: Option<chrono::DateTime<FixedOffset>>,
+    ) -> Result<CollectorConfig> {
+        let mut cfg = self.state.read().unwrap().config.clone();
+        cfg.paused_until = until;
+        self.update_config(cfg)
     }
 
     pub fn current_rules(&self) -> ChromeExtRulePack {
@@ -455,6 +493,21 @@ impl CollectorManager {
                     st.phase = CollectorPhase::LoggedIn;
                     st.qr_data_url = None;
                     st.pin_code = None;
+                    // Close any open BackupGap interval upon re-login
+                    let now_fixed = Local::now().fixed_offset();
+                    let mut closed_gap = false;
+                    for g in &mut st.gaps {
+                        if g.resumed_at.is_none() {
+                            g.resumed_at = Some(now_fixed);
+                            closed_gap = true;
+                        }
+                    }
+                    if closed_gap {
+                        let _ = fs::write(
+                            &self.gaps_path,
+                            serde_json::to_string_pretty(&st.gaps).unwrap_or_default(),
+                        );
+                    }
                     if let Some(ref name) = profile_name {
                         st.account_name = Some(name.clone());
                         if st.config.self_display_name.is_none() {
@@ -592,6 +645,11 @@ impl CollectorManager {
             (st.config.clone(), self_name)
         };
 
+        let tmp_dl_dir = self.collector_dir.join("tmp_downloads");
+        if cfg.auto_download_media {
+            let _ = sess.configure_download_dir(&tmp_dl_dir).await;
+        }
+
         let existing_store_chats = self.store.list_chats().unwrap_or_default();
 
         let target_titles: Vec<String> = raw_chats
@@ -616,7 +674,19 @@ impl CollectorManager {
             // Gentle human-paced wait for messages + blob images to finish rendering
             tokio::time::sleep(Duration::from_millis(1300)).await;
 
-            let extracted = match self
+            // Pre-resolve chat_id & existing messages so we can check anchor alignment and scroll
+            // upward automatically if >1 page of messages arrived since the last backup!
+            let candidate_id = existing_store_chats
+                .iter()
+                .find(|c| c.title.trim() == title.trim())
+                .map(|c| c.chat_id.clone())
+                .unwrap_or_else(|| derive_txt_chat_id(&title));
+            let existing_msgs = self
+                .store
+                .read_messages_jsonl_on_disk(&candidate_id)
+                .unwrap_or_default();
+
+            let mut extracted = match self
                 .extract_current_chatroom(&page, &title, cfg.auto_download_media)
                 .await
             {
@@ -631,7 +701,6 @@ impl CollectorManager {
                 continue;
             }
 
-            // Match existing chat_id by title if user previously imported TXT for this chat!
             let resolved_title = if extracted.title.trim().is_empty() {
                 title.clone()
             } else {
@@ -643,8 +712,52 @@ impl CollectorManager {
                 .map(|c| c.chat_id.clone())
                 .unwrap_or_else(|| derive_txt_chat_id(&resolved_title));
 
-            let (chat_info, records, pending_images) =
+            let (mut chat_info, mut records, mut pending_images) =
                 build_records_from_dom(&chat_id, &resolved_title, &self_name, extracted.items);
+
+            // Auto-scroll upward (up to 6 pages) if existing history has not yet overlapped anchor!
+            if !existing_msgs.is_empty() && !records.is_empty() {
+                let existing_last_ts = existing_msgs.last().unwrap().timestamp;
+                for page_step in 0..6 {
+                    if glb_dedup::has_anchor_overlap(&existing_msgs, &records) {
+                        break;
+                    }
+                    if records.first().unwrap().timestamp <= existing_last_ts {
+                        break;
+                    }
+                    let prev_count = records.len();
+                    if !self.scroll_chatroom_upward(&page).await.unwrap_or(false) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(950)).await;
+                    let Ok(next_ext) = self
+                        .extract_current_chatroom(&page, &title, cfg.auto_download_media)
+                        .await
+                    else {
+                        break;
+                    };
+                    extracted = next_ext;
+                    let (ci, recs, imgs) = build_records_from_dom(
+                        &chat_id,
+                        &resolved_title,
+                        &self_name,
+                        extracted.items,
+                    );
+                    chat_info = ci;
+                    records = recs;
+                    pending_images = imgs;
+                    info!(
+                        "Scrolled upward in '{}' (step {}), visible messages: {} -> {}",
+                        resolved_title,
+                        page_step + 1,
+                        prev_count,
+                        records.len()
+                    );
+                    if records.len() <= prev_count {
+                        break;
+                    }
+                }
+            }
 
             if records.is_empty() {
                 continue;
@@ -655,8 +768,8 @@ impl CollectorManager {
             messages_appended += ingest_res.appended_count;
             chats_synced += 1;
 
-            // Attach downloaded images for newly appended tail messages!
-            if ingest_res.appended_count > 0 && !pending_images.is_empty() {
+            // Attach downloaded images & auto-download newly appended File attachments!
+            if ingest_res.appended_count > 0 {
                 let latest_msgs = self.store.read_messages_jsonl_on_disk(&chat_id)?;
                 let new_start_offset = parsed_total.saturating_sub(ingest_res.appended_count);
                 let appended_slice =
@@ -693,6 +806,32 @@ impl CollectorManager {
                         }
                     }
                 }
+
+                // Auto-download newly appended File attachments (.pdf, .zip, etc.) via CDP downloads
+                if cfg.auto_download_media {
+                    for saved_msg in appended_slice {
+                        if saved_msg.msg_type == MessageType::File && saved_msg.media.is_none() {
+                            let label = saved_msg.text.as_deref().unwrap_or("");
+                            let clean_name = label.split(" (").next().unwrap_or(label).trim();
+                            if !clean_name.is_empty()
+                                && let Ok(Some((dl_name, dl_bytes))) =
+                                    self.download_file_from_dom(&page, &tmp_dl_dir, clean_name).await
+                                && self
+                                    .store
+                                    .attach_media_file(
+                                        &chat_id,
+                                        Some(saved_msg.seq),
+                                        &dl_name,
+                                        None,
+                                        &dl_bytes,
+                                    )
+                                    .is_ok()
+                            {
+                                images_saved += 1;
+                            }
+                        }
+                    }
+                }
             }
 
             // Gentle pause between chat rooms to respect rate limits
@@ -717,6 +856,126 @@ impl CollectorManager {
         st.qr_data_url = None;
         st.pin_code = None;
         st.error_message = Some("LINE 已登出，請重新掃碼登入".to_string());
+        if !st.gaps.iter().any(|g| g.resumed_at.is_none()) {
+            st.gaps.push(BackupGap {
+                detected_at: Local::now().fixed_offset(),
+                resumed_at: None,
+            });
+            let _ = fs::write(
+                &self.gaps_path,
+                serde_json::to_string_pretty(&st.gaps).unwrap_or_default(),
+            );
+        }
+    }
+
+    /// Scroll `.message_list` upward toward older messages so LINE loads the previous page.
+    async fn scroll_chatroom_upward(&self, page: &Page) -> Result<bool> {
+        let sel_json = self.selectors_json()?;
+        let js = format!(
+            r#"(() => {{
+                const S = {sel_json};
+                const room = document.querySelector(S.chatroom_root) || document.body;
+                const listEl = room.querySelector('.message_list');
+                const rows = Array.from(room.querySelectorAll(S.message_row));
+                if (rows.length === 0) return false;
+                // Find visually topmost message row and scroll it into view
+                let topmost = rows[0];
+                let minTop = topmost.getBoundingClientRect().top;
+                for (const r of rows) {{
+                    const t = r.getBoundingClientRect().top;
+                    if (t < minTop) {{
+                        minTop = t;
+                        topmost = r;
+                    }}
+                }}
+                topmost.scrollIntoView({{ block: 'start' }});
+                if (listEl) {{
+                    if (getComputedStyle(listEl).flexDirection === 'column-reverse') {{
+                        listEl.scrollTop -= Math.max(480, listEl.clientHeight * 0.9);
+                    }} else {{
+                        listEl.scrollTop = 0;
+                    }}
+                }}
+                return true;
+            }})()"#
+        );
+        Ok(page.evaluate(js).await?.into_value().unwrap_or(false))
+    }
+
+    /// Click the download button on a file message matching `target_filename` and capture the
+    /// downloaded file bytes from `tmp_dl_dir`.
+    async fn download_file_from_dom(
+        &self,
+        page: &Page,
+        tmp_dl_dir: &PathBuf,
+        target_filename: &str,
+    ) -> Result<Option<(String, Vec<u8>)>> {
+        // Clean tmp_dl_dir before triggering download
+        if tmp_dl_dir.exists() {
+            for entry in fs::read_dir(tmp_dl_dir)?.flatten() {
+                let _ = fs::remove_file(entry.path());
+            }
+        } else {
+            fs::create_dir_all(tmp_dl_dir)?;
+        }
+
+        let sel_json = self.selectors_json()?;
+        let target_json = serde_json::to_string(target_filename)?;
+        let js = format!(
+            r#"(() => {{
+                const S = {sel_json};
+                const target = {target_json};
+                const rows = Array.from(document.querySelectorAll(S.message_row));
+                for (let i = rows.length - 1; i >= 0; i--) {{
+                    const nameEl = rows[i].querySelector(S.file_name);
+                    if (nameEl && nameEl.innerText.trim() === target) {{
+                        const btn = rows[i].querySelector('[class*="fileMessageContent-module__button_download__"]') || nameEl;
+                        btn.click();
+                        return true;
+                    }}
+                }}
+                return false;
+            }})()"#
+        );
+        let clicked: bool = page.evaluate(js).await?.into_value().unwrap_or(false);
+        if !clicked {
+            return Ok(None);
+        }
+
+        // Poll up to 10 seconds for download completion (non-.crdownload file with stable non-zero size)
+        let mut last_seen_size: Option<u64> = None;
+        for _ in 0..25 {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let mut candidate: Option<PathBuf> = None;
+            let mut in_progress = false;
+            for entry in fs::read_dir(tmp_dl_dir)?.flatten() {
+                let p = entry.path();
+                let name = p.file_name().unwrap_or_default().to_string_lossy();
+                if name.ends_with(".crdownload") || name.ends_with(".tmp") || name.starts_with('.') {
+                    in_progress = true;
+                } else if p.is_file() {
+                    candidate = Some(p);
+                }
+            }
+            if !in_progress
+                && let Some(p) = candidate
+                && let Ok(meta) = fs::metadata(&p)
+                && meta.len() > 0
+            {
+                if last_seen_size == Some(meta.len()) {
+                    let fname = p
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
+                    let bytes = fs::read(&p)?;
+                    let _ = fs::remove_file(&p);
+                    return Ok(Some((fname, bytes)));
+                }
+                last_seen_size = Some(meta.len());
+            }
+        }
+        Ok(None)
     }
 
     async fn probe_login_dom(&self, page: &Page) -> Result<LoginProbeResult> {

@@ -20,6 +20,7 @@ export interface Capabilities {
 
 export interface SystemStatus {
   backup_dir: string;
+  is_cloud_synced: boolean;
   chat_count: number;
   message_count: number;
   line_pc_installed: boolean;
@@ -128,6 +129,12 @@ export interface CollectorConfig {
   excluded_chat_titles: string[];
   self_display_name: string | null;
   auto_download_media: boolean;
+  paused_until: string | null;
+}
+
+export interface BackupGap {
+  detected_at: string;
+  resumed_at: string | null;
 }
 
 export interface RemoteChatEntry {
@@ -153,6 +160,7 @@ export interface CollectorStatus {
   current_sync_chat: string | null;
   last_sync: SyncSummary | null;
   error_message: string | null;
+  gaps: BackupGap[];
   config: CollectorConfig;
 }
 
@@ -323,6 +331,16 @@ export const api = {
     apiFetch<{ supported: boolean; enabled: boolean }>('/api/system/autostart', {
       method: 'POST',
       body: JSON.stringify({ enabled }),
+    }),
+  setBackupDir: (backup_dir: string) =>
+    apiFetch<SystemStatus>('/api/system/backup-dir', {
+      method: 'POST',
+      body: JSON.stringify({ backup_dir }),
+    }),
+  pauseCollector: (mode: '1h' | 'tomorrow' | 'indefinite' | 'resume') =>
+    apiFetch<CollectorStatus>('/api/collector/pause', {
+      method: 'POST',
+      body: JSON.stringify({ mode }),
     }),
   getCollectorStatus: () => apiFetch<CollectorStatus>('/api/collector/status'),
   startCollectorLogin: () =>

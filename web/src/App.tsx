@@ -39,6 +39,7 @@ type Tab = 'overview' | 'auto' | 'chats' | 'media' | 'search' | 'import' | 'sett
 
 const LS_DEFAULT_SELF = 'glb.defaultSelfName';
 const LS_CHAT_SELF_MAP = 'glb.chatSelfMap';
+const LS_ONBOARDED = 'glb.onboarded';
 
 interface LightboxState {
   url: string;
@@ -116,6 +117,9 @@ export function App() {
   const [authLocked, setAuthLocked] = useState(false);
   const [loginPassword, setLoginPassword] = useState('');
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [backupDirInput, setBackupDirInput] = useState('');
+  const [showWizard, setShowWizard] = useState(false);
+  const [wizardStep, setWizardStep] = useState<1 | 2 | 3 | 4>(1);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mediaInputRef = useRef<HTMLInputElement | null>(null);
@@ -166,7 +170,11 @@ export function App() {
       ]);
       setCaps(c);
       setStatus(s);
+      setBackupDirInput((prev) => prev || s.backup_dir);
       setChats(list);
+      if (!localStorage.getItem(LS_ONBOARDED) && list.length === 0) {
+        setShowWizard(true);
+      }
       if (!selectedChatId && list.length > 0) {
         setSelectedChatId(list[0].chat_id);
       }
@@ -504,6 +512,45 @@ export function App() {
       await refreshCoreData();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleApplyBackupDir = async (dirOverride?: string) => {
+    const target = (dirOverride ?? backupDirInput).trim();
+    if (!target) return;
+    setErrorBanner(null);
+    try {
+      const nextStatus = await api.setBackupDir(target);
+      setStatus(nextStatus);
+      setBackupDirInput(nextStatus.backup_dir);
+      setSelectedChatId(null);
+      const list = await api.listChats();
+      setChats(list);
+      if (list.length > 0) {
+        setSelectedChatId(list[0].chat_id);
+      }
+      setInfoBanner(`${t.backupDirSwitched}${nextStatus.backup_dir}`);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handlePauseMode = async (mode: '1h' | 'tomorrow' | 'indefinite' | 'resume') => {
+    setErrorBanner(null);
+    try {
+      const next = await api.pauseCollector(mode);
+      setCollector(next);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const finishWizard = (nextTab?: Tab, startLogin?: boolean) => {
+    localStorage.setItem(LS_ONBOARDED, '1');
+    setShowWizard(false);
+    if (nextTab) setTab(nextTab);
+    if (startLogin) {
+      void api.startCollectorLogin().then(setCollector);
     }
   };
 
@@ -878,6 +925,26 @@ export function App() {
               </div>
             )}
 
+            {collector && collector.gaps.length > 0 && (
+              <div
+                className="card"
+                style={{
+                  marginBottom: 16,
+                  borderColor: '#f59e0b',
+                  background: 'rgba(245, 158, 11, 0.08)',
+                  fontSize: 13,
+                }}
+              >
+                <div style={{ fontWeight: 700, marginBottom: 6 }}>{t.gapWarningTitle}</div>
+                {collector.gaps.slice(-3).map((g) => (
+                  <div key={g.detected_at} style={{ color: 'var(--text-muted)', marginTop: 2 }}>
+                    • {formatTimestamp(g.detected_at)} →{' '}
+                    {g.resumed_at ? formatTimestamp(g.resumed_at) : t.gapOngoing}
+                  </div>
+                ))}
+              </div>
+            )}
+
             {/* Not logged in / Login flow */}
             {(!collector ||
               collector.phase === 'stopped' ||
@@ -1133,6 +1200,50 @@ export function App() {
                       />
                       <span>{t.autoDownloadMedia}</span>
                     </label>
+                  </div>
+
+                  <div
+                    style={{
+                      marginTop: 14,
+                      paddingTop: 12,
+                      borderTop: '1px solid var(--border)',
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      gap: 8,
+                      fontSize: 13,
+                    }}
+                  >
+                    <span style={{ color: 'var(--text-muted)' }}>{t.pauseLabel}</span>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void handlePauseMode('1h')}
+                    >
+                      {t.pause1hBtn}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void handlePauseMode('tomorrow')}
+                    >
+                      {t.pauseTomorrowBtn}
+                    </button>
+                    {collector.config.paused_until && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        onClick={() => void handlePauseMode('resume')}
+                      >
+                        {t.pauseResumeBtn}
+                      </button>
+                    )}
+                    {collector.config.paused_until && (
+                      <span style={{ color: '#f59e0b', fontWeight: 600 }}>
+                        {t.pausedBannerPrefix}
+                        {formatTimestamp(collector.config.paused_until)}
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -1390,6 +1501,26 @@ export function App() {
                       </button>
                     </div>
                   </div>
+
+                  {collector && collector.gaps.length > 0 && (
+                    <div
+                      style={{
+                        padding: '6px 18px',
+                        fontSize: 12,
+                        background: 'rgba(245, 158, 11, 0.12)',
+                        color: '#fbbf24',
+                        borderBottom: '1px solid var(--border)',
+                      }}
+                    >
+                      {t.gapWarningTitle}{' '}
+                      {formatTimestamp(collector.gaps[collector.gaps.length - 1].detected_at)} →{' '}
+                      {collector.gaps[collector.gaps.length - 1].resumed_at
+                        ? formatTimestamp(
+                            collector.gaps[collector.gaps.length - 1].resumed_at!
+                          )
+                        : t.gapOngoing}
+                    </div>
+                  )}
 
                   <input
                     ref={mediaInputRef}
@@ -1698,10 +1829,38 @@ export function App() {
             </div>
 
             <div className="card" style={{ marginBottom: 16 }}>
-              <div className="stat-label">{t.settingsBackupDir}</div>
-              <div className="stat-path" style={{ marginBottom: 14 }}>
-                {status?.backup_dir}
+              <div className="stat-label" style={{ marginBottom: 6 }}>
+                {t.settingsBackupDir}
               </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
+                <input
+                  className="input"
+                  style={{ flex: 1, minWidth: 260 }}
+                  value={backupDirInput}
+                  onChange={(e) => setBackupDirInput(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void handleApplyBackupDir()}
+                >
+                  {t.backupDirApplyBtn}
+                </button>
+              </div>
+              {status?.is_cloud_synced && (
+                <div
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 8,
+                    background: 'rgba(245, 158, 11, 0.12)',
+                    color: '#fbbf24',
+                    fontSize: 12,
+                    marginBottom: 12,
+                  }}
+                >
+                  {t.cloudSyncWarn}
+                </div>
+              )}
               <div className="stat-label">{t.settingsLinePcDetected}</div>
               <div style={{ fontSize: 14 }}>
                 {status?.line_pc_installed ? t.linePcYes : t.linePcNo}
@@ -1759,14 +1918,237 @@ export function App() {
               <p style={{ fontSize: 13, color: 'var(--text-muted)', marginTop: 0 }}>
                 {t.diagDesc}
               </p>
-              <button className="btn" onClick={() => void handleDownloadDiagnostics()}>
-                <FolderArchive size={15} />
-                {t.diagBtn}
-              </button>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+                <button className="btn" onClick={() => void handleDownloadDiagnostics()}>
+                  <FolderArchive size={15} />
+                  {t.diagBtn}
+                </button>
+                <button
+                  className="btn"
+                  onClick={() => {
+                    setWizardStep(1);
+                    setShowWizard(true);
+                  }}
+                >
+                  {t.wizardReopenBtn}
+                </button>
+              </div>
             </div>
           </div>
         )}
       </main>
+
+      {showWizard && (
+        <div className="lightbox-backdrop">
+          <div
+            className="card"
+            style={{ width: '100%', maxWidth: 540, padding: 24 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                marginBottom: 14,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Snowflake size={20} color="#38bdf8" />
+                <span style={{ fontWeight: 700, fontSize: 14, color: 'var(--text-muted)' }}>
+                  Step {wizardStep} / 4
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => finishWizard()}
+              >
+                {t.wizardSkip}
+              </button>
+            </div>
+
+            {wizardStep === 1 && (
+              <>
+                <h2 style={{ marginTop: 0, fontSize: 20 }}>{t.wizardStep1Title}</h2>
+                <p style={{ fontSize: 14, lineHeight: 1.6, color: 'var(--text-muted)' }}>
+                  {t.wizardStep1Desc}
+                </p>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 20 }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => setWizardStep(2)}
+                  >
+                    {t.wizardNext}
+                  </button>
+                </div>
+              </>
+            )}
+
+            {wizardStep === 2 && (
+              <>
+                <h2 style={{ marginTop: 0, fontSize: 19 }}>{t.wizardStep2Title}</h2>
+                <div
+                  style={{
+                    padding: '10px 14px',
+                    borderRadius: 10,
+                    background: 'var(--bg-hover)',
+                    fontSize: 13,
+                    marginBottom: 12,
+                  }}
+                >
+                  <strong>{t.settingsLinePcDetected}：</strong>{' '}
+                  {status?.line_pc_installed ? t.linePcYes : t.linePcNo}
+                </div>
+                <label
+                  style={{
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: 10,
+                    fontSize: 13,
+                    padding: '12px 14px',
+                    borderRadius: 10,
+                    background: 'var(--bg-hover)',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={Boolean(collector?.config.agreed_terms)}
+                    onChange={(e) =>
+                      void updateCollectorCfg({ agreed_terms: e.target.checked })
+                    }
+                    style={{ marginTop: 3 }}
+                  />
+                  <span>{t.termsNotice}</span>
+                </label>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    marginTop: 20,
+                  }}
+                >
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setWizardStep(1)}
+                  >
+                    {t.wizardBack}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => setWizardStep(3)}
+                  >
+                    {t.wizardNext}
+                  </button>
+                </div>
+              </>
+            )}
+
+            {wizardStep === 3 && (
+              <>
+                <h2 style={{ marginTop: 0, fontSize: 19 }}>{t.wizardStep3Title}</h2>
+                <p style={{ fontSize: 13, color: 'var(--text-muted)', marginTop: 0 }}>
+                  {t.wizardStep3Desc}
+                </p>
+                <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
+                  <input
+                    className="input"
+                    style={{ flex: 1 }}
+                    value={backupDirInput}
+                    onChange={(e) => setBackupDirInput(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void handleApplyBackupDir()}
+                  >
+                    {t.backupDirApplyBtn}
+                  </button>
+                </div>
+                {status?.is_cloud_synced && (
+                  <div
+                    style={{
+                      padding: '10px 12px',
+                      borderRadius: 8,
+                      background: 'rgba(245, 158, 11, 0.14)',
+                      color: '#fbbf24',
+                      fontSize: 12,
+                    }}
+                  >
+                    {t.cloudSyncWarn}
+                  </div>
+                )}
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    marginTop: 20,
+                  }}
+                >
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setWizardStep(2)}
+                  >
+                    {t.wizardBack}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => setWizardStep(4)}
+                  >
+                    {t.wizardNext}
+                  </button>
+                </div>
+              </>
+            )}
+
+            {wizardStep === 4 && (
+              <>
+                <h2 style={{ marginTop: 0, fontSize: 19 }}>{t.wizardStep4Title}</h2>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 14 }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={!collector?.config.agreed_terms}
+                    style={{
+                      justifyContent: 'center',
+                      padding: '12px 16px',
+                      opacity: collector?.config.agreed_terms ? 1 : 0.5,
+                    }}
+                    onClick={() => finishWizard('auto', true)}
+                  >
+                    <QrCode size={16} />
+                    {t.wizardStartQr}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ justifyContent: 'center', padding: '12px 16px' }}
+                    onClick={() => finishWizard('import', false)}
+                  >
+                    <FileUp size={16} />
+                    {t.wizardStartTxt}
+                  </button>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'flex-start', marginTop: 18 }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setWizardStep(3)}
+                  >
+                    {t.wizardBack}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       {lightbox && (
         <div className="lightbox-backdrop" onClick={() => setLightbox(null)}>

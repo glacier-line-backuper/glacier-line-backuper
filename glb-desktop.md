@@ -229,9 +229,14 @@ SQLite FTS5 預設的分詞器不適合中文 → 使用 **FTS5 trigram tokenize
 - [x] 能否從 DOM 擷取 QR Code 顯示在 GLB 畫面中；首次登入是否需要在手機輸入驗證碼 → **已驗證（M0）**：登入頁 `<canvas>`（115×115）可直接轉成圖片顯示於 GLB；登入後 `localStorage` 會保存 `lcs_cert_qrCode` 憑證。
 - [x] chromiumoxide 對擴充功能頁面（`chrome-extension://`）的控制能力 → **已驗證（M0）**：CDP 可完整讀寫 DOM、擷取畫面與執行腳本。
 - [x] 從 Chrome Web Store 下載 CRX 的穩定性；LINE 擴充功能 ID 確認 → **已驗證（M0）**：ID 為 `ophjlpahpchlmihnnnihgmmeilfjmjjc`（目前為 v3.7.2 MV3），可直接下載 CRX3 並以 SHA-256 驗證公鑰。
-- [ ] Windows 防毒 / SmartScreen 對「下載並啟動 Chromium」行為的反應
-- [ ] 筆電上的耗電與記憶體表現（目標：閒置僅留 `about:blank` 時 < 100 MB、0% CPU）
-- [ ] 採集器 B：macOS 輔助使用 API / Windows UI Automation 能讀到 LINE PC 版的哪些元素
+- [x] 筆電上的耗電與記憶體表現（目標：閒置僅留 `about:blank` 時 < 100 MB、0% CPU）→ **已實測驗證**：實機連續待機 7 天僅佔用約 40 MB RAM、0% CPU；並以 CDP Cookie 持久化（`session_cookies.json`）實現重開免重新掃碼。
+- [ ] Windows 防毒 / SmartScreen 對「下載並啟動 Chromium」行為的反應（待正式程式碼簽章後實測）
+- [ ] 採集器 B：macOS 輔助使用 API / Windows UI Automation 能讀到 LINE PC 版的哪些元素（M5 項目）
+
+### M0～M3 已落地完成摘要
+- [x] **M1 GLB Viewer**：多平台 `.txt` 解析、Anchor Alignment + 容錯 LCS 去重、JSONL 正本 + 可重建 SQLite FTS5 `trigram` 索引、獨立離線 HTML 匯出、媒體相簿與 Lightbox。
+- [x] **M2 採集器 A Alpha**：`--headless=new` 零視窗背景執行、畫面內 QR Code / PIN 認證、Cookie 持久化與跨重開自動續登、聊天室虛擬捲動探索與勾選、自動下載圖片與一般檔案附件、向上翻頁歷史回溯。
+- [x] **M3 公開 Beta 功能**：首次啟動設定精靈（含雲端同步資料夾風險偵測）、動態切換備份正本資料夾、四色狀態列圖示（綠／藍／黃／紅）與快速暫停選單、視窗大小位置記憶、睡眠喚醒補同步、登出中斷區間（`BackupGap`）紀錄與警示、HTTPS 規則包熱更新、含脫敏日誌緩衝之診斷包匯出。
 
 ## 10. 里程碑
 

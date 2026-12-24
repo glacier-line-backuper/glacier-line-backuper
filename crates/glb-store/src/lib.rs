@@ -19,11 +19,11 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use tracing::info;
 
 pub struct BackupStore {
-    backup_dir: PathBuf,
+    backup_dir: RwLock<PathBuf>,
     index_path: PathBuf,
     edition: Edition,
     conn: Mutex<Connection>,
@@ -56,7 +56,7 @@ impl BackupStore {
         init_schema(&conn)?;
 
         let store = Self {
-            backup_dir,
+            backup_dir: RwLock::new(backup_dir),
             index_path,
             edition,
             conn: Mutex::new(conn),
@@ -72,8 +72,8 @@ impl BackupStore {
         Ok(store)
     }
 
-    pub fn backup_dir(&self) -> &Path {
-        &self.backup_dir
+    pub fn backup_dir(&self) -> PathBuf {
+        self.backup_dir.read().unwrap().clone()
     }
 
     pub fn index_path(&self) -> &Path {
@@ -84,12 +84,38 @@ impl BackupStore {
         self.edition
     }
 
+    /// Dynamically switch the canonical backup folder at runtime, initializing `chats/` +
+    /// `manifest.json` if absent and rebuilding the SQLite search index from the target folder.
+    pub fn relocate_backup_dir(&self, new_dir: PathBuf) -> Result<(usize, usize)> {
+        fs::create_dir_all(new_dir.join("chats"))
+            .with_context(|| format!("無法建立備份資料夾 {}", new_dir.display()))?;
+        let manifest_path = new_dir.join("manifest.json");
+        if !manifest_path.exists() {
+            let manifest = BackupManifest {
+                format_version: FORMAT_VERSION,
+                edition: self.edition,
+                account_name: None,
+                exported_at: Local::now().fixed_offset(),
+            };
+            fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+        }
+        {
+            let mut guard = self.backup_dir.write().unwrap();
+            *guard = new_dir;
+        }
+        self.rebuild_index_from_disk()
+    }
+
     fn chat_dir(&self, chat_id: &str) -> PathBuf {
-        self.backup_dir.join("chats").join(sanitize_path_segment(chat_id))
+        self.backup_dir
+            .read()
+            .unwrap()
+            .join("chats")
+            .join(sanitize_path_segment(chat_id))
     }
 
     fn has_chats_on_disk(&self) -> bool {
-        let chats_root = self.backup_dir.join("chats");
+        let chats_root = self.backup_dir.read().unwrap().join("chats");
         fs::read_dir(chats_root)
             .ok()
             .into_iter()
@@ -203,7 +229,7 @@ impl BackupStore {
             exported_at: Local::now().fixed_offset(),
         };
         fs::write(
-            self.backup_dir.join("manifest.json"),
+            self.backup_dir.read().unwrap().join("manifest.json"),
             serde_json::to_string_pretty(&manifest)?,
         )?;
 
@@ -230,7 +256,7 @@ impl BackupStore {
 
     /// Rebuild the entire SQLite + FTS5 index from canonical `backup/chats/*` files on disk.
     pub fn rebuild_index_from_disk(&self) -> Result<(usize, usize)> {
-        let chats_root = self.backup_dir.join("chats");
+        let chats_root = self.backup_dir.read().unwrap().join("chats");
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
 
@@ -853,6 +879,16 @@ fn sanitize_path_segment(s: &str) -> String {
     }
 }
 
+pub fn is_cloud_synced_path(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.contains("mobile documents")
+        || lower.contains("icloud")
+        || lower.contains("dropbox")
+        || lower.contains("onedrive")
+        || lower.contains("google drive")
+        || lower.contains("googledrive")
+}
+
 pub fn guess_mime_from_filename(filename: &str) -> &'static str {
     let lower = filename.to_ascii_lowercase();
     if lower.ends_with(".png") {
@@ -992,8 +1028,21 @@ mod tests {
         // Drop store, delete index.db, reopen -> auto-rebuilds index from messages.jsonl!
         drop(store);
         fs::remove_file(&index_path).unwrap();
-        let reopened = BackupStore::open(backup_dir, index_path, Edition::Desktop).unwrap();
+        let reopened = BackupStore::open(backup_dir.clone(), index_path, Edition::Desktop).unwrap();
         assert_eq!(reopened.stats().unwrap(), (1, 3));
         assert_eq!(reopened.search_messages("學生證反面", None, None, 20).unwrap().len(), 1);
+
+        // Dynamic backup folder relocation switches index to empty target and back cleanly
+        let alt_dir = dir.path().join("alt_backup");
+        assert_eq!(reopened.relocate_backup_dir(alt_dir).unwrap(), (0, 0));
+        assert_eq!(reopened.stats().unwrap(), (0, 0));
+        assert_eq!(reopened.relocate_backup_dir(backup_dir).unwrap(), (1, 3));
+
+        // Cloud-synced path detection
+        assert!(is_cloud_synced_path(Path::new(
+            "/Users/alice/Library/Mobile Documents/com~apple~CloudDocs/GLB"
+        )));
+        assert!(is_cloud_synced_path(Path::new("C:\\Users\\alice\\OneDrive\\GLB")));
+        assert!(!is_cloud_synced_path(Path::new("/Users/alice/Documents/GLB")));
     }
 }

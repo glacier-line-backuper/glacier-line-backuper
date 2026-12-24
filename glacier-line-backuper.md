@@ -390,10 +390,10 @@ backup/
 - [x] ARM（樹莓派 / ARM NAS / Apple Silicon）相容性 → Apple Silicon `arm64` 已驗證通過；Linux ARM64 待測。
 
 **大眾版**
-- [ ] 採集器 A 在使用者桌面上以隱藏 / 最小化視窗執行的可行性
-- [ ] LINE PC 版媒體列表能否批次下載、能否判斷新舊
-- [ ] Windows UI Automation / macOS Accessibility 能否穩定操作 LINE PC 版
-- [ ] 首次下載 Chromium 的流程與防毒誤報
+- [x] 採集器 A 在使用者桌面上以隱藏 / 最小化視窗執行的可行性 → **已驗證並超越**：`--headless=new` 完全零視窗背景執行（實測待機僅 ~40 MB RAM），搭配 `session_cookies.json` 跨重開免重登。
+- [ ] LINE PC 版媒體列表能否批次下載、能否判斷新舊（採集器 B / M5）
+- [ ] Windows UI Automation / macOS Accessibility 能否穩定操作 LINE PC 版（採集器 B / M5）
+- [ ] 首次下載 Chromium 的流程與防毒誤報（待正式憑證簽章實測）
 
 **專業版**
 - [ ] Wine 版 LINE 能否安裝、登入（QR / 帳密）、匯出 txt、下載媒體
@@ -411,9 +411,9 @@ flowchart LR
 |---|---|
 | **Phase 0 — PoC** | Rust + chromiumoxide 控制 Chrome for Testing + LINE 擴充功能；讀取單一聊天室訊息並輸出 JSONL；完成 §15 共用項目 |
 | **早期發佈（可並行）** | TXT 匯入器 + HTML 檢視器：零帳號風險、大眾也能立即使用，用來累積使用者與回饋 |
-| **Phase 1 — 專業版 MVP** | core + server + web；SQLite 索引；排程增量備份（文字 + 圖片）；對齊去重；登出通知；Docker compose |
-| **Phase 2 — 大眾版 MVP** | 桌面外殼（系統匣、安裝檔、自動更新、簽章）；設定精靈；重用 Phase 1 全部共用套件 |
-| **Phase 3 — 完整化** | 影片 / GIF / 檔案 / 貼圖；全文搜尋；規則包線上更新；採集器 B（大眾版）；採集器 C Bot（專業版） |
+| **Phase 1 — 專業版 MVP** | ✅ 已完成：`glb-store` + `glb-api` + `glb-server` + `web`；SQLite FTS5 索引；排程增量備份；對齊去重；Telegram / Webhook 告警；`GLB_AUTH_PASSWORD` 登入保護；`jlesage` Docker Compose |
+| **Phase 2 — 大眾版 MVP** | ✅ 已完成：Tauri v2 桌面外殼（四色狀態匣、暫停選單、單一實例、開機自啟、視窗狀態記憶、GitHub Actions Release workflow）；首次啟動精靈；重用 Phase 1 全部共用套件 |
+| **Phase 3 — 完整化** | ✅ 主體已完成：圖片 / 貼圖 / 影片封面 / 一般檔案自動下載；CJK 全文搜尋；HTTPS 規則包熱更新；動態切換備份資料夾與雲端同步偵測；登出中斷區間標記；採集器 C 官方帳號 Bot Webhook（`glb-collector-bot`）+ Prometheus `/metrics`（採集器 B 留待 M5） |
 | **Phase 4 — 擴充** | 採集器 E Wine（實驗）；選配 AI（本機模型）；S3；PostgreSQL；多帳號；加密儲存 |
 
 > 先做專業版：作者本身的目標環境、方便除錯，且 24h 運行能更快驗證長期穩定性；共用套件成熟後再包成大眾版，可避免大眾版過早承受大量支援負擔。

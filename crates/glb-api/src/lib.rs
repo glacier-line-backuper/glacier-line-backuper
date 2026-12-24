@@ -7,6 +7,7 @@
 use anyhow::Result;
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
@@ -15,13 +16,17 @@ use axum::{
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use glb_collector_bot::{
+    BotConfig, WebhookIngestSummary, ingest_webhook_payload, verify_line_signature,
+};
 use glb_collector_chrome::CollectorManager;
 use glb_collector_txt::{ParseOptions, parse_line_txt};
 use glb_model::{
-    Capabilities, ChatInfo, ChatSummary, CollectorConfig, CollectorStatus, Edition, ImportResult,
-    MediaItem, MessageRecord, RemoteChatEntry, SearchHit, SystemStatus,
+    BackupGap, Capabilities, ChatInfo, ChatSummary, CollectorConfig, CollectorPhase,
+    CollectorStatus, Edition, ImportResult, MediaItem, MessageRecord, RemoteChatEntry, SearchHit,
+    SystemStatus,
 };
-use glb_store::{BackupStore, guess_mime_from_filename};
+use glb_store::{BackupStore, guess_mime_from_filename, is_cloud_synced_path};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
@@ -38,6 +43,12 @@ pub trait HostControls: Send + Sync {
     fn get_autostart(&self) -> Result<bool>;
     fn set_autostart(&self, enabled: bool) -> Result<()>;
     fn save_to_downloads(&self, filename: &str, bytes: &[u8]) -> Result<PathBuf>;
+    fn set_persisted_backup_dir(&self, _path: &std::path::Path) -> Result<()> {
+        Ok(())
+    }
+    fn recent_logs(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 pub struct ApiConfig {
@@ -179,6 +190,17 @@ pub struct SaveToDownloadsResponse {
     pub saved_path: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SetBackupDirRequest {
+    pub backup_dir: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PauseCollectorRequest {
+    /// `"1h"` | `"tomorrow"` | `"indefinite"` | `"resume"`
+    pub mode: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct DiagnosticBundle {
     pub app_version: &'static str,
@@ -187,7 +209,12 @@ pub struct DiagnosticBundle {
     pub arch: &'static str,
     pub chat_count: usize,
     pub message_count: usize,
+    pub is_cloud_synced: bool,
     pub line_pc_installed: bool,
+    pub collector_phase: CollectorPhase,
+    pub rule_pack: RulePackMeta,
+    pub gaps: Vec<BackupGap>,
+    pub recent_logs: Vec<String>,
     pub exported_at: String,
 }
 
@@ -239,6 +266,7 @@ pub fn build_router(cfg: ApiConfig) -> Router {
     let public_auth_routes = Router::new()
         .route("/auth/required", get(get_auth_required))
         .route("/auth/login", post(post_auth_login))
+        .route("/webhook/line", post(post_line_webhook))
         .with_state(state.clone());
 
     let api_routes = Router::new()
@@ -257,6 +285,7 @@ pub fn build_router(cfg: ApiConfig) -> Router {
         .route("/index/rebuild", post(rebuild_index))
         .route("/diagnostics", get(get_diagnostics))
         .route("/system/save-text", post(save_text_to_downloads))
+        .route("/system/backup-dir", post(set_backup_dir))
         .route(
             "/system/autostart",
             get(get_autostart).post(set_autostart),
@@ -266,6 +295,7 @@ pub fn build_router(cfg: ApiConfig) -> Router {
         .route("/collector/logout", post(stop_collector_logout))
         .route("/collector/chats", get(list_collector_chats))
         .route("/collector/config", post(save_collector_config))
+        .route("/collector/pause", post(pause_collector))
         .route("/collector/sync", post(trigger_collector_sync))
         .route("/collector/rules", get(get_collector_rules))
         .route("/collector/rules/update", post(update_collector_rules))
@@ -275,9 +305,10 @@ pub fn build_router(cfg: ApiConfig) -> Router {
             state.clone(),
             security_guard_middleware,
         ))
-        .with_state(state);
+        .with_state(state.clone());
 
     let mut app = Router::new()
+        .route("/metrics", get(get_prometheus_metrics).with_state(state))
         .nest("/api", public_auth_routes.merge(api_routes))
         .layer(cors);
 
@@ -391,8 +422,45 @@ async fn get_status(
     State(state): State<AppState>,
 ) -> Result<Json<SystemStatus>, ApiError> {
     let (chat_count, message_count) = state.store.stats()?;
+    let bdir = state.store.backup_dir();
     Ok(Json(SystemStatus {
-        backup_dir: state.store.backup_dir().display().to_string(),
+        is_cloud_synced: is_cloud_synced_path(&bdir),
+        backup_dir: bdir.display().to_string(),
+        chat_count,
+        message_count,
+        line_pc_installed: detect_line_pc_installed(),
+    }))
+}
+
+async fn set_backup_dir(
+    State(state): State<AppState>,
+    Json(payload): Json<SetBackupDirRequest>,
+) -> Result<Json<SystemStatus>, ApiError> {
+    let trimmed = payload.backup_dir.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request("備份資料夾路徑不可為空"));
+    }
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(home).join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+
+    let (chat_count, message_count) = state
+        .store
+        .relocate_backup_dir(expanded.clone())
+        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+
+    if let Some(ref host) = state.host {
+        let _ = host.set_persisted_backup_dir(&expanded);
+    }
+
+    Ok(Json(SystemStatus {
+        is_cloud_synced: is_cloud_synced_path(&expanded),
+        backup_dir: expanded.display().to_string(),
         chat_count,
         message_count,
         line_pc_installed: detect_line_pc_installed(),
@@ -607,6 +675,15 @@ async fn get_diagnostics(
     State(state): State<AppState>,
 ) -> Result<Json<DiagnosticBundle>, ApiError> {
     let (chat_count, message_count) = state.store.stats()?;
+    let bdir = state.store.backup_dir();
+    let st = state.collector.status();
+    let rules = state.collector.current_rules();
+    let recent_logs = state
+        .host
+        .as_ref()
+        .map(|h| h.recent_logs())
+        .unwrap_or_default();
+
     Ok(Json(DiagnosticBundle {
         app_version: env!("CARGO_PKG_VERSION"),
         edition: state.store.edition(),
@@ -614,7 +691,15 @@ async fn get_diagnostics(
         arch: std::env::consts::ARCH,
         chat_count,
         message_count,
+        is_cloud_synced: is_cloud_synced_path(&bdir),
         line_pc_installed: detect_line_pc_installed(),
+        collector_phase: st.phase,
+        rule_pack: RulePackMeta {
+            rule_version: rules.rule_version,
+            target_extension_version: rules.target_extension_version,
+        },
+        gaps: st.gaps,
+        recent_logs,
         exported_at: chrono::Local::now().fixed_offset().to_rfc3339(),
     }))
 }
@@ -650,6 +735,76 @@ async fn set_autostart(
         supported: true,
         enabled: payload.enabled,
     }))
+}
+
+async fn post_line_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> Result<Json<WebhookIngestSummary>, ApiError> {
+    let Some(bot_cfg) = BotConfig::from_env() else {
+        return Err(ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "尚未設定 GLB_LINE_CHANNEL_SECRET 環境變數".to_string(),
+        });
+    };
+    let sig = headers
+        .get("x-line-signature")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            message: "缺少 X-Line-Signature 標頭".to_string(),
+        })?;
+
+    if !verify_line_signature(&bot_cfg.channel_secret, &raw_body, sig) {
+        return Err(ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            message: "X-Line-Signature HMAC-SHA256 驗證失敗".to_string(),
+        });
+    }
+
+    let summary = ingest_webhook_payload(&state.store, &bot_cfg, &raw_body).await?;
+    Ok(Json(summary))
+}
+
+async fn get_prometheus_metrics(State(state): State<AppState>) -> Response {
+    let (chats, messages) = state.store.stats().unwrap_or((0, 0));
+    let st = state.collector.status();
+    let collector_up = u8::from(matches!(
+        st.phase,
+        CollectorPhase::LoggedIn | CollectorPhase::Syncing
+    ));
+    let last_sync_epoch = st
+        .last_sync
+        .as_ref()
+        .map(|s| s.finished_at.timestamp())
+        .unwrap_or(0);
+    let gaps_total = st.gaps.len();
+
+    let body = format!(
+        "# HELP glb_chats_total Total number of backed-up LINE chats.\n\
+         # TYPE glb_chats_total gauge\n\
+         glb_chats_total {chats}\n\
+         # HELP glb_messages_total Total number of backed-up LINE messages.\n\
+         # TYPE glb_messages_total gauge\n\
+         glb_messages_total {messages}\n\
+         # HELP glb_collector_up 1 if background Chrome Extension collector is authenticated, 0 otherwise.\n\
+         # TYPE glb_collector_up gauge\n\
+         glb_collector_up {collector_up}\n\
+         # HELP glb_last_sync_timestamp_seconds Unix epoch timestamp of last completed collector sync.\n\
+         # TYPE glb_last_sync_timestamp_seconds gauge\n\
+         glb_last_sync_timestamp_seconds {last_sync_epoch}\n\
+         # HELP glb_backup_gaps_total Number of detected session-logout backup gaps.\n\
+         # TYPE glb_backup_gaps_total gauge\n\
+         glb_backup_gaps_total {gaps_total}\n"
+    );
+
+    let mut resp = Response::new(axum::body::Body::from(body));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    resp
 }
 
 async fn get_auth_required(State(state): State<AppState>) -> Json<AuthRequiredResponse> {
@@ -746,6 +901,33 @@ async fn save_collector_config(
     Json(cfg): Json<CollectorConfig>,
 ) -> Result<Json<CollectorConfig>, ApiError> {
     Ok(Json(state.collector.update_config(cfg)?))
+}
+
+async fn pause_collector(
+    State(state): State<AppState>,
+    Json(payload): Json<PauseCollectorRequest>,
+) -> Result<Json<CollectorStatus>, ApiError> {
+    use chrono::{Duration as ChronoDuration, Local, NaiveTime, TimeZone};
+    let now = Local::now();
+    let until = match payload.mode.as_str() {
+        "resume" => None,
+        "1h" => Some((now + ChronoDuration::hours(1)).fixed_offset()),
+        "tomorrow" => {
+            let tomorrow_date = (now + ChronoDuration::days(1)).date_naive();
+            let morning = NaiveTime::from_hms_opt(9, 0, 0).unwrap();
+            let target = Local
+                .from_local_datetime(&tomorrow_date.and_time(morning))
+                .single()
+                .unwrap_or_else(|| now + ChronoDuration::hours(16));
+            Some(target.fixed_offset())
+        }
+        "indefinite" => Some((now + ChronoDuration::days(3650)).fixed_offset()),
+        other => {
+            return Err(ApiError::bad_request(format!("不支援的暫停模式: {other}")));
+        }
+    };
+    state.collector.set_paused_until(until)?;
+    Ok(Json(state.collector.status()))
 }
 
 async fn trigger_collector_sync(State(state): State<AppState>) -> Json<CollectorStatus> {

@@ -9,6 +9,7 @@ anyhow.workspace = true
 axum = "0.8"
 base64.workspace = true
 chrono.workspace = true
+glb-collector-bot.workspace = true
 glb-collector-chrome.workspace = true
 glb-collector-txt.workspace = true
 glb-model.workspace = true

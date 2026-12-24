@@ -183,6 +183,8 @@ pub struct Capabilities {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemStatus {
     pub backup_dir: String,
+    #[serde(default)]
+    pub is_cloud_synced: bool,
     pub chat_count: usize,
     pub message_count: usize,
     pub line_pc_installed: bool,
@@ -256,6 +258,8 @@ pub struct CollectorConfig {
     pub self_display_name: Option<String>,
     #[serde(default = "default_true")]
     pub auto_download_media: bool,
+    #[serde(default)]
+    pub paused_until: Option<DateTime<FixedOffset>>,
 }
 
 impl Default for CollectorConfig {
@@ -269,8 +273,15 @@ impl Default for CollectorConfig {
             excluded_chat_titles: Vec::new(),
             self_display_name: None,
             auto_download_media: true,
+            paused_until: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupGap {
+    pub detected_at: DateTime<FixedOffset>,
+    pub resumed_at: Option<DateTime<FixedOffset>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -299,5 +310,7 @@ pub struct CollectorStatus {
     pub current_sync_chat: Option<String>,
     pub last_sync: Option<SyncSummary>,
     pub error_message: Option<String>,
+    #[serde(default)]
+    pub gaps: Vec<BackupGap>,
     pub config: CollectorConfig,
 }
