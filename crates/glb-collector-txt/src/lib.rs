@@ -374,6 +374,8 @@ fn parse_time_prefix(line: &str) -> Option<(NaiveTime, &str, &str)> {
         } else if is_am && h == 12 {
             h = 0;
         }
+    } else if h == 24 {
+        h = 0;
     }
 
     let time = NaiveTime::from_hms_opt(h, min, 0)?;
@@ -550,5 +552,16 @@ mod tests {
             .map(|m| (m.sender.display_name.as_str(), m.text.as_deref().unwrap()))
             .collect();
         assert_eq!(got, [("John Wang", "Hello"), ("Newcomer", "Hi all")]);
+    }
+
+    #[test]
+    fn parses_24_hour_midnight_notation() {
+        let sample = "2026/12/15（二）\n24:05\tAlice\tMidnight message\n";
+        let parsed = parse_line_txt(sample, None, &ParseOptions::default()).unwrap();
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(
+            parsed.messages[0].timestamp.format("%H:%M").to_string(),
+            "00:05"
+        );
     }
 }

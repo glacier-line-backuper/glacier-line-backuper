@@ -50,6 +50,10 @@ fn verify_chat(dir: &Path, report: &mut IntegrityReport) -> Result<()> {
     let mut digests: HashMap<&str, Option<String>> = HashMap::new();
     for att in log.records.iter().filter_map(|m| m.media.as_ref()) {
         let label = format!("{name}/{}", att.path);
+        if !is_safe_relative_media_path(&att.path) {
+            report.malformed_lines.push(label);
+            continue;
+        }
         let digest = digests
             .entry(&att.path)
             .or_insert_with(|| hash_file(&dir.join(&att.path)).ok());
@@ -62,6 +66,14 @@ fn verify_chat(dir: &Path, report: &mut IntegrityReport) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn is_safe_relative_media_path(rel: &str) -> bool {
+    let p = Path::new(rel);
+    !rel.trim().is_empty()
+        && !p.is_absolute()
+        && p.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
 fn hash_file(path: &Path) -> io::Result<String> {

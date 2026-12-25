@@ -112,7 +112,7 @@ pub(crate) fn build_records(
                     .as_deref()
                     .is_some_and(|t| !t.is_empty() && !is_ephemeral_unread_banner(t)) =>
             {
-                system_record(&cursor, item, seq)
+                system_record(&mut cursor, item, seq)
             }
             "message" => {
                 if let Some(data_url) = item.image_data_url.take() {
@@ -187,7 +187,30 @@ fn fill_grouped_dom_times(items: &mut [ExtractedItem]) {
     }
 }
 
-fn system_record(cursor: &Cursor, item: ExtractedItem, seq: u64) -> MessageRecord {
+fn split_leading_system_time(raw: &str) -> Option<(NaiveTime, &str)> {
+    let (first, rest) = raw.split_once('\n')?;
+    let line = first.trim();
+    let body = rest.trim();
+    if body.is_empty() {
+        return None;
+    }
+    let only_time_tokens = line.chars().all(|c| {
+        c.is_ascii_digit()
+            || c.is_whitespace()
+            || matches!(c, ':' | 'A' | 'P' | 'M' | 'a' | 'p' | 'm' | '上' | '下' | '午' | '前' | '後')
+    });
+    if !only_time_tokens {
+        return None;
+    }
+    Some((parse_dom_time_label(line)?, body))
+}
+
+fn system_record(cursor: &mut Cursor, item: ExtractedItem, seq: u64) -> MessageRecord {
+    let mut text = item.text;
+    if let Some((time, stripped)) = text.as_deref().and_then(split_leading_system_time) {
+        cursor.time = time;
+        text = Some(stripped.to_string());
+    }
     let timestamp = cursor.timestamp();
     MessageRecord {
         id: format!("msg_dom_{}_{seq}_system", timestamp.timestamp()),
@@ -197,7 +220,7 @@ fn system_record(cursor: &Cursor, item: ExtractedItem, seq: u64) -> MessageRecor
             display_name: "System".to_string(),
         },
         msg_type: MessageType::System,
-        text: item.text,
+        text,
         ..blank_record(seq, timestamp)
     }
 }
@@ -492,6 +515,32 @@ mod tests {
         assert_eq!(
             room.messages[1].timestamp.format("%H:%M").to_string(),
             "17:18"
+        );
+    }
+
+    #[test]
+    fn extracts_leading_timestamp_from_multiline_system_notice() {
+        let items = vec![
+            ExtractedItem {
+                item_kind: "date".into(),
+                date_text: Some("2026.12.23".into()),
+                ..Default::default()
+            },
+            ExtractedItem {
+                item_kind: "system".into(),
+                text: Some("4:19 PM\n浩凵 Chi.Ü left the group.".into()),
+                ..Default::default()
+            },
+        ];
+        let room = build_records("c", "CSIE", "Me", items);
+        assert_eq!(room.messages.len(), 1);
+        assert_eq!(
+            room.messages[0].timestamp.format("%H:%M").to_string(),
+            "16:19"
+        );
+        assert_eq!(
+            room.messages[0].text.as_deref(),
+            Some("浩凵 Chi.Ü left the group.")
         );
     }
 }

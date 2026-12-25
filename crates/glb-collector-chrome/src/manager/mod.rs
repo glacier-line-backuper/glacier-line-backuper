@@ -246,6 +246,13 @@ impl CollectorManager {
         self.edit_config(|cfg| *cfg = next)
     }
 
+    /// Forget cached chat-list snapshots after switching to a different canonical backup directory,
+    /// so the next backup pass checks every selected chat against the new folder on disk.
+    pub fn clear_snapshots(&self) {
+        self.write_state().chat_snapshots.clear();
+        let _ = remove_if_exists(&self.paths.snapshots);
+    }
+
     fn edit_config(&self, edit: impl FnOnce(&mut CollectorConfig)) -> Result<CollectorConfig> {
         let mut st = self.write_state();
         let mut next = st.config.clone();

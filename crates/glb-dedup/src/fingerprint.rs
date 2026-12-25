@@ -19,7 +19,8 @@ pub(crate) fn content_key(msg: &MessageRecord) -> String {
     let text = msg.text.as_deref().unwrap_or("").replace("\r\n", "\n");
     let text = text.trim();
     if msg.msg_type == MessageType::System {
-        return format!("\u{1}system\u{1}{text}");
+        let normalized = strip_system_time_prefix(text);
+        return format!("\u{1}system\u{1}{normalized}");
     }
     if text.is_empty() {
         return format!("\u{1}{}", msg.msg_type.as_str());
@@ -31,6 +32,22 @@ pub(crate) fn content_key(msg: &MessageRecord) -> String {
         return strip_file_size_suffix(text).to_string();
     }
     text.to_string()
+}
+
+fn strip_system_time_prefix(text: &str) -> &str {
+    let Some((first, rest)) = text.split_once('\n') else {
+        return text;
+    };
+    let line = first.trim();
+    let body = rest.trim();
+    let is_time = !body.is_empty()
+        && line.contains(':')
+        && line.chars().all(|c| {
+            c.is_ascii_digit()
+                || c.is_whitespace()
+                || matches!(c, ':' | 'A' | 'P' | 'M' | 'a' | 'p' | 'm' | '上' | '下' | '午' | '前' | '後')
+        });
+    if is_time { body } else { text }
 }
 
 pub(crate) fn fingerprint(msg: &MessageRecord) -> Fingerprint {

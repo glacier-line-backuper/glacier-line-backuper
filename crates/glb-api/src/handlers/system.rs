@@ -145,16 +145,25 @@ pub(crate) async fn set_backup_dir(
     State(state): State<AppState>,
     Json(req): Json<SetBackupDirRequest>,
 ) -> Result<Json<SystemStatus>, ApiError> {
+    if state.collector.status().phase == CollectorPhase::Syncing {
+        return Err(ApiError::bad_request(
+            "正在執行自動備份中，請待備份完成後再切換備份資料夾",
+        ));
+    }
     let dir = expand_home(req.backup_dir.trim());
     if !dir.is_absolute() {
         return Err(ApiError::bad_request("請輸入備份資料夾的完整路徑"));
     }
 
+    let previous_dir = state.store.backup_dir();
     let new_dir = dir.clone();
     state
         .with_store(move |store| store.relocate_backup_dir(new_dir))
         .await
         .map_err(ApiError::into_bad_request)?;
+    if state.store.backup_dir() != previous_dir {
+        state.collector.clear_snapshots();
+    }
     state
         .with_host(move |host| {
             host.set_persisted_backup_dir(&dir)
@@ -166,10 +175,16 @@ pub(crate) async fn set_backup_dir(
 
 fn expand_home(path: &str) -> PathBuf {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    match (path.strip_prefix("~/"), home) {
-        (Some(rest), Some(home)) => Path::new(&home).join(rest),
-        _ => PathBuf::from(path),
+    let Some(home) = home else {
+        return PathBuf::from(path);
+    };
+    if path == "~" {
+        return PathBuf::from(home);
     }
+    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        return Path::new(&home).join(rest);
+    }
+    PathBuf::from(path)
 }
 
 #[derive(Serialize)]

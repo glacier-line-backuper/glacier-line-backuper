@@ -217,6 +217,8 @@ main {{
         members = chat.members.len(),
     );
 
+    let by_id: std::collections::HashMap<&str, &MessageRecord> =
+        messages.iter().map(|m| (m.id.as_str(), m)).collect();
     let mut last_date = String::new();
     for m in messages {
         let d = m.timestamp.format("%Y-%m-%d").to_string();
@@ -241,13 +243,30 @@ main {{
             continue;
         }
 
-        let is_self = self_name.is_some_and(|me| me == m.sender.display_name.trim());
+        let trimmed_sender = m.sender.display_name.trim();
+        let is_self = self_name.is_some_and(|me| me == trimmed_sender || trimmed_sender == "本人");
         let sender_esc = escape_html(&m.sender.display_name);
 
-        let reply_html = m
+        let resolved_reply = m
             .reply_to
             .as_deref()
-            .filter(|r| !r.trim().is_empty() && !r.starts_with("line_"))
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .and_then(|r| {
+                if r.starts_with("line_") {
+                    by_id.get(r).map(|orig| {
+                        format!(
+                            "{}: {}",
+                            orig.sender.display_name,
+                            orig.text.as_deref().unwrap_or_else(|| orig.msg_type.as_str())
+                        )
+                    })
+                } else {
+                    Some(r.to_string())
+                }
+            });
+        let reply_html = resolved_reply
+            .as_deref()
             .map(|r| format!(r#"<div class="reply-quote">↩ {}</div>"#, escape_html(r)))
             .unwrap_or_default();
 

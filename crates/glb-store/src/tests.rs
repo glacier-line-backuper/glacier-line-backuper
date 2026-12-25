@@ -485,3 +485,63 @@ fn exported_html_escapes_untrusted_values() {
     let index = std::io::read_to_string(archive.by_name("index.html").unwrap()).unwrap();
     assert!(index.contains("1_100%25%20%231.png"));
 }
+
+#[test]
+fn edge_cases_unique_synthetic_ids_inverted_dates_reply_html_and_integrity_traversal() {
+    let dir = tempdir().unwrap();
+    let store = open_temp(dir.path());
+
+    let mut m1 = msg("c", 1, "first");
+    m1.id = "line_1001".into();
+    let mut m2 = msg("c", 2, "second");
+    m2.id = "msg_dom_1700_1_u1".into();
+    m2.sender.display_name = "本人".into();
+    store.ingest_chat_messages(chat("c"), vec![m1, m2]).unwrap();
+
+    // Second ingest has a colliding synthetic `msg_dom_1700_1_u1` on a new message + a `line_*` reply:
+    let mut m3 = msg("c", 3, "third");
+    m3.id = "msg_dom_1700_1_u1".into();
+    m3.reply_to = Some("line_1001".into());
+    store.ingest_chat_messages(chat("c"), vec![m3]).unwrap();
+
+    let all = store.read_messages_jsonl_on_disk("c").unwrap();
+    assert_eq!(all.len(), 3);
+    assert_ne!(all[1].id, all[2].id, "colliding synthetic IDs must be disambiguated");
+
+    // Inverted date_from > date_to automatically swaps bounds:
+    let hits = store
+        .search_messages(
+            SearchFilter {
+                query: "first",
+                date_from: Some("2099-12-31"),
+                date_to: Some("2000-01-01"),
+                ..Default::default()
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+
+    // HTML export aligns "本人" as self and resolves `line_1001` reply quote:
+    let (_, html) = store.export_chat_html("c", Some("陳小華")).unwrap().unwrap();
+    assert!(html.contains("class=\"msg self\""));
+    assert!(html.contains("↩ Alice: first"));
+
+    // Integrity check rejects path-traversal media paths without reading outside chat_dir:
+    let mut tampered = all;
+    tampered[0].media = Some(glb_model::MediaAttachment {
+        path: "../../Cargo.toml".into(),
+        mime: Some("text/plain".into()),
+        size: Some(10),
+        sha256: None,
+    });
+    let jsonl = tampered
+        .iter()
+        .map(|r| serde_json::to_string(r).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(dir.path().join("backup/chats/c/messages.jsonl"), jsonl).unwrap();
+    let report = store.verify_backup_integrity().unwrap();
+    assert!(!report.healthy);
+    assert!(report.malformed_lines.iter().any(|l| l.contains("../../Cargo.toml")));
+}

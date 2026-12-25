@@ -130,8 +130,13 @@ impl BackupStore {
                 .map(str::to_string)
         };
         let q = filter.query.trim();
-        let date_from = non_empty(filter.date_from);
-        let date_to = non_empty(filter.date_to);
+        let mut date_from = non_empty(filter.date_from);
+        let mut date_to = non_empty(filter.date_to);
+        if let (Some(from), Some(to)) = (&date_from, &date_to)
+            && from > to
+        {
+            std::mem::swap(&mut date_from, &mut date_to);
+        }
         let msg_type = non_empty(filter.msg_type);
         if q.is_empty() && date_from.is_none() && date_to.is_none() && msg_type.is_none() {
             return Ok(Vec::new());

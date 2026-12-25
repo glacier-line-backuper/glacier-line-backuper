@@ -187,6 +187,14 @@ impl BackupStore {
                 m.seq = (log.records.len() + offset) as u64 + 1;
             }
         }
+        let mut seen_ids: std::collections::HashSet<String> =
+            log.records.iter().map(|m| m.id.clone()).collect();
+        for m in &mut appended {
+            if m.id.starts_with("msg_") && seen_ids.contains(&m.id) {
+                m.id = format!("{}_s{}", m.id, m.seq);
+            }
+            seen_ids.insert(m.id.clone());
+        }
 
         let manifest_path = self.backup_dir().join("manifest.json");
         self.commit_canonical(
