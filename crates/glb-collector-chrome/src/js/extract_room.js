@@ -94,6 +94,9 @@ async (S, fallbackTitle, mediaBudget) => {
                             String(rawId).length >= 5
                         ) {
                             const tsNum = Number(rawTs);
+                            const altText =
+                                (meta && (meta.ALT_TEXT || meta.altText)) ||
+                                (typeof cand.text === 'string' && cand.text.trim() ? cand.text.trim() : null);
                             return {
                                 server_id: String(rawId),
                                 created_time_ms:
@@ -102,6 +105,7 @@ async (S, fallbackTitle, mediaBudget) => {
                                         : null,
                                 sender_mid: rawFrom ? String(rawFrom) : null,
                                 sticker_id: meta && meta.STKID ? String(meta.STKID) : null,
+                                alt_text: altText ? String(altText) : null,
                             };
                         }
                     }
@@ -144,7 +148,16 @@ async (S, fallbackTitle, mediaBudget) => {
             continue;
         }
         if (el.matches(S.system_message)) {
-            items.push({ item_kind: "system", text: el.innerText.trim() });
+            const sysText = el.innerText.trim();
+            if (
+                sysText &&
+                !/^unread messages below$/i.test(sysText) &&
+                sysText !== '以下為未讀訊息' &&
+                sysText !== '未讀訊息如下' &&
+                sysText !== 'ここから未読メッセージ'
+            ) {
+                items.push({ item_kind: "system", text: sysText });
+            }
             continue;
         }
 
@@ -162,7 +175,14 @@ async (S, fallbackTitle, mediaBudget) => {
             reply_quote: replyQuote,
         };
 
-        const imgs = Array.from(el.querySelectorAll(S.image_el));
+        const inReplyQuote = (node) =>
+            Boolean(
+                node.closest &&
+                    node.closest(
+                        '[class*="replyTargetMessage-module__"], [class*="replyMessage-module__"]'
+                    )
+            );
+        const imgs = Array.from(el.querySelectorAll(S.image_el)).filter((n) => !inReplyQuote(n));
         if (imgs.length > 0) {
             for (let k = 0; k < imgs.length; k++) {
                 const img = imgs[k];
@@ -189,7 +209,9 @@ async (S, fallbackTitle, mediaBudget) => {
             continue;
         }
 
-        const stickerImg = el.querySelector(S.sticker_el);
+        const stickerImg = Array.from(el.querySelectorAll(S.sticker_el)).find(
+            (n) => !inReplyQuote(n)
+        );
         if (stickerImg) {
             let dataUrl = null;
             if (i >= imgStartIdx && imgBudget > 0) {
@@ -299,6 +321,52 @@ async (S, fallbackTitle, mediaBudget) => {
                 time_text: timeText,
                 msg_type: "text",
                 text: body,
+            });
+            continue;
+        }
+
+        const contactEl = el.querySelector('[class*="contactMessageContent-module__name__"]');
+        if (contactEl && contactEl.innerText.trim()) {
+            items.push({
+                item_kind: "message",
+                is_self: isSelf,
+                sender,
+                ...baseMeta,
+                time_text: timeText,
+                msg_type: "text",
+                text: `[聯絡資訊] ${contactEl.innerText.trim()}`,
+            });
+            continue;
+        }
+
+        const flexEl = el.querySelector('[class*="FlexMessage-module__flex-renderer__"]');
+        const iframeWrap = el.querySelector('[class*="iframeMessageContent-module__"]');
+        if (flexEl || iframeWrap || (fmeta && fmeta.alt_text)) {
+            let richText = flexEl ? flexEl.innerText.trim() : '';
+            if (!richText && iframeWrap) {
+                const ifr = iframeWrap.querySelector('iframe');
+                if (ifr) {
+                    try {
+                        if (ifr.contentDocument && ifr.contentDocument.body) {
+                            richText = ifr.contentDocument.body.innerText.trim();
+                        }
+                    } catch (_) {}
+                    if (!richText && ifr.getAttribute('title')) {
+                        richText = ifr.getAttribute('title').trim();
+                    }
+                }
+            }
+            if (!richText && fmeta && fmeta.alt_text) {
+                richText = fmeta.alt_text.trim();
+            }
+            items.push({
+                item_kind: "message",
+                is_self: isSelf,
+                sender,
+                ...baseMeta,
+                time_text: timeText,
+                msg_type: "text",
+                text: richText || "[卡片訊息]",
             });
         }
     }

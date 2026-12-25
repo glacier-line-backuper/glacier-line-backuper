@@ -1,7 +1,7 @@
 //! Tail anchoring: locate where a fresh capture continues the existing history.
 
-use crate::fingerprint::{Fingerprint, minute_key};
-use crate::is_unsent_system_notice;
+use crate::fingerprint::{Fingerprint, content_key, minute_key};
+use crate::{is_unsent_system_notice, uses_synthetic_id};
 use glb_model::{MessageRecord, MessageType};
 use std::collections::HashSet;
 
@@ -52,7 +52,30 @@ pub(crate) fn detect_unsent_in_anchor(
             continue;
         }
 
-        // Guard against cross-source formatting differences (e.g. TXT "a.pdf" vs DOM "a.pdf (12 KB)"):
+        // Tight bounding LCS neighbors around `a_idx`: when a message is still sitting at this
+        // exact conversational slot between `prev_b` and `next_b` (with an upgraded Fiber
+        // timestamp or updated sender display name such as `"本人"` -> actual profile name),
+        // it was NOT unsent.
+        let prev_b = pairs
+            .iter()
+            .rfind(|(pa, _)| *pa < a_idx)
+            .map(|(_, pb)| pb + 1)
+            .unwrap_or(first_b);
+        let next_b = pairs
+            .iter()
+            .find(|(na, _)| *na > a_idx)
+            .map(|(_, nb)| *nb)
+            .unwrap_or(incoming.len());
+        let local_gap = &incoming[prev_b.min(next_b)..next_b];
+        let msg_content = content_key(msg);
+        let still_present_in_slot = local_gap.iter().any(|inc| {
+            (!uses_synthetic_id(msg) && !uses_synthetic_id(inc) && inc.id == msg.id)
+                || content_key(inc) == msg_content
+                || (msg.msg_type != MessageType::Text && inc.msg_type == msg.msg_type)
+        });
+        if still_present_in_slot {
+            continue;
+        }
         // Only flag if both came from the same collector source OR an explicit unsent notice exists,
         // and no non-matched message of the same (minute, sender, msg_type) sits in that incoming span.
         let msg_minute = minute_key(msg);

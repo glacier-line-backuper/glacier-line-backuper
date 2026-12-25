@@ -242,3 +242,30 @@ fn capture_without_anchor_keeps_new_messages_of_the_last_minute() {
     assert_eq!(texts(&res.to_append), vec!["same minute", "later"]);
     assert_eq!(res.appended_from, vec![2, 3]);
 }
+
+#[test]
+fn sender_alias_or_fiber_timestamp_upgrade_is_not_false_unsent() {
+    let existing = vec![
+        mk_dom_msg(1, "2026-12-24T16:46:00+08:00", "劉啟祥", "矽谷戰神回台了"),
+        // Stored earlier with DOM-inherited 16:46 instead of true Fiber 17:18:
+        mk_dom_msg(2, "2026-12-24T16:46:00+08:00", "CT Yeh", "都是token燒出來的"),
+        mk_dom_msg(3, "2026-12-24T17:18:00+08:00", "CT Yeh", "居然看到野生吉姆"),
+        // Stored earlier under fallback self label "本人":
+        mk_dom_msg(4, "2026-12-24T17:20:00+08:00", "本人", "麥當勞環中餐廳"),
+        mk_dom_msg(5, "2026-12-24T17:23:00+08:00", "Jing-yao", "之前是說新創"),
+    ];
+    let incoming = vec![
+        mk_dom_msg(1, "2026-12-24T16:46:12+08:00", "劉啟祥", "矽谷戰神回台了"),
+        mk_dom_msg(2, "2026-12-24T17:18:03+08:00", "CT Yeh", "都是token燒出來的"),
+        mk_dom_msg(3, "2026-12-24T17:18:45+08:00", "CT Yeh", "居然看到野生吉姆"),
+        mk_dom_msg(4, "2026-12-24T17:20:10+08:00", "陳小華", "麥當勞環中餐廳"),
+        mk_dom_msg(5, "2026-12-24T17:23:05+08:00", "Jing-yao", "之前是說新創"),
+    ];
+    let res = align_and_dedup(&existing, incoming);
+    assert!(
+        res.newly_unsent_seqs.is_empty(),
+        "upgraded timestamp/self-name must not flag unsent: {:?}",
+        res.newly_unsent_seqs
+    );
+    assert!(res.to_append.is_empty());
+}

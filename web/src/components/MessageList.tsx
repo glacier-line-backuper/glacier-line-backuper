@@ -27,6 +27,11 @@ export const MessageList = memo(function MessageList({
   const rows: ReactNode[] = [];
   let prev: MessageRecord | null = null;
 
+  const checkSelf = (name: string) => {
+    const trimmed = name.trim();
+    return self !== '' && (trimmed === self || trimmed === '本人');
+  };
+
   for (const m of messages) {
     const date = m.timestamp.slice(0, 10);
     if (date !== prev?.timestamp.slice(0, 10)) {
@@ -36,10 +41,12 @@ export const MessageList = memo(function MessageList({
         </div>
       );
     }
+    const isSelf = checkSelf(m.sender.display_name);
+    const prevIsSelf = prev ? checkSelf(prev.sender.display_name) : false;
     const isGrouped =
       prev !== null &&
       prev.type !== 'system' &&
-      prev.sender.display_name === m.sender.display_name &&
+      ((isSelf && prevIsSelf) || prev.sender.display_name === m.sender.display_name) &&
       prev.timestamp.slice(0, 16) === m.timestamp.slice(0, 16);
     prev = m;
 
@@ -53,7 +60,7 @@ export const MessageList = memo(function MessageList({
           key={m.seq}
           message={m}
           quote={quoteText(m, byId)}
-          isSelf={self !== '' && m.sender.display_name.trim() === self}
+          isSelf={isSelf}
           isGrouped={isGrouped}
           isHighlighted={m.seq === highlightSeq}
           onAttach={onAttach}

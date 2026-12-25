@@ -194,6 +194,7 @@ impl CollectorManager {
 
         let mut st = self.write_state();
         st.phase = CollectorPhase::LoggedIn;
+        st.logged_in_since.get_or_insert_with(|| Local::now().fixed_offset());
         st.qr_data_url = None;
         st.pin_code = None;
         st.error_message = None;

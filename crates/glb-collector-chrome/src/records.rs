@@ -64,13 +64,30 @@ pub(crate) fn build_records(
     chat_id: &str,
     title: &str,
     self_name: &str,
-    items: Vec<ExtractedItem>,
+    mut items: Vec<ExtractedItem>,
 ) -> RoomRecords {
+    // In LINE's DOM, consecutive bubbles in the same minute only show the time label on the
+    // *last* bubble of the sender's group. Back-propagate that trailing time label within the
+    // group so fallback DOM timestamps (when Fiber `created_time_ms` is absent) never inherit an
+    // older speaker's timestamp.
+    fill_grouped_dom_times(&mut items);
+
+    let has_named_peer = items.iter().any(|i| {
+        i.item_kind == "message"
+            && !i.is_self.unwrap_or(false)
+            && i.sender.as_deref().is_some_and(|s| !s.trim().is_empty())
+    });
+    let default_peer = if !has_named_peer && !title.trim().is_empty() {
+        title.trim().to_string()
+    } else {
+        "對方".to_string()
+    };
+
     let today = Local::now().date_naive();
     let mut cursor = Cursor {
         date: today,
         time: NaiveTime::MIN,
-        peer: "對方".to_string(),
+        peer: default_peer,
     };
     let mut members: BTreeMap<String, Sender> = BTreeMap::new();
     let mut messages: Vec<MessageRecord> = Vec::new();
@@ -89,7 +106,12 @@ pub(crate) fn build_records(
                 }
                 continue;
             }
-            "system" if item.text.as_deref().is_some_and(|t| !t.is_empty()) => {
+            "system"
+                if item
+                    .text
+                    .as_deref()
+                    .is_some_and(|t| !t.is_empty() && !is_ephemeral_unread_banner(t)) =>
+            {
                 system_record(&cursor, item, seq)
             }
             "message" => {
@@ -117,6 +139,51 @@ pub(crate) fn build_records(
         },
         messages,
         media,
+    }
+}
+
+fn is_ephemeral_unread_banner(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.eq_ignore_ascii_case("unread messages below")
+        || matches!(trimmed, "以下為未讀訊息" | "未讀訊息如下" | "ここから未読メッセージ")
+}
+
+fn non_blank_ref(s: &Option<String>) -> Option<&str> {
+    s.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn fill_grouped_dom_times(items: &mut [ExtractedItem]) {
+    for i in 0..items.len() {
+        if items[i].item_kind != "message"
+            || items[i].created_time_ms.is_some()
+            || non_blank_ref(&items[i].time_text).is_some()
+        {
+            continue;
+        }
+        let self_i = items[i].is_self.unwrap_or(false);
+        let mut found_time = None;
+        for next in &items[i + 1..] {
+            if next.item_kind == "date" {
+                break;
+            }
+            if next.item_kind != "message" {
+                continue;
+            }
+            if next.is_self.unwrap_or(false) != self_i {
+                break;
+            }
+            // An explicit sender header on a later non-self row starts a new speaker's group.
+            if !self_i && non_blank_ref(&next.sender).is_some() {
+                break;
+            }
+            if let Some(t) = non_blank_ref(&next.time_text) {
+                found_time = Some(t.to_string());
+                break;
+            }
+        }
+        if let Some(t) = found_time {
+            items[i].time_text = Some(t);
+        }
     }
 }
 
@@ -387,5 +454,44 @@ mod tests {
         assert_eq!(room.media[0].0, 1);
         assert_eq!(room.messages[2].id, "line_98765");
         assert_eq!(room.chat.members.len(), 2);
+    }
+
+    #[test]
+    fn backfills_trailing_group_time_and_skips_unread_divider_and_names_1on1_peer() {
+        let item = |kind: &str| ExtractedItem {
+            item_kind: kind.into(),
+            ..Default::default()
+        };
+        let items = vec![
+            ExtractedItem {
+                date_text: Some("2026.12.24".into()),
+                ..item("date")
+            },
+            ExtractedItem {
+                text: Some("Unread messages below".into()),
+                ..item("system")
+            },
+            // First bubble in 1:1/OA group omits both sender and trailing time label:
+            ExtractedItem {
+                text: Some("first in group".into()),
+                ..item("message")
+            },
+            ExtractedItem {
+                time_text: Some("17:18".into()),
+                text: Some("second in group".into()),
+                ..item("message")
+            },
+        ];
+        let room = build_records("c", "外交部領事事務局", "陳小華", items);
+        assert_eq!(room.messages.len(), 2);
+        assert_eq!(room.messages[0].sender.display_name, "外交部領事事務局");
+        assert_eq!(
+            room.messages[0].timestamp.format("%H:%M").to_string(),
+            "17:18"
+        );
+        assert_eq!(
+            room.messages[1].timestamp.format("%H:%M").to_string(),
+            "17:18"
+        );
     }
 }

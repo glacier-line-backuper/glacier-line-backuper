@@ -15,7 +15,7 @@ pub(crate) fn minute_key(msg: &MessageRecord) -> i64 {
 /// Content of a message with per-source formatting removed (`圖片` = `[Photo]`,
 /// `a.pdf (12 KB)` = `a.pdf`). The message type itself is ignored for ordinary text, because
 /// attaching a file may upgrade a `Text` message to `Image` or `File`.
-fn content_key(msg: &MessageRecord) -> String {
+pub(crate) fn content_key(msg: &MessageRecord) -> String {
     let text = msg.text.as_deref().unwrap_or("").replace("\r\n", "\n");
     let text = text.trim();
     if msg.msg_type == MessageType::System {

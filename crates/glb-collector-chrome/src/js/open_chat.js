@@ -4,7 +4,26 @@ async (S, target) => {
     const previous_header = header ? header.innerText.trim() : null;
     const result = (found) => ({ found, previous_header });
 
-    const scroller = document.querySelector(S.chatlist_scroll);
+    function findChatScroller() {
+        const firstItem = document.querySelector(S.chatlist_item);
+        for (let el = firstItem && firstItem.parentElement; el && el !== document.body; el = el.parentElement) {
+            if (el.scrollHeight > el.clientHeight + 4 && /(auto|scroll|overlay)/.test(getComputedStyle(el).overflowY)) {
+                return el;
+            }
+        }
+        const candidates = [
+            ...document.querySelectorAll('[class*="chatlist-module__chatlist_wrap__"]'),
+            ...document.querySelectorAll(S.chatlist_scroll),
+        ];
+        for (const root of candidates) {
+            for (const el of [root, ...root.querySelectorAll('*')]) {
+                if (el.scrollHeight > el.clientHeight + 4 && /(auto|scroll|overlay)/.test(getComputedStyle(el).overflowY)) {
+                    return el;
+                }
+            }
+        }
+        return document.querySelector(S.chatlist_scroll);
+    }
 
     function tryClickVisible() {
         const items = Array.from(document.querySelectorAll(S.chatlist_item));
@@ -20,15 +39,18 @@ async (S, target) => {
     }
 
     if (tryClickVisible()) return result(true);
+    const scroller = findChatScroller();
     if (!scroller) return result(false);
 
     scroller.scrollTop = 0;
-    await new Promise((r) => setTimeout(r, 120));
+    scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 140));
     if (tryClickVisible()) return result(true);
 
     for (let step = 0; step < 200; step++) {
         const prevTop = scroller.scrollTop;
-        scroller.scrollTop = prevTop + Math.max(360, scroller.clientHeight * 0.85);
+        scroller.scrollTop = prevTop + Math.max(320, scroller.clientHeight * 0.8);
+        scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
         await new Promise((r) => setTimeout(r, 180));
         if (tryClickVisible()) return result(true);
         if (scroller.scrollTop === prevTop) break;

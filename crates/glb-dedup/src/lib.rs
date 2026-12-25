@@ -92,7 +92,7 @@ fn fingerprints(messages: &[MessageRecord]) -> Vec<Fingerprint> {
 
 /// IDs starting with `msg_` are generated locally (TXT import or DOM capture without a server ID)
 /// and therefore say nothing about message identity across collections.
-fn uses_synthetic_id(msg: &MessageRecord) -> bool {
+pub(crate) fn uses_synthetic_id(msg: &MessageRecord) -> bool {
     msg.source == MessageSource::TxtImport || msg.id.starts_with("msg_")
 }
 

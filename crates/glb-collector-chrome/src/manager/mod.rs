@@ -45,6 +45,7 @@ struct ChatListSnapshot {
 
 struct SharedState {
     phase: CollectorPhase,
+    logged_in_since: Option<DateTime<FixedOffset>>,
     qr_data_url: Option<String>,
     pin_code: Option<String>,
     account_name: Option<String>,
@@ -118,6 +119,7 @@ impl CollectorManager {
                 } else {
                     CollectorPhase::Stopped
                 },
+                logged_in_since: None,
                 qr_data_url: None,
                 pin_code: None,
                 account_name: None,
@@ -195,14 +197,22 @@ impl CollectorManager {
         }
 
         let st = self.read_state();
+        let has_chat_selection =
+            st.config.select_all_chats || !st.config.selected_chat_titles.is_empty();
+        let baseline = st
+            .last_sync
+            .as_ref()
+            .map(|s| s.finished_at)
+            .or_else(|| has_chat_selection.then_some(st.logged_in_since).flatten());
         st.phase == CollectorPhase::LoggedIn
             && st.config.schedule_enabled
+            && has_chat_selection
             && st.config.paused_until.is_none_or(|until| until <= now)
             && ScheduleInput {
                 now,
                 interval_minutes: st.config.interval_minutes,
                 jitter_percent,
-                last_success: st.last_sync.as_ref().map(|s| s.finished_at),
+                last_success: baseline,
                 last_failure: st.last_failure,
                 woke_from_sleep,
             }
@@ -329,6 +339,7 @@ impl CollectorManager {
         {
             let mut st = self.write_state();
             st.phase = CollectorPhase::Stopped;
+            st.logged_in_since = None;
             st.qr_data_url = None;
             st.pin_code = None;
             st.account_name = None;

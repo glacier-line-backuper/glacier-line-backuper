@@ -137,11 +137,19 @@ impl LinePage {
         with_media: bool,
     ) -> Result<ExtractedRoom> {
         let budget = if with_media { MEDIA_BUDGET } else { 0 };
-        self.call(
-            include_str!("js/extract_room.js"),
-            &[json!(fallback_title), json!(budget)],
-        )
-        .await
+        for attempt in 0..5 {
+            let room: ExtractedRoom = self
+                .call(
+                    include_str!("js/extract_room.js"),
+                    &[json!(fallback_title), json!(budget)],
+                )
+                .await?;
+            if attempt == 4 || room.items.iter().any(|i| i.item_kind == "message") {
+                return Ok(room);
+            }
+            sleep(Duration::from_millis(400)).await;
+        }
+        unreachable!()
     }
 
     /// Scroll toward older messages so that LINE loads the previous page.

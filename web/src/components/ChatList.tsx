@@ -60,11 +60,19 @@ export function ChatList({ chats, selectedChatId, onSelect }: ChatListProps) {
                         return (
                           <div
                             key={c.chat_id}
+                            role="button"
+                            tabIndex={0}
                             className={`chat-item ${
                               selectedChatId === c.chat_id ? 'selected' : ''
                             }`}
                             onClick={() => {
                               onSelect(c.chat_id);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                onSelect(c.chat_id);
+                              }
                             }}
                           >
                             <div className="chat-item-top">
