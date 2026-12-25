@@ -198,6 +198,9 @@ export function App() {
       return res.status;
     });
   };
+  const handleDismissHistoryGap = (chatId: string, afterTimestamp: string) => {
+    void collectorCtl.runAction(() => api.dismissHistoryGap(chatId, afterTimestamp));
+  };
   const importWidget = <ImportWidget onImported={handleImported} />;
   return (
     <AppContext.Provider value={appContext}>
@@ -220,6 +223,7 @@ export function App() {
             <AutoBackupPage
               collectorCtl={collectorCtl}
               onRetryGap={handleRetryHistoryGap}
+              onDismissGap={handleDismissHistoryGap}
               onOpenImport={() => setTab('import')}
             />
           )}
@@ -231,6 +235,7 @@ export function App() {
               historyGaps={collector?.history_gaps ?? []}
               canRetryGap={collector?.phase === 'logged_in'}
               onRetryGap={handleRetryHistoryGap}
+              onDismissGap={handleDismissHistoryGap}
               onOpenImport={() => setTab('import')}
               refreshKey={lastSyncAt}
               selfNames={selfNames}

@@ -123,18 +123,20 @@ pub(crate) async fn import_txt(
     let parsed = blocking(move || parse_import(&store, req))
         .await
         .map_err(ApiError::into_bad_request)?;
-    let span = parsed
-        .messages
-        .first()
-        .zip(parsed.messages.last())
-        .map(|(first, last)| (first.timestamp, last.timestamp));
     let collector = std::sync::Arc::clone(&state.collector);
-    let result = state
-        .with_store(move |store| store.ingest_chat_messages(parsed.chat, parsed.messages))
+    let imported_for_verify = parsed.messages.clone();
+    let (existing_before, result) = state
+        .with_store(move |store| {
+            let existing = store.read_messages_jsonl_on_disk(&parsed.chat.chat_id)?;
+            let res = store.ingest_chat_messages(parsed.chat, parsed.messages)?;
+            Ok((existing, res))
+        })
         .await?;
-    if let Some((earliest, latest)) = span {
-        collector.resolve_history_gaps_covered_by(&result.chat_id, earliest, latest);
-    }
+    collector.resolve_history_gaps_verified(
+        &result.chat_id,
+        &existing_before,
+        &imported_for_verify,
+    );
     Ok(Json(result))
 }
 

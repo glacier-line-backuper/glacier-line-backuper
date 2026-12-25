@@ -40,6 +40,7 @@ interface ChatsPageProps {
   historyGaps: HistoryGap[];
   canRetryGap: boolean;
   onRetryGap: (chatId: string) => void;
+  onDismissGap: (chatId: string, afterTimestamp: string) => void;
   onOpenImport: () => void;
   /** Changes when a backup has finished. */
   refreshKey: string | null;
@@ -53,6 +54,7 @@ export function ChatsPage({
   historyGaps,
   canRetryGap,
   onRetryGap,
+  onDismissGap,
   onOpenImport,
   refreshKey,
   selfNames,
@@ -63,7 +65,7 @@ export function ChatsPage({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pendingScroll = useRef<PendingScroll | null>(null);
   const attachInputRef = useRef<HTMLInputElement | null>(null);
-  const attachTargetSeq = useRef<number | undefined>(undefined);
+  const attachTargetId = useRef<string | undefined>(undefined);
   const loadingMore = useRef(false);
 
   useEffect(() => {
@@ -159,12 +161,12 @@ export function ChatsPage({
     });
   };
 
-  /** Ask for files; without `seq` the server finds the matching message for each of them. */
-  const pickAttachments = useCallback((seq?: number) => {
+  /** Ask for files; without `messageId` the server finds the matching message for each of them. */
+  const pickAttachments = useCallback((messageId?: string) => {
     const input = attachInputRef.current;
     if (!input) return;
-    attachTargetSeq.current = seq;
-    input.multiple = seq === undefined;
+    attachTargetId.current = messageId;
+    input.multiple = messageId === undefined;
     input.value = '';
     input.click();
   }, []);
@@ -173,15 +175,16 @@ export function ChatsPage({
     run(async () => {
       if (!conversation) return;
       const chatId = conversation.info.chat_id;
+      const targetId = attachTargetId.current;
       const failures: string[] = [];
       for (const file of files) {
         try {
-          const updated = await api.attachMedia(chatId, file, attachTargetSeq.current);
+          const updated = await api.attachMedia(chatId, file, targetId);
           setConversation((prev) =>
             prev?.info.chat_id === chatId
               ? {
                   ...prev,
-                  messages: prev.messages.map((m) => (m.seq === updated.seq ? updated : m)),
+                  messages: prev.messages.map((m) => (m.id === updated.id ? updated : m)),
                 }
               : prev
           );
@@ -237,8 +240,19 @@ export function ChatsPage({
                 <span>
                   {t.historyGapTitle}：{formatTimestamp(g.after_timestamp)} →{' '}
                   {formatTimestamp(g.before_timestamp)}
+                  {g.unverified_overlap ? t.historyGapUnverifiedTag : ''}
                 </span>
                 <span style={{ display: 'flex', gap: 6 }}>
+                  {g.unverified_overlap && (
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: '3px 8px', fontSize: 12 }}
+                      onClick={() => onDismissGap(g.chat_id, g.after_timestamp)}
+                    >
+                      {t.historyGapDismissBtn}
+                    </button>
+                  )}
                   {canRetryGap && (
                     <button
                       type="button"

@@ -197,6 +197,10 @@ fn protected_routes(state: &AppState) -> Router<AppState> {
             "/collector/history-gaps/retry",
             post(collector::retry_history_gap),
         )
+        .route(
+            "/collector/history-gaps/dismiss",
+            post(collector::dismiss_history_gap),
+        )
         .route("/collector/rules", get(collector::rules))
         .route("/collector/rules/update", post(collector::update_rules))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))

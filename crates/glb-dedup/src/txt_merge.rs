@@ -4,9 +4,12 @@
 //! periods during which the collector was logged out, so its messages may belong anywhere.
 
 use crate::anchor::{detect_unsent_in_anchor, tail_window};
-use crate::fingerprint::{OccurrenceMatch, minute_key};
-use crate::{DedupOutcome, fingerprints, next_seq};
+use crate::fingerprint::{OccurrenceMatch, content_key, minute_key};
+use crate::{DedupOutcome, fingerprints, next_seq, uses_synthetic_id};
+use chrono::{DateTime, FixedOffset};
 use glb_model::MessageRecord;
+
+const GAP_ANCHOR_WINDOW: usize = 15;
 
 pub(crate) fn merge_txt(existing: &[MessageRecord], incoming: Vec<MessageRecord>) -> DedupOutcome {
     let newly_unsent_seqs = detect_unsent(existing, &incoming);
@@ -96,4 +99,130 @@ fn detect_unsent(existing: &[MessageRecord], incoming: &[MessageRecord]) -> Vec<
         .unwrap_or(incoming.len());
     let recent = &incoming[from..];
     detect_unsent_in_anchor(tail, &fingerprints(tail), recent, &fingerprints(recent))
+}
+
+/// Check whether `incoming` genuinely bridges a `HistoryGap` `(after_ts .. before_ts)` against
+/// `existing_before_merge` by requiring:
+/// 1. Trusted overlap across the shared time range (rejecting unrelated chats or timezone mismatches).
+/// 2. An actual content or authoritative-ID anchor match (`in_left`) in the pre-gap stored tail.
+/// 3. Whenever post-gap stored messages exist, an actual content or authoritative-ID anchor match
+///    (`in_right`) in the post-gap stored head with `in_left < in_right` in `incoming` (or, if no
+///    post-gap messages were stored yet, `incoming` continuing past `before_ts` after `in_left`).
+pub(crate) fn is_gap_bridged(
+    existing: &[MessageRecord],
+    incoming: &[MessageRecord],
+    after_ts: DateTime<FixedOffset>,
+    before_ts: DateTime<FixedOffset>,
+) -> bool {
+    if existing.is_empty() || incoming.is_empty() {
+        return false;
+    }
+
+    let matches = OccurrenceMatch::new(existing, incoming);
+    if !overlap_is_trusted_with_equiv(existing, incoming, &matches) {
+        return false;
+    }
+
+    let after_min = after_ts.timestamp().div_euclid(60);
+    let before_min = before_ts.timestamp().div_euclid(60);
+
+    let pre_end = existing
+        .iter()
+        .rposition(|m| m.timestamp <= after_ts)
+        .or_else(|| existing.iter().rposition(|m| minute_key(m) <= after_min));
+    let Some(last_pre_idx) = pre_end else {
+        return false;
+    };
+    let pre_start = (last_pre_idx + 1).saturating_sub(GAP_ANCHOR_WINDOW);
+    let pre_slice = &existing[pre_start..=last_pre_idx];
+
+    let Some(in_left) = earliest_anchor_match(pre_slice, pre_start, incoming, &matches) else {
+        return false;
+    };
+
+    let post_all = &existing[last_pre_idx + 1..];
+    if post_all.is_empty() {
+        return incoming[in_left..]
+            .iter()
+            .any(|m| minute_key(m) >= before_min);
+    }
+
+    let post_offset = if before_min > after_min {
+        post_all
+            .iter()
+            .position(|m| minute_key(m) >= before_min)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let post_start_idx = last_pre_idx + 1 + post_offset;
+    let post_end_idx = (post_start_idx + GAP_ANCHOR_WINDOW).min(existing.len());
+    let post_slice = &existing[post_start_idx..post_end_idx];
+
+    latest_anchor_match(post_slice, post_start_idx, incoming, &matches)
+        .is_some_and(|in_right| in_left < in_right)
+}
+
+fn overlap_is_trusted_with_equiv(
+    existing: &[MessageRecord],
+    incoming: &[MessageRecord],
+    matches: &OccurrenceMatch,
+) -> bool {
+    if overlap_is_trusted(existing, incoming, matches) {
+        return true;
+    }
+    let from = incoming.iter().map(minute_key).min().unwrap_or(i64::MAX);
+    let to = incoming.iter().map(minute_key).max().unwrap_or(i64::MIN);
+    let (mut in_range, mut matched) = (0usize, 0usize);
+    for (idx, ex) in existing.iter().enumerate() {
+        let m = minute_key(ex);
+        if (from..=to).contains(&m) {
+            in_range += 1;
+            let hit = matches.is_existing_matched(idx)
+                || incoming
+                    .iter()
+                    .any(|inc| same_message_anchor(ex, inc));
+            matched += usize::from(hit);
+        }
+    }
+    matched * 2 >= in_range
+}
+
+fn same_message_anchor(a: &MessageRecord, b: &MessageRecord) -> bool {
+    if !uses_synthetic_id(a) && !uses_synthetic_id(b) && a.id == b.id {
+        return true;
+    }
+    minute_key(a) == minute_key(b) && content_key(a) == content_key(b)
+}
+
+fn earliest_anchor_match(
+    ex_window: &[MessageRecord],
+    ex_base_idx: usize,
+    incoming: &[MessageRecord],
+    matches: &OccurrenceMatch,
+) -> Option<usize> {
+    (0..incoming.len()).find(|&inc_idx| {
+        matches
+            .existing_for(inc_idx)
+            .is_some_and(|ex_idx| (ex_base_idx..ex_base_idx + ex_window.len()).contains(&ex_idx))
+            || ex_window
+                .iter()
+                .any(|ex| same_message_anchor(ex, &incoming[inc_idx]))
+    })
+}
+
+fn latest_anchor_match(
+    ex_window: &[MessageRecord],
+    ex_base_idx: usize,
+    incoming: &[MessageRecord],
+    matches: &OccurrenceMatch,
+) -> Option<usize> {
+    (0..incoming.len()).rev().find(|&inc_idx| {
+        matches
+            .existing_for(inc_idx)
+            .is_some_and(|ex_idx| (ex_base_idx..ex_base_idx + ex_window.len()).contains(&ex_idx))
+            || ex_window
+                .iter()
+                .any(|ex| same_message_anchor(ex, &incoming[inc_idx]))
+    })
 }

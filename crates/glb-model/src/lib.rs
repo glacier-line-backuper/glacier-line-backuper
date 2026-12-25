@@ -320,8 +320,8 @@ pub struct BackupGap {
     pub resumed_at: Option<DateTime<FixedOffset>>,
 }
 
-/// Unanchored history interval inside a specific chat when a live DOM capture could not scroll far
-/// enough back to overlap with previously stored messages.
+/// Unanchored or unverified history interval inside a specific chat when a live DOM capture
+/// could not confirm a content-anchor overlap with previously stored messages.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryGap {
     pub chat_id: String,
@@ -331,6 +331,10 @@ pub struct HistoryGap {
     pub after_timestamp: DateTime<FixedOffset>,
     /// Timestamp of the earliest message captured *after* the unanchored gap.
     pub before_timestamp: DateTime<FixedOffset>,
+    /// `true` when the capture's timestamps reached `<= after_timestamp`, yet no content/ID anchor
+    /// matched stored history (kept in pending-confirmation state until verified or dismissed).
+    #[serde(default)]
+    pub unverified_overlap: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

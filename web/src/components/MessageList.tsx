@@ -13,7 +13,7 @@ interface MessageListProps {
   messages: MessageRecord[];
   highlightSeq?: number;
   selfName: string;
-  onAttach: (seq: number) => void;
+  onAttach: (messageId: string) => void;
 }
 
 export const MessageList = memo(function MessageList({
@@ -86,7 +86,7 @@ interface MessageRowProps {
   isSelf: boolean;
   isGrouped: boolean;
   isHighlighted: boolean;
-  onAttach: (seq: number) => void;
+  onAttach: (messageId: string) => void;
 }
 
 function MessageRow({
@@ -132,7 +132,7 @@ function MessageRow({
                     type="button"
                     className="btn btn-sm"
                     style={{ marginLeft: 8 }}
-                    onClick={() => onAttach(m.seq)}
+                    onClick={() => onAttach(m.id)}
                   >
                     {t.attachOriginal}
                   </button>

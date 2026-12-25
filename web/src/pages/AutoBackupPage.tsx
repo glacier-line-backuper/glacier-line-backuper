@@ -9,10 +9,12 @@ import { formatTimestamp } from '../lib/format';
 export function AutoBackupPage({
   collectorCtl,
   onRetryGap,
+  onDismissGap,
   onOpenImport,
 }: {
   collectorCtl: CollectorController;
   onRetryGap: (chatId: string) => void;
+  onDismissGap: (chatId: string, afterTimestamp: string) => void;
   onOpenImport: () => void;
 }) {
   const { t, openChat } = useApp();
@@ -105,9 +107,19 @@ export function AutoBackupPage({
                   </button>
                   <span style={{ color: 'var(--text-muted)', marginLeft: 8 }}>
                     {formatTimestamp(g.after_timestamp)} → {formatTimestamp(g.before_timestamp)}
+                    {g.unverified_overlap ? t.historyGapUnverifiedTag : ''}
                   </span>
                 </div>
                 <div style={{ display: 'flex', gap: 6 }}>
+                  {g.unverified_overlap && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => onDismissGap(g.chat_id, g.after_timestamp)}
+                    >
+                      {t.historyGapDismissBtn}
+                    </button>
+                  )}
                   {connected && (
                     <button
                       type="button"

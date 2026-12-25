@@ -163,3 +163,23 @@ pub(crate) async fn retry_history_gap(
         status: state.collector.status(),
     }))
 }
+
+#[derive(Deserialize)]
+pub(crate) struct DismissHistoryGapRequest {
+    chat_id: String,
+    after_timestamp: Option<chrono::DateTime<chrono::FixedOffset>>,
+}
+
+pub(crate) async fn dismiss_history_gap(
+    State(state): State<AppState>,
+    Json(req): Json<DismissHistoryGapRequest>,
+) -> Result<Json<CollectorStatus>, ApiError> {
+    let chat_id = req.chat_id.trim();
+    if chat_id.is_empty() {
+        return Err(ApiError::bad_request("缺少 chat_id"));
+    }
+    state
+        .collector
+        .dismiss_history_gap(chat_id, req.after_timestamp);
+    Ok(Json(state.collector.status()))
+}

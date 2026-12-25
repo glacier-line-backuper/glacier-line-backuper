@@ -174,6 +174,7 @@ export interface HistoryGap {
   detected_at: string;
   after_timestamp: string;
   before_timestamp: string;
+  unverified_overlap?: boolean;
 }
 
 export interface RetryHistoryGapResponse {
@@ -363,7 +364,7 @@ export const api = {
         chat_title: chatTitle || undefined,
       }),
     }),
-  attachMedia: async (chatId: string, file: File, targetSeq?: number) => {
+  attachMedia: async (chatId: string, file: File, targetId?: string) => {
     const buf = await file.arrayBuffer();
     const data_base64 = arrayBufferToBase64(buf);
     return apiFetch<MessageRecord>(
@@ -371,7 +372,7 @@ export const api = {
       {
         method: 'POST',
         body: JSON.stringify({
-          target_seq: targetSeq,
+          target_id: targetId,
           filename: file.name,
           mime: file.type || undefined,
           data_base64,
@@ -488,6 +489,11 @@ export const api = {
     apiFetch<RetryHistoryGapResponse>('/api/collector/history-gaps/retry', {
       method: 'POST',
       body: JSON.stringify({ chat_id }),
+    }),
+  dismissHistoryGap: (chat_id: string, after_timestamp?: string) =>
+    apiFetch<CollectorStatus>('/api/collector/history-gaps/dismiss', {
+      method: 'POST',
+      body: JSON.stringify({ chat_id, after_timestamp }),
     }),
   checkAuthRequired: () =>
     apiFetch<{ required: boolean }>('/api/auth/required'),

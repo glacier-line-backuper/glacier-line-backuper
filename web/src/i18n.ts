@@ -50,6 +50,8 @@ const zhTW = {
     '部分聊天室新訊息較多，自動向上捲動後仍未接回既有備份歷史。您可重試深度向上捲動，或從手機版 LINE 匯出 .txt 回補缺口：',
   historyGapRetryBtn: '重試深度回溯',
   historyGapImportBtn: '匯入 TXT 回補',
+  historyGapUnverifiedTag: '（待確認：時間重疊但未匹配既有訊息錨點）',
+  historyGapDismissBtn: '標記已確認',
   historyGapBridgedMsg: '已成功銜接歷史缺口並補回訊息數：',
   historyGapStillOpenMsg: 'LINE 擴充功能可載入的歷史範圍有限，建議從手機版 LINE 匯出 .txt 完整回補（已補回訊息數：',
   integrityTitle: '備份完整性健康檢查（SHA-256 校驗）',
@@ -227,6 +229,8 @@ const en: MessageDict = {
     'Auto-scroll did not reach your previously stored history in the chats below. Retry a deeper scroll or export .txt from mobile LINE to backfill:',
   historyGapRetryBtn: 'Retry Deep Scroll',
   historyGapImportBtn: 'Import TXT Backfill',
+  historyGapUnverifiedTag: ' (Pending confirmation: timestamps overlapped without content anchor match)',
+  historyGapDismissBtn: 'Confirm OK',
   historyGapBridgedMsg: 'Bridged history gap! Older messages backfilled: ',
   historyGapStillOpenMsg:
     'LINE extension history window did not reach far enough back; please export .txt from mobile LINE (backfilled so far: ',

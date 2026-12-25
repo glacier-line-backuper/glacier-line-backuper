@@ -266,22 +266,36 @@ async fn zip_export_streams_with_its_unicode_filename() {
 #[tokio::test]
 async fn txt_import_automatically_resolves_covered_history_gaps() {
     let app = TestApp::new(Some(TOKEN), None);
-    let chat_id = app.import("2026.12.20 星期日\n10:00 王小明 第一則\n").await;
+    // Store both pre-gap (12/20 10:00) and post-gap (12/24 10:30) messages, with an unanchored gap in between:
+    let chat_id = app
+        .import("2026.12.20 星期日\n10:00 王小明 第一則\n2026.12.24 星期四\n10:30 王小明 接回最新\n")
+        .await;
 
     let t1 = chrono::DateTime::parse_from_rfc3339("2026-12-20T10:00:35+08:00").unwrap();
     let t2 = chrono::DateTime::parse_from_rfc3339("2026-12-24T10:30:18+08:00").unwrap();
     assert!(app.collector.record_history_gap(HistoryGap {
         chat_id: chat_id.clone(),
-        chat_title: "專案".into(),
+        chat_title: "專案群組".into(),
         detected_at: t2,
         after_timestamp: t1,
         before_timestamp: t2,
+        unverified_overlap: false,
     }));
 
     let status: CollectorStatus = parse(app.get("/api/collector/status").await).await;
     assert_eq!(status.history_gaps.len(), 1);
 
-    // Importing a .txt export spanning 2026.12.20 10:00 .. 2026.12.24 10:30 bridges the gap:
+    // 1) A TXT spanning 12/19 .. 12/25 WITHOUT matching the stored boundary anchors must NOT clear the gap:
+    app.import("2026.12.19 星期六\n09:00 路人 無關更早\n2026.12.25 星期五\n18:00 路人 無關更晚\n")
+        .await;
+    let status_mid: CollectorStatus = parse(app.get("/api/collector/status").await).await;
+    assert_eq!(
+        status_mid.history_gaps.len(),
+        1,
+        "timestamp span alone without anchor match must not clear HistoryGap"
+    );
+
+    // 2) A TXT matching BOTH boundary anchors (10:00 第一則 & 10:30 接回最新) bridges and clears the gap:
     app.import(
         "2026.12.20 星期日\n10:00 王小明 第一則\n2026.12.22 星期二\n12:00 王小明 補回中間缺口\n2026.12.24 星期四\n10:30 王小明 接回最新\n",
     )

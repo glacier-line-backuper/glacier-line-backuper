@@ -297,3 +297,63 @@ fn deduplicates_duplicate_authoritative_bot_ids_within_same_batch() {
     assert_eq!(second.appended_from, vec![1]);
     assert_eq!(second.duplicate_count, 3);
 }
+
+#[test]
+fn gap_bridge_requires_both_boundary_anchors_not_just_time_span() {
+    use crate::{has_anchor_overlap, is_gap_bridged_by_slice};
+
+    let pre = mk_dom_msg(1, "2026-12-20T10:00:35+08:00", "Alice", "pre-gap anchor");
+    let post = mk_dom_msg(2, "2026-12-24T14:30:18+08:00", "Bob", "post-gap anchor");
+    let existing = vec![pre.clone(), post.clone()];
+
+    // Empty incoming capture never overlaps non-empty history:
+    assert!(!has_anchor_overlap(&existing, &[]));
+    // Earlier timestamp WITHOUT matching content or server-ID anchor must NOT count as anchor overlap:
+    let unanchored_early = vec![mk_dom_msg(
+        99,
+        "2026-12-20T10:00:00+08:00",
+        "Bob",
+        "completely different message in same minute",
+    )];
+    assert!(!has_anchor_overlap(
+        std::slice::from_ref(&pre),
+        &unanchored_early
+    ));
+
+    // 1) Imported TXT covering 12-19 .. 12-25 from wrong chat / missing anchors -> NOT bridged!
+    let wrong_span = vec![
+        mk_txt_msg(1, "2026-12-19T09:00:00+08:00", "Mallory", "unrelated early"),
+        mk_txt_msg(2, "2026-12-25T18:00:00+08:00", "Mallory", "unrelated late"),
+    ];
+    assert!(!is_gap_bridged_by_slice(
+        &existing,
+        &wrong_span,
+        pre.timestamp,
+        post.timestamp
+    ));
+
+    // 2) Truncated TXT matching pre-gap anchor only (missing post-gap anchor) -> NOT bridged!
+    let half_bridge = vec![
+        mk_txt_msg(1, "2026-12-20T10:00:00+08:00", "Alice", "pre-gap anchor"),
+        mk_txt_msg(2, "2026-12-22T12:00:00+08:00", "Alice", "middle"),
+    ];
+    assert!(!is_gap_bridged_by_slice(
+        &existing,
+        &half_bridge,
+        pre.timestamp,
+        post.timestamp
+    ));
+
+    // 3) Genuine TXT matching BOTH pre-gap and post-gap anchors -> bridged!
+    let full_bridge = vec![
+        mk_txt_msg(1, "2026-12-20T10:00:00+08:00", "Alice", "pre-gap anchor"),
+        mk_txt_msg(2, "2026-12-22T12:00:00+08:00", "Alice", "recovered middle"),
+        mk_txt_msg(3, "2026-12-24T14:30:00+08:00", "Bob", "post-gap anchor"),
+    ];
+    assert!(is_gap_bridged_by_slice(
+        &existing,
+        &full_bridge,
+        pre.timestamp,
+        post.timestamp
+    ));
+}

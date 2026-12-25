@@ -16,6 +16,7 @@ mod fingerprint;
 mod txt_merge;
 
 use anchor::{detect_unsent_in_anchor, find_anchor_cut, tail_window};
+use chrono::{DateTime, FixedOffset};
 use fingerprint::{Fingerprint, OccurrenceMatch, fingerprint, minute_key};
 use glb_model::{MessageRecord, MessageSource, MessageType};
 use std::collections::HashSet;
@@ -81,15 +82,49 @@ pub fn is_unsent_system_notice(msg: &MessageRecord) -> bool {
         || text.contains("ยกเลิกการส่งข้อความ")
 }
 
-/// Check whether `incoming` contains a valid anchor overlap with the tail of `existing`.
-/// Used by Collector A to decide whether to scroll upward inside a chat room to load older history.
+/// Check whether `incoming` contains a verified content or authoritative-ID anchor overlap with
+/// the tail of `existing`. Used by Collector A to decide whether upward scrolling connected back
+/// to stored history.
 pub fn has_anchor_overlap(existing: &[MessageRecord], incoming: &[MessageRecord]) -> bool {
-    if existing.is_empty() || incoming.is_empty() {
+    if existing.is_empty() {
         return true;
     }
-    let tail_fps = fingerprints(tail_window(existing));
+    if incoming.is_empty() {
+        return false;
+    }
+    let tail = tail_window(existing);
+    let tail_auth_ids: HashSet<&str> = tail
+        .iter()
+        .filter(|m| !uses_synthetic_id(m))
+        .map(|m| m.id.as_str())
+        .collect();
+    if !tail_auth_ids.is_empty()
+        && incoming
+            .iter()
+            .any(|m| !uses_synthetic_id(m) && tail_auth_ids.contains(m.id.as_str()))
+    {
+        return true;
+    }
+    let tail_fps = fingerprints(tail);
     let has_unsent_notice = incoming.iter().any(is_unsent_system_notice);
     find_anchor_cut(&tail_fps, &fingerprints(incoming), has_unsent_notice).is_some()
+}
+
+/// Verify that `incoming` (from a `.txt` import or deep-scroll retry) genuinely bridges a
+/// `HistoryGap` `(after_timestamp .. before_timestamp)` by matching stored message anchors on
+/// both sides of the gap within a trusted overlap.
+pub fn is_gap_bridged_by_slice(
+    existing_before_merge: &[MessageRecord],
+    incoming: &[MessageRecord],
+    after_timestamp: DateTime<FixedOffset>,
+    before_timestamp: DateTime<FixedOffset>,
+) -> bool {
+    txt_merge::is_gap_bridged(
+        existing_before_merge,
+        incoming,
+        after_timestamp,
+        before_timestamp,
+    )
 }
 
 fn fingerprints(messages: &[MessageRecord]) -> Vec<Fingerprint> {

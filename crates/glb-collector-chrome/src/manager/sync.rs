@@ -307,25 +307,21 @@ impl CollectorManager {
     /// Returns `(bridged, backfilled_count)`.
     pub async fn retry_history_gap(&self, chat_id: &str) -> Result<(bool, usize)> {
         let _op = self.op_lock.lock().await;
-        let (target_title, earliest_gap_after, self_name, auto_media) = {
+        let (target_title, target_gaps, self_name, auto_media) = {
             let mut st = self.write_state();
             if st.phase != CollectorPhase::LoggedIn {
                 bail!("請先掃碼登入 LINE 才能執行歷史缺口深度回溯");
             }
-            let matching: Vec<&HistoryGap> = st
+            let matching: Vec<HistoryGap> = st
                 .history_gaps
                 .iter()
                 .filter(|g| g.chat_id == chat_id)
+                .cloned()
                 .collect();
             let Some(first_gap) = matching.first() else {
                 return Ok((true, 0));
             };
             let title = first_gap.chat_title.clone();
-            let earliest_after = matching
-                .iter()
-                .map(|g| g.after_timestamp)
-                .min()
-                .unwrap_or(first_gap.after_timestamp);
             let self_name = st
                 .config
                 .self_display_name
@@ -336,10 +332,15 @@ impl CollectorManager {
             st.phase = CollectorPhase::Syncing;
             st.error_message = None;
             st.current_sync_chat = Some(title.clone());
-            (title, earliest_after, self_name, auto_media)
+            (title, matching, self_name, auto_media)
         };
 
         let run = async {
+            let cid_for_history = chat_id.to_string();
+            let existing_before = self
+                .with_store(move |store| store.read_messages_jsonl_on_disk(&cid_for_history))
+                .await?;
+
             let mut guard = self.session.lock().await;
             let sess = self.ensure_session(&mut guard).await?;
             let page = self.open_logged_in_page(sess).await?;
@@ -358,13 +359,21 @@ impl CollectorManager {
                 build_records(&cid, title, &self_name, room.items)
             };
 
+            let all_bridged = |records: &RoomRecords| {
+                !records.messages.is_empty()
+                    && target_gaps.iter().all(|g| {
+                        glb_dedup::is_gap_bridged_by_slice(
+                            &existing_before,
+                            &records.messages,
+                            g.after_timestamp,
+                            g.before_timestamp,
+                        )
+                    })
+            };
+
             let mut records = to_records(page.extract_room(&target_title, auto_media).await?);
             for _ in 0..DEEP_RETRY_SCROLL_PAGES {
-                let bridged = records
-                    .messages
-                    .first()
-                    .is_some_and(|first| first.timestamp <= earliest_gap_after);
-                if bridged || !page.scroll_room_up().await? {
+                if all_bridged(&records) || !page.scroll_room_up().await? {
                     break;
                 }
                 sleep(Duration::from_millis(950)).await;
@@ -376,19 +385,26 @@ impl CollectorManager {
             }
             let _ = sess.park_idle().await;
 
-            let (Some(first), Some(last)) =
-                (records.messages.first(), records.messages.last())
-            else {
+            if records.messages.is_empty() {
                 return Ok((false, 0));
-            };
-            let (first_ts, last_ts) = (first.timestamp, last.timestamp);
+            }
             let RoomRecords { chat, messages, .. } = records;
+            let captured_for_verify = messages.clone();
             let outcome = self
                 .with_store(move |store| store.ingest_history_backfill(chat, messages))
                 .await?;
-            let removed = self.resolve_history_gaps_covered_by(chat_id, first_ts, last_ts);
-            let bridged = removed > 0 || first_ts <= earliest_gap_after;
-            Ok((bridged, outcome.result.backfilled_count))
+            let _ = self.resolve_history_gaps_verified(
+                chat_id,
+                &existing_before,
+                &captured_for_verify,
+            );
+            let remaining = self
+                .read_state()
+                .history_gaps
+                .iter()
+                .filter(|g| g.chat_id == chat_id)
+                .count();
+            Ok((remaining == 0, outcome.result.backfilled_count))
         }
         .await;
 
@@ -433,15 +449,15 @@ impl CollectorManager {
             return Ok((records, history, None));
         };
 
-        let connects = |records: &RoomRecords| {
-            records
-                .messages
-                .first()
-                .is_none_or(|first| first.timestamp <= newest_stored)
-                || glb_dedup::has_anchor_overlap(&history, &records.messages)
+        // Require an actual content or authoritative-ID anchor match (never timestamp comparison
+        // alone): minute-rounded DOM timestamps or clock skew could otherwise look `<= newest_stored`
+        // while messages in between were still uncaptured.
+        let has_verified_anchor = |records: &RoomRecords| {
+            !records.messages.is_empty()
+                && glb_dedup::has_anchor_overlap(&history, &records.messages)
         };
         for _ in 0..max_scroll_pages {
-            if connects(&records) || !page.scroll_room_up().await? {
+            if has_verified_anchor(&records) || !page.scroll_room_up().await? {
                 break;
             }
             sleep(Duration::from_millis(950)).await;
@@ -451,22 +467,24 @@ impl CollectorManager {
             }
             records = next;
         }
-        let gap = if !connects(&records) {
-            warn!(
-                "Capture of {} does not reach the stored history; recording unanchored HistoryGap",
-                records.chat.chat_id
-            );
+        let gap = if !records.messages.is_empty() && !has_verified_anchor(&records) {
             let before_timestamp = records
                 .messages
                 .first()
                 .map(|m| m.timestamp)
                 .unwrap_or_else(|| Local::now().fixed_offset());
+            let unverified_overlap = before_timestamp <= newest_stored;
+            warn!(
+                "Capture of {} did not match stored content anchor (unverified_overlap={unverified_overlap}); recording HistoryGap",
+                records.chat.chat_id
+            );
             Some(HistoryGap {
                 chat_id: records.chat.chat_id.clone(),
                 chat_title: records.chat.title.clone(),
                 detected_at: Local::now().fixed_offset(),
                 after_timestamp: newest_stored,
                 before_timestamp,
+                unverified_overlap,
             })
         } else {
             None

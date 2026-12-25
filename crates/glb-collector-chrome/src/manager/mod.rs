@@ -17,8 +17,8 @@ use crate::session::LineBrowserSession;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, FixedOffset, Local, Utc};
 use glb_model::{
-    BackupGap, CollectorConfig, CollectorPhase, CollectorStatus, HistoryGap, RemoteChatEntry,
-    SyncSummary,
+    BackupGap, CollectorConfig, CollectorPhase, CollectorStatus, HistoryGap, MessageRecord,
+    RemoteChatEntry, SyncSummary,
 };
 use glb_store::{BackupStore, atomic_write};
 use serde::de::DeserializeOwned;
@@ -281,26 +281,49 @@ impl CollectorManager {
         true
     }
 
-    /// Clear any recorded `HistoryGap` for `chat_id` whose missing interval is bridged by an
-    /// imported `.txt` or deep-scroll capture spanning `earliest_ts..=latest_ts` (compared at
-    /// minute granularity so minute-precision `.txt` exports match millisecond Fiber timestamps).
-    pub fn resolve_history_gaps_covered_by(
+    /// Clear only those `HistoryGap`s for `chat_id` whose pre-gap and post-gap boundary message
+    /// anchors are both matched inside `incoming` within a trusted overlap against
+    /// `existing_before_merge`. Prevents premature clearing when an imported `.txt` or capture
+    /// merely spans the timestamps without matching the conversation anchors.
+    pub fn resolve_history_gaps_verified(
         &self,
         chat_id: &str,
-        earliest_ts: DateTime<FixedOffset>,
-        latest_ts: DateTime<FixedOffset>,
+        existing_before_merge: &[MessageRecord],
+        incoming: &[MessageRecord],
     ) -> usize {
-        let start_min = earliest_ts.timestamp().div_euclid(60);
-        let end_min = latest_ts.timestamp().div_euclid(60);
         let mut st = self.write_state();
         let before = st.history_gaps.len();
         st.history_gaps.retain(|g| {
             if g.chat_id != chat_id {
                 return true;
             }
-            let gap_after_min = g.after_timestamp.timestamp().div_euclid(60);
-            let gap_before_min = g.before_timestamp.timestamp().div_euclid(60);
-            !(start_min <= gap_after_min && end_min >= gap_before_min)
+            !glb_dedup::is_gap_bridged_by_slice(
+                existing_before_merge,
+                incoming,
+                g.after_timestamp,
+                g.before_timestamp,
+            )
+        });
+        let removed = before - st.history_gaps.len();
+        if removed > 0 {
+            persist(&self.paths.history_gaps, &st.history_gaps);
+        }
+        removed
+    }
+
+    /// Explicitly dismiss a pending/unverified `HistoryGap` after user confirmation.
+    pub fn dismiss_history_gap(
+        &self,
+        chat_id: &str,
+        after_timestamp: Option<DateTime<FixedOffset>>,
+    ) -> usize {
+        let mut st = self.write_state();
+        let before = st.history_gaps.len();
+        st.history_gaps.retain(|g| {
+            if g.chat_id != chat_id {
+                return true;
+            }
+            after_timestamp.is_some_and(|ts| g.after_timestamp != ts)
         });
         let removed = before - st.history_gaps.len();
         if removed > 0 {
@@ -569,10 +592,39 @@ mod tests {
 
     #[tokio::test]
     async fn tracks_and_resolves_structured_history_gaps_across_restarts() {
+        use glb_model::{FORMAT_VERSION, MessageSource, MessageType, Sender, TimestampPrecision};
+
+        let mk = |seq: u64, ts: &str, text: &str, source: MessageSource| MessageRecord {
+            format_version: FORMAT_VERSION,
+            id: format!("msg_t_{seq}"),
+            chat_id: "txt_family_123".into(),
+            seq,
+            timestamp: DateTime::parse_from_rfc3339(ts).unwrap(),
+            timestamp_precision: TimestampPrecision::Minute,
+            sender: Sender {
+                id: "u_1".into(),
+                display_name: "Alice".into(),
+            },
+            msg_type: MessageType::Text,
+            text: Some(text.into()),
+            media: None,
+            reply_to: None,
+            unsent: false,
+            edited: false,
+            reactions: vec![],
+            source,
+            raw: None,
+        };
+
         let dir = tempfile::tempdir().unwrap();
         let mgr = manager(dir.path());
         let t1 = DateTime::parse_from_rfc3339("2026-12-20T10:05:42+08:00").unwrap();
         let t2 = DateTime::parse_from_rfc3339("2026-12-25T14:00:38+08:00").unwrap();
+
+        let existing = vec![
+            mk(1, "2026-12-20T10:05:42+08:00", "before gap", MessageSource::ChromeExt),
+            mk(2, "2026-12-25T14:00:38+08:00", "after gap", MessageSource::ChromeExt),
+        ];
 
         let gap = HistoryGap {
             chat_id: "txt_family_123".into(),
@@ -580,6 +632,7 @@ mod tests {
             detected_at: t2,
             after_timestamp: t1,
             before_timestamp: t2,
+            unverified_overlap: false,
         };
         assert!(mgr.record_history_gap(gap.clone()));
         assert!(!mgr.record_history_gap(gap), "duplicate gap window is idempotent");
@@ -589,11 +642,26 @@ mod tests {
         let reloaded = manager(dir.path());
         assert_eq!(reloaded.status().history_gaps.len(), 1);
 
-        // Minute-precision TXT import covering 10:05 .. 14:00 resolves the millisecond gap:
-        let txt_start = DateTime::parse_from_rfc3339("2026-12-20T10:05:00+08:00").unwrap();
-        let txt_end = DateTime::parse_from_rfc3339("2026-12-25T14:00:00+08:00").unwrap();
+        // 1) A TXT slice whose timestamps span 12-19 .. 12-26 WITHOUT matching boundary anchors
+        //    must NOT prematurely clear the gap:
+        let unanchored = vec![
+            mk(1, "2026-12-19T09:00:00+08:00", "wrong early", MessageSource::TxtImport),
+            mk(2, "2026-12-26T09:00:00+08:00", "wrong late", MessageSource::TxtImport),
+        ];
         assert_eq!(
-            reloaded.resolve_history_gaps_covered_by("txt_family_123", txt_start, txt_end),
+            reloaded.resolve_history_gaps_verified("txt_family_123", &existing, &unanchored),
+            0
+        );
+        assert_eq!(reloaded.status().history_gaps.len(), 1);
+
+        // 2) Minute-precision TXT import matching BOTH boundary anchors resolves the gap:
+        let anchored = vec![
+            mk(1, "2026-12-20T10:05:00+08:00", "before gap", MessageSource::TxtImport),
+            mk(2, "2026-12-22T12:00:00+08:00", "filled middle", MessageSource::TxtImport),
+            mk(3, "2026-12-25T14:00:00+08:00", "after gap", MessageSource::TxtImport),
+        ];
+        assert_eq!(
+            reloaded.resolve_history_gaps_verified("txt_family_123", &existing, &anchored),
             1
         );
         assert!(reloaded.status().history_gaps.is_empty());
