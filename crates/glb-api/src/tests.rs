@@ -268,7 +268,9 @@ async fn txt_import_automatically_resolves_covered_history_gaps() {
     let app = TestApp::new(Some(TOKEN), None);
     // Store both pre-gap (12/20 10:00) and post-gap (12/24 10:30) messages, with an unanchored gap in between:
     let chat_id = app
-        .import("2026.12.20 星期日\n10:00 王小明 第一則\n2026.12.24 星期四\n10:30 王小明 接回最新\n")
+        .import(
+            "2026.12.20 星期日\n10:00 王小明 第一則\n2026.12.24 星期四\n10:30 王小明 接回最新\n",
+        )
         .await;
 
     let t1 = chrono::DateTime::parse_from_rfc3339("2026-12-20T10:00:35+08:00").unwrap();

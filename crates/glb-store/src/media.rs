@@ -141,7 +141,8 @@ fn find_target(
     if let Some(id) = target_id.map(str::trim).filter(|s| !s.is_empty()) {
         return messages
             .iter()
-            .position(|m| m.id == id)
+            .position(|m| m.id == id && target_seq.is_none_or(|seq| m.seq == seq))
+            .or_else(|| messages.iter().position(|m| m.id == id))
             .with_context(|| format!("找不到訊息識別碼 {id}"));
     }
     if let Some(seq) = target_seq {

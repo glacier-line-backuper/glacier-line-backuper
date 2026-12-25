@@ -102,6 +102,7 @@ impl MessageLog {
             return Ok(log);
         }
         let mut reader = BufReader::new(File::open(&log.path)?);
+        let mut seen_ids = std::collections::HashSet::new();
         let mut line = Vec::new();
         for number in 1usize.. {
             line.clear();
@@ -113,8 +114,23 @@ impl MessageLog {
             if trimmed.is_empty() {
                 continue;
             }
-            match serde_json::from_slice(trimmed) {
-                Ok(record) => log.records.push(record),
+            match serde_json::from_slice::<MessageRecord>(trimmed) {
+                Ok(mut record) => {
+                    // Normalize pre-existing duplicate IDs from older backups deterministically so
+                    // canonical records, SQLite UNIQUE(chat_id, id), and media attachment by ID
+                    // always agree 1-to-1 on every message.
+                    if !seen_ids.insert(record.id.clone()) {
+                        let base = record.id.clone();
+                        let mut candidate = format!("{base}_s{}", record.seq);
+                        let mut salt = 2u32;
+                        while !seen_ids.insert(candidate.clone()) {
+                            candidate = format!("{base}_s{}_{salt}", record.seq);
+                            salt += 1;
+                        }
+                        record.id = candidate;
+                    }
+                    log.records.push(record);
+                }
                 Err(_) => log.malformed_lines.push(number),
             }
         }

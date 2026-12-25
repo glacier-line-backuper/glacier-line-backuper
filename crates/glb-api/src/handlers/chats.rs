@@ -40,6 +40,7 @@ pub(crate) struct MessagesQuery {
     before_seq: Option<u64>,
     after_seq: Option<u64>,
     around_seq: Option<u64>,
+    around_id: Option<String>,
     limit: Option<usize>,
 }
 
@@ -48,15 +49,22 @@ pub(crate) async fn messages(
     Path(chat_id): Path<String>,
     Query(q): Query<MessagesQuery>,
 ) -> Result<Json<Vec<MessageRecord>>, ApiError> {
-    let window = match (q.around_seq, q.before_seq, q.after_seq) {
-        (Some(seq), _, _) => MessageWindow::Around(seq),
-        (_, Some(seq), _) => MessageWindow::Before(seq),
-        (_, _, Some(seq)) => MessageWindow::After(seq),
-        _ => MessageWindow::Latest,
-    };
     let limit = q.limit.unwrap_or(300);
+    let around_id = non_blank(q.around_id);
     let messages = state
-        .with_store(move |store| store.query_messages(&chat_id, window, limit))
+        .with_store(move |store| {
+            let resolved_around = match around_id {
+                Some(ref id) => store.message_seq_by_id(&chat_id, id)?.or(q.around_seq),
+                None => q.around_seq,
+            };
+            let window = match (resolved_around, q.before_seq, q.after_seq) {
+                (Some(seq), _, _) => MessageWindow::Around(seq),
+                (_, Some(seq), _) => MessageWindow::Before(seq),
+                (_, _, Some(seq)) => MessageWindow::After(seq),
+                _ => MessageWindow::Latest,
+            };
+            store.query_messages(&chat_id, window, limit)
+        })
         .await?;
     Ok(Json(messages))
 }
@@ -124,19 +132,15 @@ pub(crate) async fn import_txt(
         .await
         .map_err(ApiError::into_bad_request)?;
     let collector = std::sync::Arc::clone(&state.collector);
-    let imported_for_verify = parsed.messages.clone();
-    let (existing_before, result) = state
+    let result = state
         .with_store(move |store| {
             let existing = store.read_messages_jsonl_on_disk(&parsed.chat.chat_id)?;
+            let imported_for_verify = parsed.messages.clone();
             let res = store.ingest_chat_messages(parsed.chat, parsed.messages)?;
-            Ok((existing, res))
+            collector.resolve_history_gaps_verified(&res.chat_id, &existing, &imported_for_verify);
+            Ok(res)
         })
         .await?;
-    collector.resolve_history_gaps_verified(
-        &result.chat_id,
-        &existing_before,
-        &imported_for_verify,
-    );
     Ok(Json(result))
 }
 

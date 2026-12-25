@@ -113,6 +113,10 @@ impl CollectorManager {
             .or_else(|| last_sync_from_snapshots(&paths.snapshots, chat_snapshots.len()));
         let has_saved_session =
             paths.cookies.exists() || paths.profile.join("DevToolsActivePort").exists();
+        let folder_gaps_path = store.backup_dir().join("history_gaps.json");
+        let initial_history_gaps: Vec<HistoryGap> = read_json(&folder_gaps_path)
+            .or_else(|| read_json(&paths.history_gaps))
+            .unwrap_or_default();
 
         let mgr = Arc::new(Self {
             rules: RwLock::new(ChromeExtRulePack::load_or_builtin(&paths.rules)),
@@ -132,7 +136,7 @@ impl CollectorManager {
                 last_failure: None,
                 error_message: None,
                 gaps: read_json(&paths.gaps).unwrap_or_default(),
-                history_gaps: read_json(&paths.history_gaps).unwrap_or_default(),
+                history_gaps: initial_history_gaps,
                 config: read_json(&paths.config).unwrap_or_default(),
                 cached_remote_chats: Vec::new(),
                 chat_snapshots,
@@ -252,21 +256,27 @@ impl CollectorManager {
         self.edit_config(|cfg| *cfg = next)
     }
 
-    /// Forget cached chat-list snapshots and folder-specific history gaps after switching to a
-    /// different canonical backup directory, so the next backup pass checks every selected chat
-    /// against the new folder on disk.
-    pub fn clear_snapshots(&self) {
+    fn history_gaps_path(&self) -> PathBuf {
+        self.store.backup_dir().join("history_gaps.json")
+    }
+
+    /// Forget cached chat-list snapshots after switching to a different canonical backup directory,
+    /// and reload `history_gaps.json` from the newly active backup directory without deleting any
+    /// previous folder's gap records.
+    pub fn on_backup_dir_changed(&self) {
+        let next_gaps: Vec<HistoryGap> = read_json(&self.history_gaps_path()).unwrap_or_default();
         {
             let mut st = self.write_state();
             st.chat_snapshots.clear();
-            st.history_gaps.clear();
+            st.history_gaps = next_gaps;
         }
         let _ = remove_if_exists(&self.paths.snapshots);
-        let _ = remove_if_exists(&self.paths.history_gaps);
     }
 
-    /// Record an unanchored history interval for a chat if not already tracked.
+    /// Record an unanchored history interval for a chat inside the active backup folder if not
+    /// already tracked.
     pub fn record_history_gap(&self, gap: HistoryGap) -> bool {
+        let gaps_path = self.history_gaps_path();
         let mut st = self.write_state();
         let exists = st.history_gaps.iter().any(|g| {
             g.chat_id == gap.chat_id
@@ -277,36 +287,55 @@ impl CollectorManager {
             return false;
         }
         st.history_gaps.push(gap);
-        persist(&self.paths.history_gaps, &st.history_gaps);
+        persist(&gaps_path, &st.history_gaps);
         true
     }
 
     /// Clear only those `HistoryGap`s for `chat_id` whose pre-gap and post-gap boundary message
     /// anchors are both matched inside `incoming` within a trusted overlap against
-    /// `existing_before_merge`. Prevents premature clearing when an imported `.txt` or capture
-    /// merely spans the timestamps without matching the conversation anchors.
+    /// `existing_before_merge`. Runs anchor matching outside the state lock so `status()` polls
+    /// are never blocked during large `.txt` imports.
     pub fn resolve_history_gaps_verified(
         &self,
         chat_id: &str,
         existing_before_merge: &[MessageRecord],
         incoming: &[MessageRecord],
     ) -> usize {
+        let candidates: Vec<HistoryGap> = self
+            .read_state()
+            .history_gaps
+            .iter()
+            .filter(|g| g.chat_id == chat_id)
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return 0;
+        }
+
+        let bridged: Vec<DateTime<FixedOffset>> = candidates
+            .into_iter()
+            .filter(|g| {
+                glb_dedup::is_gap_bridged_by_slice(
+                    existing_before_merge,
+                    incoming,
+                    g.after_timestamp,
+                    g.before_timestamp,
+                )
+            })
+            .map(|g| g.after_timestamp)
+            .collect();
+        if bridged.is_empty() {
+            return 0;
+        }
+
+        let gaps_path = self.history_gaps_path();
         let mut st = self.write_state();
         let before = st.history_gaps.len();
-        st.history_gaps.retain(|g| {
-            if g.chat_id != chat_id {
-                return true;
-            }
-            !glb_dedup::is_gap_bridged_by_slice(
-                existing_before_merge,
-                incoming,
-                g.after_timestamp,
-                g.before_timestamp,
-            )
-        });
+        st.history_gaps
+            .retain(|g| !(g.chat_id == chat_id && bridged.contains(&g.after_timestamp)));
         let removed = before - st.history_gaps.len();
         if removed > 0 {
-            persist(&self.paths.history_gaps, &st.history_gaps);
+            persist(&gaps_path, &st.history_gaps);
         }
         removed
     }
@@ -317,6 +346,7 @@ impl CollectorManager {
         chat_id: &str,
         after_timestamp: Option<DateTime<FixedOffset>>,
     ) -> usize {
+        let gaps_path = self.history_gaps_path();
         let mut st = self.write_state();
         let before = st.history_gaps.len();
         st.history_gaps.retain(|g| {
@@ -327,7 +357,7 @@ impl CollectorManager {
         });
         let removed = before - st.history_gaps.len();
         if removed > 0 {
-            persist(&self.paths.history_gaps, &st.history_gaps);
+            persist(&gaps_path, &st.history_gaps);
         }
         removed
     }
@@ -622,8 +652,18 @@ mod tests {
         let t2 = DateTime::parse_from_rfc3339("2026-12-25T14:00:38+08:00").unwrap();
 
         let existing = vec![
-            mk(1, "2026-12-20T10:05:42+08:00", "before gap", MessageSource::ChromeExt),
-            mk(2, "2026-12-25T14:00:38+08:00", "after gap", MessageSource::ChromeExt),
+            mk(
+                1,
+                "2026-12-20T10:05:42+08:00",
+                "before gap",
+                MessageSource::ChromeExt,
+            ),
+            mk(
+                2,
+                "2026-12-25T14:00:38+08:00",
+                "after gap",
+                MessageSource::ChromeExt,
+            ),
         ];
 
         let gap = HistoryGap {
@@ -635,7 +675,10 @@ mod tests {
             unverified_overlap: false,
         };
         assert!(mgr.record_history_gap(gap.clone()));
-        assert!(!mgr.record_history_gap(gap), "duplicate gap window is idempotent");
+        assert!(
+            !mgr.record_history_gap(gap),
+            "duplicate gap window is idempotent"
+        );
         assert_eq!(mgr.status().history_gaps.len(), 1);
 
         // Persisted across restart:
@@ -645,8 +688,18 @@ mod tests {
         // 1) A TXT slice whose timestamps span 12-19 .. 12-26 WITHOUT matching boundary anchors
         //    must NOT prematurely clear the gap:
         let unanchored = vec![
-            mk(1, "2026-12-19T09:00:00+08:00", "wrong early", MessageSource::TxtImport),
-            mk(2, "2026-12-26T09:00:00+08:00", "wrong late", MessageSource::TxtImport),
+            mk(
+                1,
+                "2026-12-19T09:00:00+08:00",
+                "wrong early",
+                MessageSource::TxtImport,
+            ),
+            mk(
+                2,
+                "2026-12-26T09:00:00+08:00",
+                "wrong late",
+                MessageSource::TxtImport,
+            ),
         ];
         assert_eq!(
             reloaded.resolve_history_gaps_verified("txt_family_123", &existing, &unanchored),
@@ -656,9 +709,24 @@ mod tests {
 
         // 2) Minute-precision TXT import matching BOTH boundary anchors resolves the gap:
         let anchored = vec![
-            mk(1, "2026-12-20T10:05:00+08:00", "before gap", MessageSource::TxtImport),
-            mk(2, "2026-12-22T12:00:00+08:00", "filled middle", MessageSource::TxtImport),
-            mk(3, "2026-12-25T14:00:00+08:00", "after gap", MessageSource::TxtImport),
+            mk(
+                1,
+                "2026-12-20T10:05:00+08:00",
+                "before gap",
+                MessageSource::TxtImport,
+            ),
+            mk(
+                2,
+                "2026-12-22T12:00:00+08:00",
+                "filled middle",
+                MessageSource::TxtImport,
+            ),
+            mk(
+                3,
+                "2026-12-25T14:00:00+08:00",
+                "after gap",
+                MessageSource::TxtImport,
+            ),
         ];
         assert_eq!(
             reloaded.resolve_history_gaps_verified("txt_family_123", &existing, &anchored),
@@ -666,5 +734,76 @@ mod tests {
         );
         assert!(reloaded.status().history_gaps.is_empty());
         assert!(manager(dir.path()).status().history_gaps.is_empty());
+    }
+
+    #[tokio::test]
+    async fn switching_backup_folders_preserves_each_folders_history_gaps_and_cancel_resets_phase()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            BackupStore::open(
+                dir.path().join("backup_a"),
+                dir.path().join("index.db"),
+                Edition::Desktop,
+            )
+            .unwrap(),
+        );
+        let mgr = CollectorManager::new(dir.path().join("collector"), Arc::clone(&store));
+        let t1 = DateTime::parse_from_rfc3339("2026-12-20T10:05:42+08:00").unwrap();
+        let t2 = DateTime::parse_from_rfc3339("2026-12-25T14:00:38+08:00").unwrap();
+
+        // Bug 6 reproduction: record a HistoryGap in Folder A, switch to Folder B, then switch back
+        // to Folder A — Folder A's HistoryGap MUST still be present!
+        assert!(mgr.record_history_gap(HistoryGap {
+            chat_id: "chat_a".into(),
+            chat_title: "Folder A Chat".into(),
+            detected_at: t2,
+            after_timestamp: t1,
+            before_timestamp: t2,
+            unverified_overlap: false,
+        }));
+        assert_eq!(mgr.status().history_gaps.len(), 1);
+
+        store
+            .relocate_backup_dir(dir.path().join("backup_b"))
+            .unwrap();
+        mgr.on_backup_dir_changed();
+        assert!(
+            mgr.status().history_gaps.is_empty(),
+            "Folder B starts with 0 gaps"
+        );
+
+        store
+            .relocate_backup_dir(dir.path().join("backup_a"))
+            .unwrap();
+        mgr.on_backup_dir_changed();
+        assert_eq!(
+            mgr.status().history_gaps.len(),
+            1,
+            "Switching back to Folder A restores its HistoryGap"
+        );
+        assert_eq!(mgr.status().history_gaps[0].chat_id, "chat_a");
+
+        // Bug 2 reproduction: if `retry_history_gap` is cancelled/aborted mid-await (e.g. client
+        // page refresh), `CollectorPhase::Syncing` must NEVER remain stuck!
+        mgr.write_state().phase = CollectorPhase::LoggedIn;
+        {
+            // Hold `session` lock so `retry_history_gap` suspends right after setting `Syncing`:
+            let _held_session = mgr.session.lock().await;
+            let mgr_for_task = Arc::clone(&mgr);
+            let handle = tokio::spawn(async move {
+                let _ = mgr_for_task.retry_history_gap("chat_a").await;
+            });
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(mgr.phase(), CollectorPhase::Syncing);
+            handle.abort();
+            let _ = handle.await;
+        }
+        assert_eq!(
+            mgr.phase(),
+            CollectorPhase::LoggedIn,
+            "aborted retry_history_gap must automatically restore LoggedIn via SyncPhaseGuard"
+        );
+        assert_eq!(mgr.status().current_sync_chat, None);
     }
 }

@@ -162,7 +162,7 @@ pub(crate) async fn set_backup_dir(
         .await
         .map_err(ApiError::into_bad_request)?;
     if state.store.backup_dir() != previous_dir {
-        state.collector.clear_snapshots();
+        state.collector.on_backup_dir_changed();
     }
     state
         .with_host(move |host| {

@@ -148,15 +148,18 @@ pub(crate) async fn retry_history_gap(
     State(state): State<AppState>,
     Json(req): Json<RetryHistoryGapRequest>,
 ) -> Result<Json<RetryHistoryGapResponse>, ApiError> {
-    let chat_id = req.chat_id.trim();
+    let chat_id = req.chat_id.trim().to_string();
     if chat_id.is_empty() {
         return Err(ApiError::bad_request("缺少 chat_id"));
     }
-    let (bridged, backfilled_count) = state
-        .collector
-        .retry_history_gap(chat_id)
-        .await
-        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    // Run inside a detached task so if the browser refreshes or disconnects mid-retry, Chrome still
+    // parks safely at `about:blank` and `SyncPhaseGuard` restores `CollectorPhase::LoggedIn`.
+    let collector = Arc::clone(&state.collector);
+    let (bridged, backfilled_count) =
+        tokio::spawn(async move { collector.retry_history_gap(&chat_id).await })
+            .await
+            .map_err(anyhow::Error::from)?
+            .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
     Ok(Json(RetryHistoryGapResponse {
         bridged,
         backfilled_count,

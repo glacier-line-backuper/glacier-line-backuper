@@ -30,6 +30,8 @@ pub struct DedupOutcome {
     /// Messages to insert before `existing[position]`, ordered by position. Inserting them
     /// requires renumbering `seq` for the whole chat.
     pub to_backfill: Vec<(usize, MessageRecord)>,
+    /// For each entry of `to_backfill`, its index in the original `incoming` sequence.
+    pub backfilled_from: Vec<usize>,
     pub duplicate_count: usize,
     /// `seq` numbers in `existing` that were previously backed up intact and later unsent in LINE.
     pub newly_unsent_seqs: Vec<u64>,

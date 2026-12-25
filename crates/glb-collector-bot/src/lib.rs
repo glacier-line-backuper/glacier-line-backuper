@@ -537,7 +537,11 @@ mod tests {
             .unwrap();
         assert_eq!(summary3.messages_marked_unsent, 1);
         let msgs = store
-            .query_messages("bot_group_C1234567890abcdef", glb_store::MessageWindow::Latest, 10)
+            .query_messages(
+                "bot_group_C1234567890abcdef",
+                glb_store::MessageWindow::Latest,
+                10,
+            )
             .unwrap();
         assert!(msgs[0].unsent);
 

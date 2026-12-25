@@ -507,7 +507,10 @@ fn edge_cases_unique_synthetic_ids_inverted_dates_reply_html_and_integrity_trave
 
     let all = store.read_messages_jsonl_on_disk("c").unwrap();
     assert_eq!(all.len(), 3);
-    assert_ne!(all[1].id, all[2].id, "colliding synthetic IDs must be disambiguated");
+    assert_ne!(
+        all[1].id, all[2].id,
+        "colliding synthetic IDs must be disambiguated"
+    );
 
     // Inverted date_from > date_to automatically swaps bounds:
     let hits = store
@@ -524,7 +527,10 @@ fn edge_cases_unique_synthetic_ids_inverted_dates_reply_html_and_integrity_trave
     assert_eq!(hits.len(), 1);
 
     // HTML export aligns "本人" as self and resolves `line_1001` reply quote:
-    let (_, html) = store.export_chat_html("c", Some("陳小華")).unwrap().unwrap();
+    let (_, html) = store
+        .export_chat_html("c", Some("陳小華"))
+        .unwrap()
+        .unwrap();
     assert!(html.contains("class=\"msg self\""));
     assert!(html.contains("↩ Alice: first"));
 
@@ -544,7 +550,12 @@ fn edge_cases_unique_synthetic_ids_inverted_dates_reply_html_and_integrity_trave
     fs::write(dir.path().join("backup/chats/c/messages.jsonl"), jsonl).unwrap();
     let report = store.verify_backup_integrity().unwrap();
     assert!(!report.healthy);
-    assert!(report.malformed_lines.iter().any(|l| l.contains("../../Cargo.toml")));
+    assert!(
+        report
+            .malformed_lines
+            .iter()
+            .any(|l| l.contains("../../Cargo.toml"))
+    );
 }
 
 #[test]
@@ -564,7 +575,9 @@ fn recovers_missing_chat_json_and_marks_unsent_by_id() {
     // Mark message unsent by authoritative ID (used by Bot `unsend` webhooks):
     assert!(store.mark_message_unsent_by_id("c", "line_777").unwrap());
     assert!(!store.mark_message_unsent_by_id("c", "line_777").unwrap());
-    let loaded = store.query_messages("c", MessageWindow::Latest, 10).unwrap();
+    let loaded = store
+        .query_messages("c", MessageWindow::Latest, 10)
+        .unwrap();
     assert!(loaded[0].unsent);
     assert_eq!(loaded[0].text.as_deref(), Some("keep this when unsent"));
 }
@@ -621,11 +634,16 @@ fn media_upload_by_target_id_survives_concurrent_txt_backfill_renumbering() {
 
     for records in [
         store.read_messages_jsonl_on_disk("c").unwrap(),
-        store.query_messages("c", MessageWindow::Latest, 10).unwrap(),
+        store
+            .query_messages("c", MessageWindow::Latest, 10)
+            .unwrap(),
     ] {
         assert!(records[0].media.is_none(), "seq=1 must NOT get Bot media");
         assert!(records[1].media.is_none(), "seq=2 must NOT get Bot media");
-        assert!(records[2].media.is_some(), "seq=3 (line_88001) MUST get Bot media");
+        assert!(
+            records[2].media.is_some(),
+            "seq=3 (line_88001) MUST get Bot media"
+        );
         assert_eq!(records[2].id, "line_88001");
         assert!(records[3].media.is_none());
     }
@@ -648,11 +666,67 @@ fn ingest_history_backfill_bridges_unanchored_middle_gap_without_duplication() {
         .ingest_chat_messages(chat("c"), vec![early.clone(), post1.clone(), post2.clone()])
         .unwrap();
 
-    // Deep-scroll retry captures m=1, m=15, m=16, m=30, m=31 (all with MessageSource::ChromeExt):
+    // Deep-scroll retry captures m=1, m=15 (image), m=16, m=30, m=31 (with upgraded Fiber time/text):
     let mut mid1 = msg("c", 15, "missing middle 1");
+    mid1.msg_type = MessageType::Image;
     mid1.source = MessageSource::ChromeExt;
     let mut mid2 = msg("c", 16, "missing middle 2");
     mid2.source = MessageSource::ChromeExt;
+    let mut post2_upgraded = post2.clone();
+    post2_upgraded.id = "line_31000".into();
+
+    // First upgrade post2 on disk to have authoritative `line_31000`, then vary its timestamp/text
+    // during backfill to verify Bug 5 (never writes duplicate record to messages.jsonl or HTML):
+    let mut early_auth = early.clone();
+    early_auth.id = "line_1000".into();
+    let dir2 = tempdir().unwrap();
+    let store2 = open_temp(dir2.path());
+    store2
+        .ingest_chat_messages(
+            chat("c"),
+            vec![early_auth.clone(), post1.clone(), post2_upgraded.clone()],
+        )
+        .unwrap();
+    let mut post2_changed = post2_upgraded;
+    post2_changed.timestamp = DateTime::parse_from_rfc3339("2026-12-20T10:45:00+08:00").unwrap();
+    post2_changed.text = Some("after gap 2 (expanded card)".into());
+
+    let outcome2 = store2
+        .ingest_history_backfill(
+            chat("c"),
+            vec![
+                early_auth,
+                mid1.clone(),
+                mid2.clone(),
+                post1.clone(),
+                post2_changed,
+            ],
+        )
+        .unwrap();
+    assert_eq!(outcome2.result.backfilled_count, 2);
+    // Bug 4: `outcome.appended` maps incoming index 1 (`mid1` image) to its final backfilled record
+    // (`seq = 2`), so `attach_captured_media` saves backfilled images instead of dropping them!
+    let backfilled_img = &outcome2
+        .appended
+        .iter()
+        .find(|(inc_idx, _)| *inc_idx == 1)
+        .expect("backfilled record must appear in outcome.appended mapping")
+        .1;
+    assert_eq!(backfilled_img.seq, 2);
+    let attached = store2
+        .attach_media_file(
+            "c",
+            MediaUpload {
+                target_id: Some(backfilled_img.id.clone()),
+                target_seq: Some(backfilled_img.seq),
+                filename: "backfilled.png".into(),
+                mime: Some("image/png".into()),
+                bytes: b"img-bytes".to_vec(),
+            },
+        )
+        .unwrap();
+    assert!(attached.media.is_some());
+    assert_eq!(store2.read_messages_jsonl_on_disk("c").unwrap().len(), 5);
 
     let outcome = store
         .ingest_history_backfill(chat("c"), vec![early, mid1, mid2, post1, post2])
@@ -675,5 +749,72 @@ fn ingest_history_backfill_bridges_unanchored_middle_gap_without_duplication() {
             (4, "after gap 1".into()),
             (5, "after gap 2".into()),
         ]
+    );
+}
+
+#[test]
+fn legacy_duplicate_message_ids_on_disk_normalize_and_attach_to_exact_message() {
+    // Bug 9 reproduction: older backups could contain two lines in `messages.jsonl` sharing the
+    // same `id`. Rebuilding the index and attaching media to the 2nd message by its queried `id`
+    // must attach strictly to message #2 without failing or misattaching to message #1!
+    let dir = tempdir().unwrap();
+    let store = open_temp(dir.path());
+    let mut m1 = msg("c", 1, "[圖片]");
+    m1.id = "msg_legacy_dup".into();
+    m1.msg_type = MessageType::Image;
+    let mut m2 = msg("c", 2, "[圖片]");
+    m2.id = "msg_legacy_dup".into();
+    m2.msg_type = MessageType::Image;
+    store
+        .ingest_chat_messages(chat("c"), vec![m1.clone()])
+        .unwrap();
+
+    // Force raw duplicate IDs onto disk to simulate a legacy backup folder:
+    m1.seq = 1;
+    m2.seq = 2;
+    let raw_jsonl = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&m1).unwrap(),
+        serde_json::to_string(&m2).unwrap()
+    );
+    fs::write(dir.path().join("backup/chats/c/messages.jsonl"), raw_jsonl).unwrap();
+    let (_, count) = store.rebuild_index_from_disk().unwrap();
+    assert_eq!(count, 2);
+
+    let queried = store
+        .query_messages("c", MessageWindow::Latest, 10)
+        .unwrap();
+    assert_eq!(queried.len(), 2);
+    assert_ne!(queried[0].id, queried[1].id);
+
+    // Attach media specifically to message #2 using the ID returned by SQLite (`queried[1].id`):
+    let updated = store
+        .attach_media_file(
+            "c",
+            MediaUpload {
+                target_id: Some(queried[1].id.clone()),
+                target_seq: None,
+                filename: "second.png".into(),
+                mime: Some("image/png".into()),
+                bytes: b"second-photo".to_vec(),
+            },
+        )
+        .unwrap();
+    assert_eq!(updated.seq, 2);
+
+    let reloaded = store
+        .query_messages("c", MessageWindow::Latest, 10)
+        .unwrap();
+    assert!(
+        reloaded[0].media.is_none(),
+        "message #1 must remain untouched"
+    );
+    assert!(
+        reloaded[1].media.is_some(),
+        "message #2 must receive the attachment"
+    );
+    assert_eq!(
+        store.message_seq_by_id("c", &reloaded[1].id).unwrap(),
+        Some(2)
     );
 }

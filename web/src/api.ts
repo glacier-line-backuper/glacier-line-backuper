@@ -343,12 +343,19 @@ export const api = {
     apiFetch<ChatInfo>(`/api/chats/${encodeURIComponent(chatId)}`),
   getMessages: (
     chatId: string,
-    opts?: { beforeSeq?: number; afterSeq?: number; aroundSeq?: number; limit?: number }
+    opts?: {
+      beforeSeq?: number;
+      afterSeq?: number;
+      aroundSeq?: number;
+      aroundId?: string;
+      limit?: number;
+    }
   ) => {
     const params = new URLSearchParams();
     if (opts?.beforeSeq) params.set('before_seq', String(opts.beforeSeq));
     if (opts?.afterSeq) params.set('after_seq', String(opts.afterSeq));
     if (opts?.aroundSeq) params.set('around_seq', String(opts.aroundSeq));
+    if (opts?.aroundId) params.set('around_id', opts.aroundId);
     if (opts?.limit) params.set('limit', String(opts.limit));
     const qs = params.toString();
     return apiFetch<MessageRecord[]>(

@@ -523,7 +523,11 @@ mod tests {
 
         let mut header = Vec::new();
         encode_proto_bytes(proof_field, &proof, &mut header);
-        encode_proto_bytes(CRX3_SIGNED_HEADER_DATA_FIELD, &signed_header_data, &mut header);
+        encode_proto_bytes(
+            CRX3_SIGNED_HEADER_DATA_FIELD,
+            &signed_header_data,
+            &mut header,
+        );
 
         let mut crx = Vec::new();
         crx.extend_from_slice(b"Cr24");
@@ -559,7 +563,9 @@ mod tests {
 
         let crx = build_signed_crx3(2, &spki, &zip_bytes, |msg| {
             let mut sig = vec![0u8; keypair.public().modulus_len()];
-            keypair.sign(&RSA_PKCS1_SHA256, &rng, msg, &mut sig).unwrap();
+            keypair
+                .sign(&RSA_PKCS1_SHA256, &rng, msg, &mut sig)
+                .unwrap();
             sig
         });
 

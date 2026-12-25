@@ -4,8 +4,8 @@
 //! periods during which the collector was logged out, so its messages may belong anywhere.
 
 use crate::anchor::{detect_unsent_in_anchor, tail_window};
-use crate::fingerprint::{OccurrenceMatch, content_key, minute_key};
-use crate::{DedupOutcome, fingerprints, next_seq, uses_synthetic_id};
+use crate::fingerprint::{OccurrenceMatch, minute_key};
+use crate::{DedupOutcome, fingerprints, next_seq};
 use chrono::{DateTime, FixedOffset};
 use glb_model::MessageRecord;
 
@@ -26,6 +26,7 @@ pub(crate) fn merge_txt(existing: &[MessageRecord], incoming: Vec<MessageRecord>
         newly_unsent_seqs,
         ..DedupOutcome::default()
     };
+    let mut backfills: Vec<(usize, usize, MessageRecord)> = Vec::new();
     let mut seq = next_seq(existing);
     // Position right after the stored counterpart of the previous incoming message.
     let mut follow: Option<(i64, usize)> = None;
@@ -63,10 +64,14 @@ pub(crate) fn merge_txt(existing: &[MessageRecord], incoming: Vec<MessageRecord>
             out.to_append.push(msg);
             out.appended_from.push(idx);
         } else {
-            out.to_backfill.push((position, msg));
+            backfills.push((position, idx, msg));
         }
     }
-    out.to_backfill.sort_by_key(|(position, _)| *position);
+    backfills.sort_by_key(|(position, _, _)| *position);
+    for (position, from_idx, msg) in backfills {
+        out.to_backfill.push((position, msg));
+        out.backfilled_from.push(from_idx);
+    }
     out
 }
 
@@ -102,12 +107,9 @@ fn detect_unsent(existing: &[MessageRecord], incoming: &[MessageRecord]) -> Vec<
 }
 
 /// Check whether `incoming` genuinely bridges a `HistoryGap` `(after_ts .. before_ts)` against
-/// `existing_before_merge` by requiring:
-/// 1. Trusted overlap across the shared time range (rejecting unrelated chats or timezone mismatches).
-/// 2. An actual content or authoritative-ID anchor match (`in_left`) in the pre-gap stored tail.
-/// 3. Whenever post-gap stored messages exist, an actual content or authoritative-ID anchor match
-///    (`in_right`) in the post-gap stored head with `in_left < in_right` in `incoming` (or, if no
-///    post-gap messages were stored yet, `incoming` continuing past `before_ts` after `in_left`).
+/// `existing_before_merge` in strict $O(N + M)$ time, using the **exact same** `OccurrenceMatch`
+/// and `overlap_is_trusted` criterion as [`merge_txt`] so a gap is never marked resolved when
+/// [`merge_txt`] declined to backfill its messages.
 pub(crate) fn is_gap_bridged(
     existing: &[MessageRecord],
     incoming: &[MessageRecord],
@@ -119,7 +121,7 @@ pub(crate) fn is_gap_bridged(
     }
 
     let matches = OccurrenceMatch::new(existing, incoming);
-    if !overlap_is_trusted_with_equiv(existing, incoming, &matches) {
+    if !overlap_is_trusted(existing, incoming, &matches) {
         return false;
     }
 
@@ -134,9 +136,13 @@ pub(crate) fn is_gap_bridged(
         return false;
     };
     let pre_start = (last_pre_idx + 1).saturating_sub(GAP_ANCHOR_WINDOW);
-    let pre_slice = &existing[pre_start..=last_pre_idx];
+    let pre_range = pre_start..=last_pre_idx;
 
-    let Some(in_left) = earliest_anchor_match(pre_slice, pre_start, incoming, &matches) else {
+    let Some(in_left) = (0..incoming.len()).find(|&inc_idx| {
+        matches
+            .existing_for(inc_idx)
+            .is_some_and(|ex_idx| pre_range.contains(&ex_idx))
+    }) else {
         return false;
     };
 
@@ -157,72 +163,14 @@ pub(crate) fn is_gap_bridged(
     };
     let post_start_idx = last_pre_idx + 1 + post_offset;
     let post_end_idx = (post_start_idx + GAP_ANCHOR_WINDOW).min(existing.len());
-    let post_slice = &existing[post_start_idx..post_end_idx];
+    let post_range = post_start_idx..post_end_idx;
 
-    latest_anchor_match(post_slice, post_start_idx, incoming, &matches)
+    (0..incoming.len())
+        .rev()
+        .find(|&inc_idx| {
+            matches
+                .existing_for(inc_idx)
+                .is_some_and(|ex_idx| post_range.contains(&ex_idx))
+        })
         .is_some_and(|in_right| in_left < in_right)
-}
-
-fn overlap_is_trusted_with_equiv(
-    existing: &[MessageRecord],
-    incoming: &[MessageRecord],
-    matches: &OccurrenceMatch,
-) -> bool {
-    if overlap_is_trusted(existing, incoming, matches) {
-        return true;
-    }
-    let from = incoming.iter().map(minute_key).min().unwrap_or(i64::MAX);
-    let to = incoming.iter().map(minute_key).max().unwrap_or(i64::MIN);
-    let (mut in_range, mut matched) = (0usize, 0usize);
-    for (idx, ex) in existing.iter().enumerate() {
-        let m = minute_key(ex);
-        if (from..=to).contains(&m) {
-            in_range += 1;
-            let hit = matches.is_existing_matched(idx)
-                || incoming
-                    .iter()
-                    .any(|inc| same_message_anchor(ex, inc));
-            matched += usize::from(hit);
-        }
-    }
-    matched * 2 >= in_range
-}
-
-fn same_message_anchor(a: &MessageRecord, b: &MessageRecord) -> bool {
-    if !uses_synthetic_id(a) && !uses_synthetic_id(b) && a.id == b.id {
-        return true;
-    }
-    minute_key(a) == minute_key(b) && content_key(a) == content_key(b)
-}
-
-fn earliest_anchor_match(
-    ex_window: &[MessageRecord],
-    ex_base_idx: usize,
-    incoming: &[MessageRecord],
-    matches: &OccurrenceMatch,
-) -> Option<usize> {
-    (0..incoming.len()).find(|&inc_idx| {
-        matches
-            .existing_for(inc_idx)
-            .is_some_and(|ex_idx| (ex_base_idx..ex_base_idx + ex_window.len()).contains(&ex_idx))
-            || ex_window
-                .iter()
-                .any(|ex| same_message_anchor(ex, &incoming[inc_idx]))
-    })
-}
-
-fn latest_anchor_match(
-    ex_window: &[MessageRecord],
-    ex_base_idx: usize,
-    incoming: &[MessageRecord],
-    matches: &OccurrenceMatch,
-) -> Option<usize> {
-    (0..incoming.len()).rev().find(|&inc_idx| {
-        matches
-            .existing_for(inc_idx)
-            .is_some_and(|ex_idx| (ex_base_idx..ex_base_idx + ex_window.len()).contains(&ex_idx))
-            || ex_window
-                .iter()
-                .any(|ex| same_message_anchor(ex, &incoming[inc_idx]))
-    })
 }

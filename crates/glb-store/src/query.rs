@@ -81,6 +81,20 @@ impl BackupStore {
         Ok(chat)
     }
 
+    /// Resolve a permanent `message_id` to its current `seq` inside `chat_id` (used when paging
+    /// around a message after a historical backfill renumbered `seq`).
+    pub fn message_seq_by_id(&self, chat_id: &str, message_id: &str) -> Result<Option<u64>> {
+        let seq: Option<i64> = self
+            .conn()
+            .query_row(
+                "SELECT seq FROM messages WHERE chat_id = ?1 AND id = ?2",
+                params![chat_id, message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(seq.map(|s| s as u64))
+    }
+
     pub fn query_messages(
         &self,
         chat_id: &str,

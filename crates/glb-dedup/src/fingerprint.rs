@@ -1,5 +1,6 @@
 //! Source-independent message identity used to align captures from different collectors.
 
+use crate::uses_synthetic_id;
 use glb_model::{MessageRecord, MessageType, strip_file_size_suffix};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -45,7 +46,10 @@ fn strip_system_time_prefix(text: &str) -> &str {
         && line.chars().all(|c| {
             c.is_ascii_digit()
                 || c.is_whitespace()
-                || matches!(c, ':' | 'A' | 'P' | 'M' | 'a' | 'p' | 'm' | '上' | '下' | '午' | '前' | '後')
+                || matches!(
+                    c,
+                    ':' | 'A' | 'P' | 'M' | 'a' | 'p' | 'm' | '上' | '下' | '午' | '前' | '後'
+                )
         });
     if is_time { body } else { text }
 }
@@ -68,20 +72,71 @@ pub(crate) struct OccurrenceMatch {
 }
 
 impl OccurrenceMatch {
+    /// Pair `incoming` messages 1-to-1 against `existing` in strict $O(N + M)$ time:
+    /// 1. Authoritative IDs (`!uses_synthetic_id`, e.g. `line_<serverId>`), even if timestamp,
+    ///    sender display name, or formatted text was upgraded between captures.
+    /// 2. Exact `(minute_key, sender_name, content_key)` fingerprint.
+    /// 3. Same-minute equal `content_key` fallback across sender display-name aliases (such as
+    ///    GLB's `"本人"` placeholder vs the user's real LINE profile name in `.txt` exports).
     pub(crate) fn new(existing: &[MessageRecord], incoming: &[MessageRecord]) -> Self {
+        let mut matched_existing = vec![false; existing.len()];
+        let mut existing_by_incoming = vec![None; incoming.len()];
+
+        // Pass 1: Authoritative server message IDs (`line_*`).
+        let mut auth_ids: HashMap<&str, usize> = HashMap::new();
+        for (idx, msg) in existing.iter().enumerate() {
+            if !uses_synthetic_id(msg) {
+                auth_ids.entry(msg.id.as_str()).or_insert(idx);
+            }
+        }
+        if !auth_ids.is_empty() {
+            for (inc_idx, msg) in incoming.iter().enumerate() {
+                if !uses_synthetic_id(msg)
+                    && let Some(ex_idx) = auth_ids.remove(msg.id.as_str())
+                {
+                    matched_existing[ex_idx] = true;
+                    existing_by_incoming[inc_idx] = Some(ex_idx);
+                }
+            }
+        }
+
+        // Pass 2: Exact `(minute_key, sender_name, content_key)` fingerprint.
         let mut positions: HashMap<Fingerprint, Vec<usize>> = HashMap::new();
         for (idx, msg) in existing.iter().enumerate().rev() {
-            positions.entry(fingerprint(msg)).or_default().push(idx);
+            if !matched_existing[idx] {
+                positions.entry(fingerprint(msg)).or_default().push(idx);
+            }
         }
-        let mut matched_existing = vec![false; existing.len()];
-        let existing_by_incoming = incoming
-            .iter()
-            .map(|msg| {
-                let idx = positions.get_mut(&fingerprint(msg))?.pop()?;
-                matched_existing[idx] = true;
-                Some(idx)
-            })
-            .collect();
+        for (inc_idx, msg) in incoming.iter().enumerate() {
+            if existing_by_incoming[inc_idx].is_none()
+                && let Some(ex_idx) = positions.get_mut(&fingerprint(msg)).and_then(Vec::pop)
+            {
+                matched_existing[ex_idx] = true;
+                existing_by_incoming[inc_idx] = Some(ex_idx);
+            }
+        }
+
+        // Pass 3: Same-minute equal `content_key` when sender display name changed (e.g. `"本人"`
+        // vs real profile name in `.txt`).
+        let mut by_minute_content: HashMap<(i64, String), Vec<usize>> = HashMap::new();
+        for (idx, msg) in existing.iter().enumerate().rev() {
+            if !matched_existing[idx] {
+                by_minute_content
+                    .entry((minute_key(msg), content_key(msg)))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+        for (inc_idx, msg) in incoming.iter().enumerate() {
+            if existing_by_incoming[inc_idx].is_none() {
+                let key = (minute_key(msg), content_key(msg));
+                if let Some(ex_idx) = by_minute_content.get_mut(&key).and_then(Vec::pop) {
+                    matched_existing[ex_idx] = true;
+                    existing_by_incoming[inc_idx] = Some(ex_idx);
+                }
+            }
+        }
+
         let mut unmatched_by_minute: HashMap<i64, Vec<usize>> = HashMap::new();
         for (idx, msg) in existing.iter().enumerate() {
             if !matched_existing[idx] {

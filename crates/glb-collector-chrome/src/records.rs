@@ -145,7 +145,10 @@ pub(crate) fn build_records(
 fn is_ephemeral_unread_banner(text: &str) -> bool {
     let trimmed = text.trim();
     trimmed.eq_ignore_ascii_case("unread messages below")
-        || matches!(trimmed, "以下為未讀訊息" | "未讀訊息如下" | "ここから未読メッセージ")
+        || matches!(
+            trimmed,
+            "以下為未讀訊息" | "未讀訊息如下" | "ここから未読メッセージ"
+        )
 }
 
 fn non_blank_ref(s: &Option<String>) -> Option<&str> {
@@ -197,7 +200,10 @@ fn split_leading_system_time(raw: &str) -> Option<(NaiveTime, &str)> {
     let only_time_tokens = line.chars().all(|c| {
         c.is_ascii_digit()
             || c.is_whitespace()
-            || matches!(c, ':' | 'A' | 'P' | 'M' | 'a' | 'p' | 'm' | '上' | '下' | '午' | '前' | '後')
+            || matches!(
+                c,
+                ':' | 'A' | 'P' | 'M' | 'a' | 'p' | 'm' | '上' | '下' | '午' | '前' | '後'
+            )
     });
     if !only_time_tokens {
         return None;

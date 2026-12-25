@@ -192,22 +192,40 @@ impl BackupStore {
         let mut log = MessageLog::load(&chat_dir)?;
         let parsed_count = incoming_messages.len();
         let outcome = dedup_fn(&log.records, incoming_messages);
-        let backfilled_count = outcome.to_backfill.len();
         let unsent_seqs = outcome.newly_unsent_seqs;
         let appended = outcome.to_append;
 
         for m in &mut log.records {
             m.unsent |= unsent_seqs.contains(&m.seq);
         }
+
+        let mut existing_auth_ids: std::collections::HashSet<String> = log
+            .records
+            .iter()
+            .filter(|m| !m.id.starts_with("msg_"))
+            .map(|m| m.id.clone())
+            .collect();
+        let mut extra_dups = 0usize;
+        let mut filtered_backfill = Vec::with_capacity(outcome.to_backfill.len());
+        for ((pos, msg), from_idx) in outcome.to_backfill.into_iter().zip(outcome.backfilled_from) {
+            if !msg.id.starts_with("msg_") && !existing_auth_ids.insert(msg.id.clone()) {
+                extra_dups += 1;
+                continue;
+            }
+            filtered_backfill.push((pos, from_idx, msg));
+        }
+
+        let backfilled_count = filtered_backfill.len();
         let renumbered = backfilled_count > 0;
+        let mut backfilled_positions = Vec::new();
         if renumbered {
-            insert_backfill(&mut log.records, outcome.to_backfill);
+            backfilled_positions = insert_backfill(&mut log.records, filtered_backfill);
             let mut backfill_ids = std::collections::HashSet::with_capacity(log.records.len());
             for m in &mut log.records {
-                if m.id.starts_with("msg_") && backfill_ids.contains(&m.id) {
+                if !backfill_ids.insert(m.id.clone()) {
                     m.id = format!("{}_s{}", m.id, m.seq);
+                    backfill_ids.insert(m.id.clone());
                 }
-                backfill_ids.insert(m.id.clone());
             }
         }
         let mut seen_ids: std::collections::HashSet<String> =
@@ -215,7 +233,6 @@ impl BackupStore {
         let mut next_seq = log.records.last().map_or(1, |m| m.seq + 1);
         let mut kept_appended = Vec::with_capacity(appended.len());
         let mut kept_from = Vec::with_capacity(outcome.appended_from.len());
-        let mut extra_dups = 0usize;
         for (from_idx, mut m) in outcome.appended_from.into_iter().zip(appended) {
             if !m.id.starts_with("msg_") && seen_ids.contains(&m.id) {
                 extra_dups += 1;
@@ -231,6 +248,10 @@ impl BackupStore {
             kept_from.push(from_idx);
         }
         let appended = kept_appended;
+        let mut stored_mapping: Vec<(usize, MessageRecord)> = backfilled_positions
+            .into_iter()
+            .map(|(from_idx, record_idx)| (from_idx, log.records[record_idx].clone()))
+            .collect();
 
         let manifest_path = self.backup_dir().join("manifest.json");
         self.commit_canonical(
@@ -266,17 +287,18 @@ impl BackupStore {
             },
         )?;
 
+        stored_mapping.extend(kept_from.into_iter().zip(appended));
         Ok(IngestOutcome {
             result: ImportResult {
                 chat_id,
                 chat_title: chat.title,
                 parsed_count,
-                appended_count: appended.len() + backfilled_count,
+                appended_count: stored_mapping.len(),
                 backfilled_count,
                 duplicate_count: outcome.duplicate_count + extra_dups,
                 unsent_count: unsent_seqs.len(),
             },
-            appended: kept_from.into_iter().zip(appended).collect(),
+            appended: stored_mapping,
         })
     }
 
@@ -484,21 +506,31 @@ fn merge_chat_info(existing: ChatInfo, incoming: ChatInfo) -> ChatInfo {
     }
 }
 
-/// Insert messages at their positions and renumber the whole chat.
-fn insert_backfill(records: &mut Vec<MessageRecord>, backfill: Vec<(usize, MessageRecord)>) {
+/// Insert messages at their positions and renumber the whole chat, returning
+/// `(incoming_idx, final_index_in_records)` for each inserted backfill record.
+fn insert_backfill(
+    records: &mut Vec<MessageRecord>,
+    backfill: Vec<(usize, usize, MessageRecord)>,
+) -> Vec<(usize, usize)> {
     let mut merged = Vec::with_capacity(records.len() + backfill.len());
+    let mut mapped = Vec::with_capacity(backfill.len());
     let mut backfill = backfill.into_iter().peekable();
     for (idx, record) in records.drain(..).enumerate() {
-        while let Some((_, msg)) = backfill.next_if(|(position, _)| *position <= idx) {
+        while let Some((_, from_idx, msg)) = backfill.next_if(|(position, _, _)| *position <= idx) {
+            mapped.push((from_idx, merged.len()));
             merged.push(msg);
         }
         merged.push(record);
     }
-    merged.extend(backfill.map(|(_, msg)| msg));
+    for (_, from_idx, msg) in backfill {
+        mapped.push((from_idx, merged.len()));
+        merged.push(msg);
+    }
     for (idx, m) in merged.iter_mut().enumerate() {
         m.seq = idx as u64 + 1;
     }
     *records = merged;
+    mapped
 }
 
 fn to_hex(bytes: &[u8]) -> String {

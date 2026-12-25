@@ -95,7 +95,8 @@ export function ChatsPage({
     };
   }, [target, load]);
 
-  // Show what a backup has added, without moving away from what the user is reading.
+  // Show what a backup, TXT import, or gap backfill has added without losing the reading position
+  // (updating renumbered `seq` values via permanent `aroundId` when viewing older messages).
   const conversationRef = useRef(conversation);
   conversationRef.current = conversation;
   const shownRefreshKey = useRef(refreshKey);
@@ -103,10 +104,25 @@ export function ChatsPage({
     const shown = conversationRef.current;
     if (shownRefreshKey.current === refreshKey) return;
     shownRefreshKey.current = refreshKey;
-    if (!shown || shown.hasNewer) return;
+    if (!shown) return;
     void load(async () => {
       const chatId = shown.info.chat_id;
       const limit = Math.min(MAX_MESSAGES, Math.max(INITIAL_MESSAGES, shown.messages.length));
+      if (shown.hasNewer) {
+        const anchorId = shown.messages[Math.floor(shown.messages.length / 2)]?.id;
+        const [info, messages] = await Promise.all([
+          api.getChat(chatId),
+          api.getMessages(chatId, { aroundId: anchorId, limit }),
+        ]);
+        const lastSeq = messages.at(-1)?.seq;
+        const newer =
+          lastSeq !== undefined
+            ? await api.getMessages(chatId, { afterSeq: lastSeq, limit: 1 })
+            : [];
+        if (conversationRef.current !== shown) return;
+        setConversation({ info, messages, hasNewer: newer.length > 0 });
+        return;
+      }
       const [info, messages] = await Promise.all([
         api.getChat(chatId),
         api.getMessages(chatId, { limit }),

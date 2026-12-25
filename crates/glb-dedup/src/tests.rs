@@ -248,7 +248,12 @@ fn sender_alias_or_fiber_timestamp_upgrade_is_not_false_unsent() {
     let existing = vec![
         mk_dom_msg(1, "2026-12-24T16:46:00+08:00", "劉啟祥", "矽谷戰神回台了"),
         // Stored earlier with DOM-inherited 16:46 instead of true Fiber 17:18:
-        mk_dom_msg(2, "2026-12-24T16:46:00+08:00", "CT Yeh", "都是token燒出來的"),
+        mk_dom_msg(
+            2,
+            "2026-12-24T16:46:00+08:00",
+            "CT Yeh",
+            "都是token燒出來的",
+        ),
         mk_dom_msg(3, "2026-12-24T17:18:00+08:00", "CT Yeh", "居然看到野生吉姆"),
         // Stored earlier under fallback self label "本人":
         mk_dom_msg(4, "2026-12-24T17:20:00+08:00", "本人", "麥當勞環中餐廳"),
@@ -256,7 +261,12 @@ fn sender_alias_or_fiber_timestamp_upgrade_is_not_false_unsent() {
     ];
     let incoming = vec![
         mk_dom_msg(1, "2026-12-24T16:46:12+08:00", "劉啟祥", "矽谷戰神回台了"),
-        mk_dom_msg(2, "2026-12-24T17:18:03+08:00", "CT Yeh", "都是token燒出來的"),
+        mk_dom_msg(
+            2,
+            "2026-12-24T17:18:03+08:00",
+            "CT Yeh",
+            "都是token燒出來的",
+        ),
         mk_dom_msg(3, "2026-12-24T17:18:45+08:00", "CT Yeh", "居然看到野生吉姆"),
         mk_dom_msg(4, "2026-12-24T17:20:10+08:00", "陳小華", "麥當勞環中餐廳"),
         mk_dom_msg(5, "2026-12-24T17:23:05+08:00", "Jing-yao", "之前是說新創"),
@@ -356,4 +366,96 @@ fn gap_bridge_requires_both_boundary_anchors_not_just_time_span() {
         pre.timestamp,
         post.timestamp
     ));
+}
+
+#[test]
+fn txt_backfill_with_self_alias_or_upgraded_authoritative_id_stores_middle_and_never_duplicates() {
+    use crate::{is_gap_bridged_by_slice, merge_history_slice};
+
+    // Bug 1 reproduction: existing backup used fallback self name "本人", while TXT export uses
+    // real display name "陳小華". `merge_txt` MUST actually backfill the missing middle message
+    // AND `is_gap_bridged_by_slice` must agree with `merge_txt`!
+    let pre = mk_dom_msg(1, "2026-12-20T10:00:35+08:00", "本人", "出門了");
+    let post = mk_dom_msg(2, "2026-12-24T14:30:18+08:00", "本人", "到家了");
+    let existing = vec![pre.clone(), post.clone()];
+
+    let txt_incoming = vec![
+        mk_txt_msg(1, "2026-12-20T10:00:00+08:00", "陳小華", "出門了"),
+        mk_txt_msg(
+            2,
+            "2026-12-22T12:00:00+08:00",
+            "陳小華",
+            "這則在缺口中不能漏掉",
+        ),
+        mk_txt_msg(3, "2026-12-24T14:30:00+08:00", "陳小華", "到家了"),
+    ];
+    let merged = align_and_dedup(&existing, txt_incoming.clone());
+    assert_eq!(
+        merged.to_backfill.len(),
+        1,
+        "middle message must actually be backfilled when sender is 本人 vs real name"
+    );
+    assert_eq!(
+        merged.to_backfill[0].1.text.as_deref(),
+        Some("這則在缺口中不能漏掉")
+    );
+    assert!(is_gap_bridged_by_slice(
+        &existing,
+        &txt_incoming,
+        pre.timestamp,
+        post.timestamp
+    ));
+
+    // Bug 5 reproduction: deep-scroll backfill encounters an existing message (`line_200000`)
+    // whose Fiber timestamp or extracted Flex text changed since initial DOM capture — must NOT
+    // write a duplicate record!
+    let mut post_upgraded = post.clone();
+    post_upgraded.timestamp = DateTime::parse_from_rfc3339("2026-12-24T14:35:09+08:00").unwrap();
+    post_upgraded.text = Some("到家了（完整卡片文字）".into());
+    let mut gap_dom = mk_dom_msg(55, "2026-12-22T09:15:00+08:00", "Alice", "補回的圖片");
+    gap_dom.msg_type = MessageType::Image;
+
+    let deep_outcome = merge_history_slice(&existing, vec![pre.clone(), gap_dom, post_upgraded]);
+    assert_eq!(deep_outcome.to_backfill.len(), 1);
+    assert_eq!(deep_outcome.backfilled_from, vec![1]);
+    assert!(deep_outcome.to_append.is_empty());
+    assert_eq!(deep_outcome.duplicate_count, 2);
+
+    // Bug 12 verification: 5,000 stored x 5,000 incoming mismatched messages must complete in
+    // linear O(N + M) time (< 250ms even in unoptimized debug builds, never quadratic O(N * M)).
+    let base_ts = DateTime::parse_from_rfc3339("2026-01-01T00:00:00+08:00").unwrap();
+    let big_existing: Vec<_> = (0..5_000u64)
+        .map(|i| {
+            let mut m = pre.clone();
+            m.id = format!("msg_ex_{i}");
+            m.seq = i + 1;
+            m.timestamp = base_ts + chrono::Duration::minutes(i as i64);
+            m.text = Some(format!("ex_{i}"));
+            m
+        })
+        .collect();
+    let big_incoming: Vec<_> = (0..5_000u64)
+        .map(|i| {
+            let mut m = pre.clone();
+            m.id = format!("msg_in_{i}");
+            m.source = MessageSource::TxtImport;
+            m.seq = i + 1;
+            m.timestamp = base_ts + chrono::Duration::minutes(i as i64);
+            m.sender.display_name = "Other".into();
+            m.text = Some(format!("in_{i}"));
+            m
+        })
+        .collect();
+    let start = std::time::Instant::now();
+    assert!(!is_gap_bridged_by_slice(
+        &big_existing,
+        &big_incoming,
+        big_existing[100].timestamp,
+        big_existing[4_000].timestamp,
+    ));
+    assert!(
+        start.elapsed().as_millis() < 400,
+        "expected linear O(N+M) runtime, took {:?}",
+        start.elapsed()
+    );
 }

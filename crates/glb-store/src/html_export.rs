@@ -258,7 +258,9 @@ main {{
                         format!(
                             "{}: {}",
                             orig.sender.display_name,
-                            orig.text.as_deref().unwrap_or_else(|| orig.msg_type.as_str())
+                            orig.text
+                                .as_deref()
+                                .unwrap_or_else(|| orig.msg_type.as_str())
                         )
                     })
                 } else {

@@ -15,9 +15,9 @@ pub const MAX_RULE_PACK_BYTES: usize = 64 * 1024;
 const MAX_SELECTOR_LEN: usize = 512;
 const RULE_PACK_SIGNING_DOMAIN: &[u8] = b"GLB-RULEPACK-V1\n";
 
-/// Default pinned Ed25519 public key (32 bytes, Base64) for official Glacier rule-pack releases.
-/// Self-hosted deployments can override this via the `GLB_RULES_PUBLIC_KEY` environment variable.
-const DEFAULT_RULES_ED25519_PUBKEY_B64: &str = "r7G6mQ3xN9pW2vK8zL4tY1cH5jF0dB6sA3eM7uP9qR4=";
+/// Default pinned Ed25519 public key (32-byte RFC 8410 curve point, Base64) for official Glacier
+/// rule-pack releases. Self-hosted deployments can override via `GLB_RULES_PUBLIC_KEY`.
+const DEFAULT_RULES_ED25519_PUBKEY_B64: &str = "mBwxRJLzAzFIqcXW32xo+FklawDVflbxmAzZcM3aoas=";
 
 fn default_min_app_version() -> String {
     "0.1.0".to_string()
@@ -160,12 +160,17 @@ impl ChromeExtRulePack {
             .decode(sig_b64)
             .context("規則包數位簽章 Base64 解碼失敗")?;
         if sig_bytes.len() != 64 {
-            bail!("規則包 Ed25519 數位簽章長度無效（{} bytes）", sig_bytes.len());
+            bail!(
+                "規則包 Ed25519 數位簽章長度無效（{} bytes）",
+                sig_bytes.len()
+            );
         }
         let msg = self.canonical_signing_bytes()?;
         UnparsedPublicKey::new(&ED25519, pubkey_32)
             .verify(&msg, &sig_bytes)
-            .map_err(|_| anyhow::anyhow!("規則包 Ed25519 數位簽章驗證失敗，拒絕套用可能遭竄改的規則"))
+            .map_err(|_| {
+                anyhow::anyhow!("規則包 Ed25519 數位簽章驗證失敗，拒絕套用可能遭竄改的規則")
+            })
     }
 
     /// Use the previously downloaded signed rule pack, unless it is unsigned, tampered,
@@ -247,9 +252,7 @@ impl ChromeExtRulePack {
         if let Some(len) = resp.content_length()
             && len > MAX_RULE_PACK_BYTES as u64
         {
-            bail!(
-                "遠端規則包大小 ({len} bytes) 超過安全上限 ({MAX_RULE_PACK_BYTES} bytes)"
-            );
+            bail!("遠端規則包大小 ({len} bytes) 超過安全上限 ({MAX_RULE_PACK_BYTES} bytes)");
         }
 
         let mut body = Vec::new();
@@ -334,6 +337,10 @@ mod tests {
         assert!(r.rule_version >= 1);
         assert_eq!(r.min_app_version, "0.1.0");
         assert!(r.ensure_supported().is_ok());
+        // Verify that the default pinned Ed25519 public key is a valid curve point and verifies
+        // the builtin rule pack's Ed25519 signature end-to-end:
+        let default_pk = decode_ed25519_pubkey(DEFAULT_RULES_ED25519_PUBKEY_B64).unwrap();
+        r.verify_signature_with_key(&default_pk).unwrap();
         assert!(is_semver_at_least("0.1.0", "0.1.0"));
         assert!(is_semver_at_least("0.2.0", "0.1.5"));
         assert!(!is_semver_at_least("0.1.0", "0.2.0"));

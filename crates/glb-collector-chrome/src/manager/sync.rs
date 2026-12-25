@@ -48,6 +48,20 @@ enum ChatOutcome {
     DeferredUnread,
 }
 
+/// RAII guard ensuring `CollectorPhase::Syncing` and `current_sync_chat` are always reset to
+/// `CollectorPhase::LoggedIn` even if the calling async task is cancelled/dropped mid-await.
+struct SyncPhaseGuard<'a>(&'a CollectorManager);
+
+impl Drop for SyncPhaseGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.write_state();
+        st.current_sync_chat = None;
+        if st.phase == CollectorPhase::Syncing {
+            st.phase = CollectorPhase::LoggedIn;
+        }
+    }
+}
+
 impl CollectorManager {
     /// Execute a manual incremental backup pass across selected chat rooms right now
     /// (unread chats are also backed up immediately).
@@ -71,16 +85,14 @@ impl CollectorManager {
             st.error_message = None;
             st.current_sync_chat = None;
         }
+        let phase_guard = SyncPhaseGuard(self);
 
         let result = self.sync_all_chats(is_scheduled).await;
 
+        let still_syncing = self.phase() == CollectorPhase::Syncing;
+        drop(phase_guard);
+
         let mut st = self.write_state();
-        st.current_sync_chat = None;
-        // Any other phase was set on purpose meanwhile: logout, shutdown or session expiry.
-        let still_syncing = st.phase == CollectorPhase::Syncing;
-        if still_syncing {
-            st.phase = CollectorPhase::LoggedIn;
-        }
         match &result {
             Ok(summary) => {
                 st.last_failure = None;
@@ -303,8 +315,8 @@ impl CollectorManager {
     }
 
     /// Explicitly retry bridging an unanchored `HistoryGap` for `chat_id` by opening the chat in
-    /// Chrome and scrolling up to `DEEP_RETRY_SCROLL_PAGES` (24 pages), backfilling middle holes.
-    /// Returns `(bridged, backfilled_count)`.
+    /// Chrome and scrolling up to `DEEP_RETRY_SCROLL_PAGES` (24 pages), backfilling middle holes
+    /// together with captured images and file attachments. Returns `(bridged, backfilled_count)`.
     pub async fn retry_history_gap(&self, chat_id: &str) -> Result<(bool, usize)> {
         let _op = self.op_lock.lock().await;
         let (target_title, target_gaps, self_name, auto_media) = {
@@ -334,89 +346,130 @@ impl CollectorManager {
             st.current_sync_chat = Some(title.clone());
             (title, matching, self_name, auto_media)
         };
+        let phase_guard = SyncPhaseGuard(self);
 
-        let run = async {
-            let cid_for_history = chat_id.to_string();
-            let existing_before = self
-                .with_store(move |store| store.read_messages_jsonl_on_disk(&cid_for_history))
-                .await?;
+        let cid_for_history = chat_id.to_string();
+        let existing_before = self
+            .with_store(move |store| store.read_messages_jsonl_on_disk(&cid_for_history))
+            .await?;
 
+        let run = {
             let mut guard = self.session.lock().await;
             let sess = self.ensure_session(&mut guard).await?;
-            let page = self.open_logged_in_page(sess).await?;
-            if !page.open_chat(&target_title).await? {
-                let _ = sess.park_idle().await;
-                bail!("在 LINE 聊天室列表中找不到「{target_title}」");
-            }
-            pause_between(1150, 1500).await;
-
-            let cid = chat_id.to_string();
-            let to_records = |room: ExtractedRoom| {
-                let title = match room.title.trim() {
-                    "" => target_title.trim(),
-                    t => t,
-                };
-                build_records(&cid, title, &self_name, room.items)
-            };
-
-            let all_bridged = |records: &RoomRecords| {
-                !records.messages.is_empty()
-                    && target_gaps.iter().all(|g| {
-                        glb_dedup::is_gap_bridged_by_slice(
-                            &existing_before,
-                            &records.messages,
-                            g.after_timestamp,
-                            g.before_timestamp,
-                        )
-                    })
-            };
-
-            let mut records = to_records(page.extract_room(&target_title, auto_media).await?);
-            for _ in 0..DEEP_RETRY_SCROLL_PAGES {
-                if all_bridged(&records) || !page.scroll_room_up().await? {
-                    break;
-                }
-                sleep(Duration::from_millis(950)).await;
-                let next = to_records(page.extract_room(&target_title, auto_media).await?);
-                if next.messages.len() <= records.messages.len() {
-                    break;
-                }
-                records = next;
-            }
+            let res = self
+                .retry_gap_on_page(
+                    sess,
+                    chat_id,
+                    &target_title,
+                    &target_gaps,
+                    &existing_before,
+                    &self_name,
+                    auto_media,
+                )
+                .await;
+            // Always navigate away from the open chat room so incoming messages are never marked read.
             let _ = sess.park_idle().await;
+            res
+        };
 
-            if records.messages.is_empty() {
-                return Ok((false, 0));
-            }
-            let RoomRecords { chat, messages, .. } = records;
-            let captured_for_verify = messages.clone();
-            let outcome = self
-                .with_store(move |store| store.ingest_history_backfill(chat, messages))
-                .await?;
-            let _ = self.resolve_history_gaps_verified(
-                chat_id,
-                &existing_before,
-                &captured_for_verify,
-            );
-            let remaining = self
-                .read_state()
-                .history_gaps
-                .iter()
-                .filter(|g| g.chat_id == chat_id)
-                .count();
-            Ok((remaining == 0, outcome.result.backfilled_count))
-        }
-        .await;
+        let still_syncing = self.phase() == CollectorPhase::Syncing;
+        drop(phase_guard);
 
-        let mut st = self.write_state();
-        st.current_sync_chat = None;
-        if st.phase == CollectorPhase::Syncing {
-            st.phase = CollectorPhase::LoggedIn;
-        }
-        if let Err(ref err) = run {
-            st.error_message = Some(format!("{err:#}"));
+        if let Err(ref err) = run
+            && still_syncing
+        {
+            self.write_state().error_message = Some(format!("{err:#}"));
         }
         run
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn retry_gap_on_page(
+        &self,
+        sess: &LineBrowserSession,
+        chat_id: &str,
+        target_title: &str,
+        target_gaps: &[HistoryGap],
+        existing_before: &[MessageRecord],
+        self_name: &str,
+        auto_media: bool,
+    ) -> Result<(bool, usize)> {
+        if auto_media && let Err(err) = sess.configure_download_dir(&self.paths.downloads).await {
+            warn!("File attachments cannot be downloaded during gap retry: {err:#}");
+        }
+        let page = self.open_logged_in_page(sess).await?;
+        // Switch from the default Friends tab to the Chats tab before looking up `target_title`:
+        let _ = page.chat_list().await?;
+        if !page.open_chat(target_title).await? {
+            bail!("在 LINE 聊天室列表中找不到「{target_title}」");
+        }
+        pause_between(1150, 1500).await;
+
+        let cid = chat_id.to_string();
+        let to_records = |room: ExtractedRoom| {
+            let title = match room.title.trim() {
+                "" => target_title.trim(),
+                t => t,
+            };
+            build_records(&cid, title, self_name, room.items)
+        };
+
+        let all_bridged = |records: &RoomRecords| {
+            !records.messages.is_empty()
+                && target_gaps.iter().all(|g| {
+                    glb_dedup::is_gap_bridged_by_slice(
+                        existing_before,
+                        &records.messages,
+                        g.after_timestamp,
+                        g.before_timestamp,
+                    )
+                })
+        };
+
+        let mut records = to_records(page.extract_room(target_title, auto_media).await?);
+        for _ in 0..DEEP_RETRY_SCROLL_PAGES {
+            if self.phase() != CollectorPhase::Syncing {
+                bail!("備份已中止");
+            }
+            if all_bridged(&records) || !page.scroll_room_up().await? {
+                break;
+            }
+            sleep(Duration::from_millis(950)).await;
+            let next = to_records(page.extract_room(target_title, auto_media).await?);
+            if next.messages.len() <= records.messages.len() {
+                break;
+            }
+            records = next;
+        }
+
+        if records.messages.is_empty() {
+            return Ok((false, 0));
+        }
+        let RoomRecords {
+            chat,
+            messages,
+            media,
+        } = records;
+        let captured = messages.clone();
+        let outcome = self
+            .with_store(move |store| store.ingest_history_backfill(chat, messages))
+            .await?;
+
+        if auto_media && outcome.result.appended_count > 0 {
+            let _ = self
+                .attach_captured_media(chat_id, &captured, media, &outcome)
+                .await?;
+            let _ = self.download_files(&page, chat_id, captured.len()).await?;
+        }
+
+        let _ = self.resolve_history_gaps_verified(chat_id, existing_before, &captured);
+        let remaining = self
+            .read_state()
+            .history_gaps
+            .iter()
+            .filter(|g| g.chat_id == chat_id)
+            .count();
+        Ok((remaining == 0, outcome.result.backfilled_count))
     }
 
     /// Capture the open room, scrolling up until it connects with the stored history. Returns the
@@ -457,6 +510,9 @@ impl CollectorManager {
                 && glb_dedup::has_anchor_overlap(&history, &records.messages)
         };
         for _ in 0..max_scroll_pages {
+            if self.phase() != CollectorPhase::Syncing {
+                bail!("備份已中止");
+            }
             if has_verified_anchor(&records) || !page.scroll_room_up().await? {
                 break;
             }

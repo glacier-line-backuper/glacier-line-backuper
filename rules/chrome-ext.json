@@ -31,5 +31,6 @@
     "video_wrap": "[class*=\"videoMessageContent-module__content_wrap__\"]",
     "audio_wrap": "[class*=\"audioMessageContent-module__content_wrap__\"]",
     "file_name": "[class*=\"fileMessageContent-module__name__\"]"
-  }
+  },
+  "signature": "MWhY39D3WZPiTvxYiWnqLip/Fox1Y3YFcj5cNoC+i056kc4NAJDOATNfE5BMj2jKz9ruWIsgrVOsA1ysu/9JDQ=="
 }

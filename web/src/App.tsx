@@ -47,6 +47,7 @@ export function App() {
   const [wizardOpen, setWizardOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
+  const [dataRevision, setDataRevision] = useState(0);
   const selfNames = useSelfNames();
 
   useEffect(() => {
@@ -106,12 +107,14 @@ export function App() {
     setCaps(nextCaps);
     setStatus(nextStatus);
     setChats(nextChats);
+    setDataRevision((r) => r + 1);
     setChatTarget((prev) => prev ?? (nextChats[0] ? { chatId: nextChats[0].chat_id } : null));
   }, []);
 
   const collectorCtl = useCollector(access === 'open', run, load);
   const { collector } = collectorCtl;
   const lastSyncAt = collector?.last_sync?.finished_at ?? null;
+  const refreshKey = `${lastSyncAt ?? ''}:${dataRevision}`;
 
   // Initially, and whenever a backup has finished.
   useEffect(() => {
@@ -237,11 +240,11 @@ export function App() {
               onRetryGap={handleRetryHistoryGap}
               onDismissGap={handleDismissHistoryGap}
               onOpenImport={() => setTab('import')}
-              refreshKey={lastSyncAt}
+              refreshKey={refreshKey}
               selfNames={selfNames}
             />
           )}
-          {tab === 'media' && <MediaPage chats={chatList} refreshKey={lastSyncAt} />}
+          {tab === 'media' && <MediaPage chats={chatList} refreshKey={refreshKey} />}
           {/* Stays mounted to keep the results while the user looks at a hit. */}
           <div style={{ display: tab === 'search' ? 'contents' : 'none' }}>
             <SearchPage chats={chatList} />

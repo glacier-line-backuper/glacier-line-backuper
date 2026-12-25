@@ -88,9 +88,7 @@ fn validate_bind_auth(
         .iter()
         .any(|weak| trimmed.eq_ignore_ascii_case(weak))
     {
-        bail!(
-            "拒絕啟動：GLB_AUTH_PASSWORD 不可使用預設範例或常見弱密碼，請更換為自訂強密碼"
-        );
+        bail!("拒絕啟動：GLB_AUTH_PASSWORD 不可使用預設範例或常見弱密碼，請更換為自訂強密碼");
     }
     Ok(())
 }
