@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { api, BackupGap, ChatInfo, ChatSummary, MessageRecord } from '../api';
+import { api, BackupGap, ChatInfo, ChatSummary, HistoryGap, MessageRecord } from '../api';
 import { useApp } from '../AppContext';
 import { Cabinet } from '../components/Cabinet';
 import { ChatList } from '../components/ChatList';
@@ -37,12 +37,26 @@ interface ChatsPageProps {
   chats: ChatSummary[];
   target: ChatTarget | null;
   gaps: BackupGap[];
+  historyGaps: HistoryGap[];
+  canRetryGap: boolean;
+  onRetryGap: (chatId: string) => void;
+  onOpenImport: () => void;
   /** Changes when a backup has finished. */
   refreshKey: string | null;
   selfNames: SelfNames;
 }
 
-export function ChatsPage({ chats, target, gaps, refreshKey, selfNames }: ChatsPageProps) {
+export function ChatsPage({
+  chats,
+  target,
+  gaps,
+  historyGaps,
+  canRetryGap,
+  onRetryGap,
+  onOpenImport,
+  refreshKey,
+  selfNames,
+}: ChatsPageProps) {
   const { t, run, load, openChat } = useApp();
   const [conversation, setConversation] = useState<Conversation | null>(null);
   const [showCabinet, setShowCabinet] = useStoredState('glb.showCabinet', false, sessionStorage);
@@ -179,6 +193,9 @@ export function ChatsPage({ chats, target, gaps, refreshKey, selfNames }: ChatsP
     });
 
   const latestGap = gaps.at(-1);
+  const chatHistoryGaps = conversation
+    ? historyGaps.filter((g) => g.chat_id === conversation.info.chat_id)
+    : [];
   const mediaCount = conversation?.messages.filter((m) => m.media).length ?? 0;
   return (
     <div className="chats-shell">
@@ -205,6 +222,44 @@ export function ChatsPage({ chats, target, gaps, refreshKey, selfNames }: ChatsP
                 {latestGap.resumed_at ? formatTimestamp(latestGap.resumed_at) : t.gapOngoing}
               </div>
             )}
+            {chatHistoryGaps.map((g) => (
+              <div
+                key={`${g.chat_id}-${g.after_timestamp}`}
+                className="gap-strip"
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                }}
+              >
+                <span>
+                  {t.historyGapTitle}：{formatTimestamp(g.after_timestamp)} →{' '}
+                  {formatTimestamp(g.before_timestamp)}
+                </span>
+                <span style={{ display: 'flex', gap: 6 }}>
+                  {canRetryGap && (
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: '3px 8px', fontSize: 12 }}
+                      onClick={() => onRetryGap(g.chat_id)}
+                    >
+                      {t.historyGapRetryBtn}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ padding: '3px 8px', fontSize: 12 }}
+                    onClick={onOpenImport}
+                  >
+                    {t.historyGapImportBtn}
+                  </button>
+                </span>
+              </div>
+            ))}
             <input
               ref={attachInputRef}
               type="file"

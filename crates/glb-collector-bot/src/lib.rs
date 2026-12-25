@@ -135,9 +135,11 @@ pub fn compute_line_signature(channel_secret: &str, raw_body: &[u8]) -> String {
 }
 
 /// Media announced by a webhook event and still to be fetched from the LINE Data API.
+/// Keyed by permanent `message_id` (`line_<id>`) rather than `seq`, so concurrent TXT backfills
+/// renumbering the chat cannot cause the media to land on a different message.
 struct PendingDownload {
     chat_id: String,
-    seq: u64,
+    message_id: String,
     line_message_id: String,
     file_name: Option<String>,
     msg_type: MessageType,
@@ -226,7 +228,7 @@ fn ingest_batches(
             if incoming.has_line_content {
                 downloads.push(PendingDownload {
                     chat_id: chat_id.clone(),
-                    seq: stored.seq,
+                    message_id: stored.id,
                     line_message_id: incoming.line_message_id.clone(),
                     file_name: incoming.file_name.clone(),
                     msg_type: stored.msg_type,
@@ -354,7 +356,8 @@ async fn download_and_attach(
         format!("bot_{}.{ext}", item.line_message_id)
     });
     let upload = MediaUpload {
-        target_seq: Some(item.seq),
+        target_id: Some(item.message_id),
+        target_seq: None,
         filename,
         mime,
         bytes,
@@ -537,6 +540,31 @@ mod tests {
             .query_messages("bot_group_C1234567890abcdef", glb_store::MessageWindow::Latest, 10)
             .unwrap();
         assert!(msgs[0].unsent);
+
+        // Same webhook payload containing duplicate event IDs within a single HTTP request must
+        // append only 1 message (same-batch dedup + store uniqueness):
+        let dup_batch_payload = br#"{
+            "events": [
+                {
+                    "type": "message",
+                    "timestamp": 1735089620000,
+                    "source": { "type": "group", "groupId": "C1234567890abcdef", "userId": "U9876543210fedcba" },
+                    "message": { "id": "5400099", "type": "text", "text": "same-batch duplicate" }
+                },
+                {
+                    "type": "message",
+                    "timestamp": 1735089620000,
+                    "source": { "type": "group", "groupId": "C1234567890abcdef", "userId": "U9876543210fedcba" },
+                    "message": { "id": "5400099", "type": "text", "text": "same-batch duplicate" }
+                }
+            ]
+        }"#;
+        let summary4 = ingest_webhook_payload(Arc::clone(&store), &cfg, dup_batch_payload)
+            .await
+            .unwrap();
+        assert_eq!(summary4.events_received, 2);
+        assert_eq!(summary4.messages_appended, 1);
+        assert_eq!(store.stats().unwrap(), (1, 3));
         assert_eq!(msgs[0].text.as_deref(), Some("專案群組自動備份測試"));
     }
 }

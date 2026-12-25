@@ -41,10 +41,16 @@ impl DedupOutcome {
         keep: impl Fn(usize, &MessageRecord) -> bool,
     ) -> Self {
         let total = incoming.len();
+        let mut seen_ids: HashSet<String> = existing
+            .iter()
+            .filter(|m| !uses_synthetic_id(m))
+            .map(|m| m.id.clone())
+            .collect();
         let mut next_seq = next_seq(existing);
         let mut out = Self::default();
         for (idx, mut msg) in incoming.into_iter().enumerate() {
-            if keep(idx, &msg) {
+            let has_auth_id = !uses_synthetic_id(&msg);
+            if keep(idx, &msg) && (!has_auth_id || seen_ids.insert(msg.id.clone())) {
                 msg.seq = next_seq;
                 next_seq += 1;
                 out.to_append.push(msg);
@@ -94,6 +100,18 @@ fn fingerprints(messages: &[MessageRecord]) -> Vec<Fingerprint> {
 /// and therefore say nothing about message identity across collections.
 pub(crate) fn uses_synthetic_id(msg: &MessageRecord) -> bool {
     msg.source == MessageSource::TxtImport || msg.id.starts_with("msg_")
+}
+
+/// Merge a deep-scrolled historical capture across the entire stored conversation so unanchored
+/// middle intervals (`HistoryGap`) are backfilled in place without duplicating newer messages.
+pub fn merge_history_slice(
+    existing: &[MessageRecord],
+    incoming: Vec<MessageRecord>,
+) -> DedupOutcome {
+    if incoming.is_empty() || existing.is_empty() {
+        return DedupOutcome::append_only(existing, incoming, |_, _| true);
+    }
+    txt_merge::merge_txt(existing, incoming)
 }
 
 /// Work out which `incoming` messages are missing from the canonical `existing` history.

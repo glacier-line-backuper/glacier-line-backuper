@@ -35,6 +35,7 @@ pub(crate) async fn list(
 
 #[derive(Deserialize)]
 pub(crate) struct AttachRequest {
+    target_id: Option<String>,
     target_seq: Option<u64>,
     filename: String,
     mime: Option<String>,
@@ -50,6 +51,7 @@ pub(crate) async fn attach(
         .decode(req.data_base64.trim())
         .map_err(|e| ApiError::bad_request(format!("媒體 Base64 解碼失敗: {e}")))?;
     let upload = MediaUpload {
+        target_id: non_blank(req.target_id),
         target_seq: req.target_seq,
         filename: req.filename,
         mime: req.mime,

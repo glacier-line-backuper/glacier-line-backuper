@@ -14,6 +14,7 @@ use std::time::Duration;
 use tracing::info;
 
 const CFT_GOOD_VERSIONS_URL: &str = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
+const MAX_CRX_DOWNLOAD_BYTES: usize = 80 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct CftResponse {
@@ -169,7 +170,7 @@ pub async fn ensure_line_extension(runtime_dir: &Path, force_refresh: bool) -> R
         .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .build()?;
 
-    let resp = client
+    let mut resp = client
         .get(&url)
         .send()
         .await
@@ -177,12 +178,24 @@ pub async fn ensure_line_extension(runtime_dir: &Path, force_refresh: bool) -> R
         .error_for_status()
         .context("Chrome Web Store returned error status for CRX download")?;
 
-    let bytes = resp
-        .bytes()
+    if let Some(len) = resp.content_length()
+        && len > MAX_CRX_DOWNLOAD_BYTES as u64
+    {
+        bail!("CRX download size ({len} bytes) exceeds safety limit");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .context("Failed to read CRX response body")?;
+        .context("Failed while streaming CRX response body")?
+    {
+        if bytes.len() + chunk.len() > MAX_CRX_DOWNLOAD_BYTES {
+            bail!("CRX download stream exceeded {MAX_CRX_DOWNLOAD_BYTES} bytes");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     info!(
-        "Downloaded CRX payload ({} bytes), unpacking...",
+        "Downloaded CRX payload ({} bytes), verifying signature & unpacking...",
         bytes.len()
     );
 

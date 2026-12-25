@@ -12,7 +12,11 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 pub struct MediaUpload {
-    /// Message to attach to; `None` picks the message by file name or matching placeholder.
+    /// Authoritative/permanent message ID (`id`, e.g. `line_<messageId>`) to attach to, resolved
+    /// under the store write lock so concurrent TXT historical backfills renumbering `seq` can
+    /// never shift an attachment onto the wrong message.
+    pub target_id: Option<String>,
+    /// Fallback `seq` lookup (e.g. explicit UI click on a bubble); ignored when `target_id` is set.
     pub target_seq: Option<u64>,
     pub filename: String,
     pub mime: Option<String>,
@@ -54,11 +58,12 @@ impl BackupStore {
                 for rec in updated {
                     tx.execute(
                         "UPDATE messages SET media_json = ?1, msg_type = ?2
-                         WHERE chat_id = ?3 AND seq = ?4",
+                         WHERE chat_id = ?3 AND id = ?4 AND seq = ?5",
                         params![
                             serde_json::to_string(&rec.media)?,
                             rec.msg_type.as_str(),
                             chat_id,
+                            &rec.id,
                             rec.seq as i64
                         ],
                     )?;
@@ -93,7 +98,13 @@ fn attach_one(
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| guess_mime_from_filename(&filename).to_string());
     let inferred_type = MessageType::from_mime(&mime);
-    let idx = find_target(messages, upload.target_seq, &upload.filename, inferred_type)?;
+    let idx = find_target(
+        messages,
+        upload.target_id.as_deref(),
+        upload.target_seq,
+        &upload.filename,
+        inferred_type,
+    )?;
     let sha256 = sha256_hex(&upload.bytes);
 
     // Content-addressed reuse: stickers and re-forwarded files are stored once per chat.
@@ -122,10 +133,17 @@ fn attach_one(
 
 fn find_target(
     messages: &[MessageRecord],
+    target_id: Option<&str>,
     target_seq: Option<u64>,
     filename: &str,
     media_type: MessageType,
 ) -> Result<usize> {
+    if let Some(id) = target_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return messages
+            .iter()
+            .position(|m| m.id == id)
+            .with_context(|| format!("找不到訊息識別碼 {id}"));
+    }
     if let Some(seq) = target_seq {
         return messages
             .iter()

@@ -11,17 +11,18 @@
 
 ```bash
 cd apps/server
-# 1. 編輯 docker-compose.yml，務必修改 GLB_AUTH_PASSWORD 與 VNC_PASSWORD
+cp .env.example .env
+# 1. 編輯 .env，填入高強度 GLB_AUTH_PASSWORD（至少 8 碼）與 VNC_PASSWORD（未設定時拒絕啟動）
 docker compose up -d --build
 ```
 
-啟動後以瀏覽器開啟 `http://<你的主機IP>:8080`，輸入 `GLB_AUTH_PASSWORD` 即可登入管理介面並於「**自動備份**」頁面掃碼綁定 LINE。
+`docker-compose.yml` 預設將管理端（`:8080`）與 noVNC（`:5800`）皆僅綁定於 `127.0.0.1`。建議透過本機瀏覽器開啟 `http://127.0.0.1:8080`，或經由 SSH 通道、Tailscale（可於 `.env` 設定 `GLB_HOST_BIND=<Tailscale_IP>`）及啟用 TLS 的反向代理存取，輸入 `GLB_AUTH_PASSWORD` 即可登入並於「**自動備份**」頁面掃碼綁定 LINE。
 
 ## 安全性建議
 > ⚠️ 容器內保存已登入的 LINE 工作階段，**切勿將 8080 或 5800 埠直接無保護暴露於公網**。
 
-- 務必設定強密碼 `GLB_AUTH_PASSWORD` 與 `VNC_PASSWORD`。
-- `docker-compose.yml` 預設將 noVNC（`:5800`）僅綁定於 `127.0.0.1`。
+- `glb-server` 綁定非本機位址（如 `0.0.0.0:8080`）時**強制要求設定至少 8 碼之 `GLB_AUTH_PASSWORD`**，未設定或使用範例弱密碼時將直接拒絕啟動。
+- `docker-compose.yml` 預設將 `:8080` 與 noVNC（`:5800`）皆僅綁定於 `127.0.0.1`。
 - 建議透過 **Tailscale / WireGuard** 存取，或置於啟用 HTTPS（TLS）與雙重驗證的反向代理（Caddy / Nginx / Cloudflare Tunnel）後方。
 
 ## 與大眾版 Desktop 互相遷移

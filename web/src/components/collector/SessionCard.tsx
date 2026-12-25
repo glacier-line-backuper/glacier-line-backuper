@@ -62,6 +62,8 @@ export function SessionCard({ collector, collectorCtl: { runAction } }: SessionC
               ` · 🔴 ${sync.chats_deferred_unread} ${t.syncDeferredUnreadLabel}`}
             {(sync.unsent_detected ?? 0) > 0 &&
               ` · ⚠️ ${sync.unsent_detected} ${t.syncUnsentCaughtLabel}`}
+            {(sync.history_gaps_detected ?? 0) > 0 &&
+              ` · 🧩 ${sync.history_gaps_detected} ${t.syncHistoryGapsLabel}`}
             {(sync.chats_failed ?? 0) > 0 &&
               ` · ❌ ${sync.chats_failed} ${t.syncFailedLabel}`}
             ）

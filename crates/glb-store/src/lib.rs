@@ -23,7 +23,7 @@ pub use query::{MessageWindow, SearchFilter};
 use anyhow::{Context, Result};
 use canonical::{MessageLog, read_chat_info, sanitize_path_segment, write_chat_info};
 use chrono::Local;
-use glb_dedup::align_and_dedup;
+use glb_dedup::{DedupOutcome, align_and_dedup, merge_history_slice};
 use glb_model::{
     BackupManifest, ChatInfo, Edition, FORMAT_VERSION, ImportResult, MessageRecord, Sender,
 };
@@ -161,6 +161,25 @@ impl BackupStore {
         incoming_chat: ChatInfo,
         incoming_messages: Vec<MessageRecord>,
     ) -> Result<IngestOutcome> {
+        self.ingest_with_strategy(incoming_chat, incoming_messages, align_and_dedup)
+    }
+
+    /// Merge a deep-scrolled historical slice into canonical `messages.jsonl`, filling middle
+    /// `HistoryGap` holes in place (renumbering `seq` when earlier messages are inserted).
+    pub fn ingest_history_backfill(
+        &self,
+        incoming_chat: ChatInfo,
+        incoming_messages: Vec<MessageRecord>,
+    ) -> Result<IngestOutcome> {
+        self.ingest_with_strategy(incoming_chat, incoming_messages, merge_history_slice)
+    }
+
+    fn ingest_with_strategy(
+        &self,
+        incoming_chat: ChatInfo,
+        incoming_messages: Vec<MessageRecord>,
+        dedup_fn: impl FnOnce(&[MessageRecord], Vec<MessageRecord>) -> DedupOutcome,
+    ) -> Result<IngestOutcome> {
         let _write = self.write_guard();
         let chat_id = incoming_chat.chat_id.clone();
         let chat_dir = self.chat_dir(&chat_id);
@@ -172,10 +191,10 @@ impl BackupStore {
         };
         let mut log = MessageLog::load(&chat_dir)?;
         let parsed_count = incoming_messages.len();
-        let outcome = align_and_dedup(&log.records, incoming_messages);
+        let outcome = dedup_fn(&log.records, incoming_messages);
         let backfilled_count = outcome.to_backfill.len();
         let unsent_seqs = outcome.newly_unsent_seqs;
-        let mut appended = outcome.to_append;
+        let appended = outcome.to_append;
 
         for m in &mut log.records {
             m.unsent |= unsent_seqs.contains(&m.seq);
@@ -183,18 +202,35 @@ impl BackupStore {
         let renumbered = backfilled_count > 0;
         if renumbered {
             insert_backfill(&mut log.records, outcome.to_backfill);
-            for (offset, m) in appended.iter_mut().enumerate() {
-                m.seq = (log.records.len() + offset) as u64 + 1;
+            let mut backfill_ids = std::collections::HashSet::with_capacity(log.records.len());
+            for m in &mut log.records {
+                if m.id.starts_with("msg_") && backfill_ids.contains(&m.id) {
+                    m.id = format!("{}_s{}", m.id, m.seq);
+                }
+                backfill_ids.insert(m.id.clone());
             }
         }
         let mut seen_ids: std::collections::HashSet<String> =
             log.records.iter().map(|m| m.id.clone()).collect();
-        for m in &mut appended {
+        let mut next_seq = log.records.last().map_or(1, |m| m.seq + 1);
+        let mut kept_appended = Vec::with_capacity(appended.len());
+        let mut kept_from = Vec::with_capacity(outcome.appended_from.len());
+        let mut extra_dups = 0usize;
+        for (from_idx, mut m) in outcome.appended_from.into_iter().zip(appended) {
+            if !m.id.starts_with("msg_") && seen_ids.contains(&m.id) {
+                extra_dups += 1;
+                continue;
+            }
+            m.seq = next_seq;
+            next_seq += 1;
             if m.id.starts_with("msg_") && seen_ids.contains(&m.id) {
                 m.id = format!("{}_s{}", m.id, m.seq);
             }
             seen_ids.insert(m.id.clone());
+            kept_appended.push(m);
+            kept_from.push(from_idx);
         }
+        let appended = kept_appended;
 
         let manifest_path = self.backup_dir().join("manifest.json");
         self.commit_canonical(
@@ -237,10 +273,10 @@ impl BackupStore {
                 parsed_count,
                 appended_count: appended.len() + backfilled_count,
                 backfilled_count,
-                duplicate_count: outcome.duplicate_count,
+                duplicate_count: outcome.duplicate_count + extra_dups,
                 unsent_count: unsent_seqs.len(),
             },
-            appended: outcome.appended_from.into_iter().zip(appended).collect(),
+            appended: kept_from.into_iter().zip(appended).collect(),
         })
     }
 
@@ -337,10 +373,22 @@ impl BackupStore {
                 }
             };
             upsert_chat_row(&tx, &chat)?;
+            let mut seen_ids = std::collections::HashSet::with_capacity(log.records.len());
             for msg in &log.records {
+                if !msg.id.starts_with("msg_") && !seen_ids.insert(msg.id.clone()) {
+                    continue;
+                }
+                if msg.id.starts_with("msg_") && !seen_ids.insert(msg.id.clone()) {
+                    let mut disambiguated = msg.clone();
+                    disambiguated.id = format!("{}_s{}", msg.id, msg.seq);
+                    seen_ids.insert(disambiguated.id.clone());
+                    insert_message_row(&tx, &disambiguated)?;
+                    msg_cnt += 1;
+                    continue;
+                }
                 insert_message_row(&tx, msg)?;
+                msg_cnt += 1;
             }
-            msg_cnt += log.records.len();
             refresh_chat_aggregates(&tx, &chat.chat_id)?;
         }
         set_meta(&tx, META_BACKUP_DIR, &backup_dir.to_string_lossy())?;

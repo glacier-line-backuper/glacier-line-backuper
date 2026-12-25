@@ -320,6 +320,19 @@ pub struct BackupGap {
     pub resumed_at: Option<DateTime<FixedOffset>>,
 }
 
+/// Unanchored history interval inside a specific chat when a live DOM capture could not scroll far
+/// enough back to overlap with previously stored messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryGap {
+    pub chat_id: String,
+    pub chat_title: String,
+    pub detected_at: DateTime<FixedOffset>,
+    /// Timestamp of the newest message stored *before* the unanchored gap.
+    pub after_timestamp: DateTime<FixedOffset>,
+    /// Timestamp of the earliest message captured *after* the unanchored gap.
+    pub before_timestamp: DateTime<FixedOffset>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteChatEntry {
     pub title: String,
@@ -343,6 +356,8 @@ pub struct SyncSummary {
     pub images_saved: usize,
     #[serde(default)]
     pub unsent_detected: usize,
+    #[serde(default)]
+    pub history_gaps_detected: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -356,6 +371,8 @@ pub struct CollectorStatus {
     pub error_message: Option<String>,
     #[serde(default)]
     pub gaps: Vec<BackupGap>,
+    #[serde(default)]
+    pub history_gaps: Vec<HistoryGap>,
     pub config: CollectorConfig,
 }
 /// How long the user wants to pause automatic backups.

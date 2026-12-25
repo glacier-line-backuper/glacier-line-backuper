@@ -17,7 +17,8 @@ use crate::session::LineBrowserSession;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, FixedOffset, Local, Utc};
 use glb_model::{
-    BackupGap, CollectorConfig, CollectorPhase, CollectorStatus, RemoteChatEntry, SyncSummary,
+    BackupGap, CollectorConfig, CollectorPhase, CollectorStatus, HistoryGap, RemoteChatEntry,
+    SyncSummary,
 };
 use glb_store::{BackupStore, atomic_write};
 use serde::de::DeserializeOwned;
@@ -54,6 +55,7 @@ struct SharedState {
     last_failure: Option<(DateTime<FixedOffset>, u32)>,
     error_message: Option<String>,
     gaps: Vec<BackupGap>,
+    history_gaps: Vec<HistoryGap>,
     config: CollectorConfig,
     cached_remote_chats: Vec<RemoteChat>,
     chat_snapshots: BTreeMap<String, ChatListSnapshot>,
@@ -64,6 +66,7 @@ struct CollectorPaths {
     config: PathBuf,
     cookies: PathBuf,
     gaps: PathBuf,
+    history_gaps: PathBuf,
     snapshots: PathBuf,
     last_sync: PathBuf,
     rules: PathBuf,
@@ -78,6 +81,7 @@ impl CollectorPaths {
             config: dir.join("collector_config.json"),
             cookies: dir.join("session_cookies.json"),
             gaps: dir.join("gaps.json"),
+            history_gaps: dir.join("history_gaps.json"),
             snapshots: dir.join("chat_snapshots.json"),
             last_sync: dir.join("last_sync.json"),
             rules: dir.join("chrome-ext.json"),
@@ -128,6 +132,7 @@ impl CollectorManager {
                 last_failure: None,
                 error_message: None,
                 gaps: read_json(&paths.gaps).unwrap_or_default(),
+                history_gaps: read_json(&paths.history_gaps).unwrap_or_default(),
                 config: read_json(&paths.config).unwrap_or_default(),
                 cached_remote_chats: Vec::new(),
                 chat_snapshots,
@@ -230,6 +235,7 @@ impl CollectorManager {
             last_sync: st.last_sync.clone(),
             error_message: st.error_message.clone(),
             gaps: st.gaps.clone(),
+            history_gaps: st.history_gaps.clone(),
             config: st.config.clone(),
         }
     }
@@ -246,11 +252,61 @@ impl CollectorManager {
         self.edit_config(|cfg| *cfg = next)
     }
 
-    /// Forget cached chat-list snapshots after switching to a different canonical backup directory,
-    /// so the next backup pass checks every selected chat against the new folder on disk.
+    /// Forget cached chat-list snapshots and folder-specific history gaps after switching to a
+    /// different canonical backup directory, so the next backup pass checks every selected chat
+    /// against the new folder on disk.
     pub fn clear_snapshots(&self) {
-        self.write_state().chat_snapshots.clear();
+        {
+            let mut st = self.write_state();
+            st.chat_snapshots.clear();
+            st.history_gaps.clear();
+        }
         let _ = remove_if_exists(&self.paths.snapshots);
+        let _ = remove_if_exists(&self.paths.history_gaps);
+    }
+
+    /// Record an unanchored history interval for a chat if not already tracked.
+    pub fn record_history_gap(&self, gap: HistoryGap) -> bool {
+        let mut st = self.write_state();
+        let exists = st.history_gaps.iter().any(|g| {
+            g.chat_id == gap.chat_id
+                && g.after_timestamp.timestamp().div_euclid(60)
+                    == gap.after_timestamp.timestamp().div_euclid(60)
+        });
+        if exists {
+            return false;
+        }
+        st.history_gaps.push(gap);
+        persist(&self.paths.history_gaps, &st.history_gaps);
+        true
+    }
+
+    /// Clear any recorded `HistoryGap` for `chat_id` whose missing interval is bridged by an
+    /// imported `.txt` or deep-scroll capture spanning `earliest_ts..=latest_ts` (compared at
+    /// minute granularity so minute-precision `.txt` exports match millisecond Fiber timestamps).
+    pub fn resolve_history_gaps_covered_by(
+        &self,
+        chat_id: &str,
+        earliest_ts: DateTime<FixedOffset>,
+        latest_ts: DateTime<FixedOffset>,
+    ) -> usize {
+        let start_min = earliest_ts.timestamp().div_euclid(60);
+        let end_min = latest_ts.timestamp().div_euclid(60);
+        let mut st = self.write_state();
+        let before = st.history_gaps.len();
+        st.history_gaps.retain(|g| {
+            if g.chat_id != chat_id {
+                return true;
+            }
+            let gap_after_min = g.after_timestamp.timestamp().div_euclid(60);
+            let gap_before_min = g.before_timestamp.timestamp().div_euclid(60);
+            !(start_min <= gap_after_min && end_min >= gap_before_min)
+        });
+        let removed = before - st.history_gaps.len();
+        if removed > 0 {
+            persist(&self.paths.history_gaps, &st.history_gaps);
+        }
+        removed
     }
 
     fn edit_config(&self, edit: impl FnOnce(&mut CollectorConfig)) -> Result<CollectorConfig> {
@@ -269,21 +325,23 @@ impl CollectorManager {
             .clone()
     }
 
-    /// Fetch, validate, persist, and hot-reload a newer DOM selector rule pack.
+    /// Fetch, cryptographically verify, validate, persist, and hot-reload a newer DOM selector rule pack.
     pub async fn update_rules_from_url(&self, url: &str) -> Result<ChromeExtRulePack> {
         let pack = ChromeExtRulePack::download(url).await?;
-        let current = self.current_rules().rule_version;
-        if pack.rule_version < current {
+        let min_version = self
+            .current_rules()
+            .rule_version
+            .max(ChromeExtRulePack::builtin().rule_version);
+        if pack.rule_version < min_version {
             bail!(
-                "遠端規則包版本 (v{}) 舊於目前版本 (v{current})，已略過",
+                "遠端規則包版本 (v{}) 舊於目前最低允許版本 (v{min_version})，拒絕降級",
                 pack.rule_version
             );
         }
-        pack.ensure_supported()?;
         write_json(&self.paths.rules, &pack)?;
         *self.rules.write().unwrap_or_else(PoisonError::into_inner) = pack.clone();
         info!(
-            "Hot-reloaded DOM rule pack v{} (target LINE ext {})",
+            "Hot-reloaded verified DOM rule pack v{} (target LINE ext {})",
             pack.rule_version, pack.target_extension_version
         );
         Ok(pack)
@@ -435,6 +493,7 @@ fn last_sync_from_snapshots(path: &Path, chats: usize) -> Option<SyncSummary> {
         messages_appended: 0,
         images_saved: 0,
         unsent_detected: 0,
+        history_gaps_detected: 0,
     })
 }
 
@@ -506,5 +565,38 @@ mod tests {
         assert_eq!(mgr.status().gaps.len(), 1);
         assert_eq!(mgr.phase(), CollectorPhase::SessionExpired);
         assert_eq!(manager(dir.path()).status().gaps.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tracks_and_resolves_structured_history_gaps_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(dir.path());
+        let t1 = DateTime::parse_from_rfc3339("2026-12-20T10:05:42+08:00").unwrap();
+        let t2 = DateTime::parse_from_rfc3339("2026-12-25T14:00:38+08:00").unwrap();
+
+        let gap = HistoryGap {
+            chat_id: "txt_family_123".into(),
+            chat_title: "家庭群組".into(),
+            detected_at: t2,
+            after_timestamp: t1,
+            before_timestamp: t2,
+        };
+        assert!(mgr.record_history_gap(gap.clone()));
+        assert!(!mgr.record_history_gap(gap), "duplicate gap window is idempotent");
+        assert_eq!(mgr.status().history_gaps.len(), 1);
+
+        // Persisted across restart:
+        let reloaded = manager(dir.path());
+        assert_eq!(reloaded.status().history_gaps.len(), 1);
+
+        // Minute-precision TXT import covering 10:05 .. 14:00 resolves the millisecond gap:
+        let txt_start = DateTime::parse_from_rfc3339("2026-12-20T10:05:00+08:00").unwrap();
+        let txt_end = DateTime::parse_from_rfc3339("2026-12-25T14:00:00+08:00").unwrap();
+        assert_eq!(
+            reloaded.resolve_history_gaps_covered_by("txt_family_123", txt_start, txt_end),
+            1
+        );
+        assert!(reloaded.status().history_gaps.is_empty());
+        assert!(manager(dir.path()).status().history_gaps.is_empty());
     }
 }

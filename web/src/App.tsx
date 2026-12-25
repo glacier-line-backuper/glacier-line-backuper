@@ -182,7 +182,23 @@ export function App() {
   }
 
   const chatList = chats ?? [];
-  const importWidget = <ImportWidget onImported={refreshCoreData} />;
+  const handleImported = async () => {
+    await refreshCoreData();
+    await collectorCtl.runAction(api.getCollectorStatus);
+  };
+  const handleRetryHistoryGap = (chatId: string) => {
+    void collectorCtl.runAction(async () => {
+      const res = await api.retryHistoryGap(chatId);
+      await refreshCoreData();
+      setInfo(
+        res.bridged
+          ? `${t.historyGapBridgedMsg}${res.backfilled_count}`
+          : `${t.historyGapStillOpenMsg}${res.backfilled_count}）`
+      );
+      return res.status;
+    });
+  };
+  const importWidget = <ImportWidget onImported={handleImported} />;
   return (
     <AppContext.Provider value={appContext}>
       <div className="layout">
@@ -200,12 +216,22 @@ export function App() {
               {importWidget}
             </OverviewPage>
           )}
-          {tab === 'auto' && <AutoBackupPage collectorCtl={collectorCtl} />}
+          {tab === 'auto' && (
+            <AutoBackupPage
+              collectorCtl={collectorCtl}
+              onRetryGap={handleRetryHistoryGap}
+              onOpenImport={() => setTab('import')}
+            />
+          )}
           {tab === 'chats' && (
             <ChatsPage
               chats={chatList}
               target={chatTarget}
               gaps={collector?.gaps ?? []}
+              historyGaps={collector?.history_gaps ?? []}
+              canRetryGap={collector?.phase === 'logged_in'}
+              onRetryGap={handleRetryHistoryGap}
+              onOpenImport={() => setTab('import')}
               refreshKey={lastSyncAt}
               selfNames={selfNames}
             />

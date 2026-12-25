@@ -131,3 +131,35 @@ pub(crate) async fn update_rules(
         .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
     Ok(Json(updated.into()))
 }
+
+#[derive(Deserialize)]
+pub(crate) struct RetryHistoryGapRequest {
+    chat_id: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RetryHistoryGapResponse {
+    bridged: bool,
+    backfilled_count: usize,
+    status: CollectorStatus,
+}
+
+pub(crate) async fn retry_history_gap(
+    State(state): State<AppState>,
+    Json(req): Json<RetryHistoryGapRequest>,
+) -> Result<Json<RetryHistoryGapResponse>, ApiError> {
+    let chat_id = req.chat_id.trim();
+    if chat_id.is_empty() {
+        return Err(ApiError::bad_request("缺少 chat_id"));
+    }
+    let (bridged, backfilled_count) = state
+        .collector
+        .retry_history_gap(chat_id)
+        .await
+        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    Ok(Json(RetryHistoryGapResponse {
+        bridged,
+        backfilled_count,
+        status: state.collector.status(),
+    }))
+}

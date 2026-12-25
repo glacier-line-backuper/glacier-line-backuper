@@ -10,8 +10,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{Local, Utc};
 use glb_collector_txt::derive_txt_chat_id;
 use glb_model::{
-    ChatSummary, CollectorConfig, CollectorPhase, MessageRecord, MessageType, SyncSummary,
-    ext_for_mime, strip_file_size_suffix,
+    ChatSummary, CollectorConfig, CollectorPhase, HistoryGap, MessageRecord, MessageType,
+    SyncSummary, ext_for_mime, strip_file_size_suffix,
 };
 use glb_store::{BackupStore, IngestOutcome, MediaUpload, MessageWindow};
 use std::collections::{HashMap, HashSet};
@@ -20,8 +20,10 @@ use std::time::Duration;
 use tokio::time::sleep;
 use tracing::{info, warn};
 
-/// Pages scrolled upward to connect a capture with the stored history.
+/// Pages scrolled upward to connect a capture with the stored history during regular syncs.
 const MAX_SCROLL_PAGES: usize = 6;
+/// Pages scrolled upward when explicitly retrying an unanchored `HistoryGap`.
+const DEEP_RETRY_SCROLL_PAGES: usize = 24;
 /// Recent messages checked for media that could not be fetched earlier.
 const MEDIA_BACKFILL_WINDOW: usize = 15;
 /// Expired media never becomes available; stop reopening an unchanged chat for it.
@@ -40,6 +42,7 @@ enum ChatOutcome {
         appended: usize,
         media_saved: usize,
         unsent: usize,
+        gap_detected: bool,
     },
     Unchanged,
     DeferredUnread,
@@ -150,6 +153,7 @@ impl CollectorManager {
             messages_appended: 0,
             images_saved: 0,
             unsent_detected: 0,
+            history_gaps_detected: 0,
         };
         let mut last_error = None;
 
@@ -169,6 +173,7 @@ impl CollectorManager {
                         appended,
                         media_saved,
                         unsent,
+                        gap_detected,
                     },
                     snapshot,
                 )) => {
@@ -176,6 +181,7 @@ impl CollectorManager {
                     summary.messages_appended += appended;
                     summary.images_saved += media_saved;
                     summary.unsent_detected += unsent;
+                    summary.history_gaps_detected += usize::from(gap_detected);
                     if let Some(snapshot) = snapshot {
                         // Saved per chat, so an interrupted pass does not start over.
                         snapshots.insert(remote.title.clone(), snapshot);
@@ -245,7 +251,9 @@ impl CollectorManager {
         // Let messages and images finish rendering.
         pause_between(1150, 1500).await;
 
-        let (records, history) = self.capture_room(ctx, page, remote).await?;
+        let (records, history, gap) = self
+            .capture_room(ctx, page, remote, MAX_SCROLL_PAGES)
+            .await?;
         let chat_id = records.chat.chat_id.clone();
         if records.messages.is_empty() {
             // A chat with stored messages cannot be empty: the page did not render.
@@ -254,6 +262,8 @@ impl CollectorManager {
             }
             return Ok((ChatOutcome::Unchanged, None));
         }
+
+        let gap_detected = gap.is_some_and(|g| self.record_history_gap(g));
 
         let RoomRecords {
             chat,
@@ -287,8 +297,110 @@ impl CollectorManager {
             appended,
             media_saved,
             unsent,
+            gap_detected,
         };
         Ok((outcome, Some(snapshot)))
+    }
+
+    /// Explicitly retry bridging an unanchored `HistoryGap` for `chat_id` by opening the chat in
+    /// Chrome and scrolling up to `DEEP_RETRY_SCROLL_PAGES` (24 pages), backfilling middle holes.
+    /// Returns `(bridged, backfilled_count)`.
+    pub async fn retry_history_gap(&self, chat_id: &str) -> Result<(bool, usize)> {
+        let _op = self.op_lock.lock().await;
+        let (target_title, earliest_gap_after, self_name, auto_media) = {
+            let mut st = self.write_state();
+            if st.phase != CollectorPhase::LoggedIn {
+                bail!("請先掃碼登入 LINE 才能執行歷史缺口深度回溯");
+            }
+            let matching: Vec<&HistoryGap> = st
+                .history_gaps
+                .iter()
+                .filter(|g| g.chat_id == chat_id)
+                .collect();
+            let Some(first_gap) = matching.first() else {
+                return Ok((true, 0));
+            };
+            let title = first_gap.chat_title.clone();
+            let earliest_after = matching
+                .iter()
+                .map(|g| g.after_timestamp)
+                .min()
+                .unwrap_or(first_gap.after_timestamp);
+            let self_name = st
+                .config
+                .self_display_name
+                .clone()
+                .or_else(|| st.account_name.clone())
+                .unwrap_or_else(|| "本人".to_string());
+            let auto_media = st.config.auto_download_media;
+            st.phase = CollectorPhase::Syncing;
+            st.error_message = None;
+            st.current_sync_chat = Some(title.clone());
+            (title, earliest_after, self_name, auto_media)
+        };
+
+        let run = async {
+            let mut guard = self.session.lock().await;
+            let sess = self.ensure_session(&mut guard).await?;
+            let page = self.open_logged_in_page(sess).await?;
+            if !page.open_chat(&target_title).await? {
+                let _ = sess.park_idle().await;
+                bail!("在 LINE 聊天室列表中找不到「{target_title}」");
+            }
+            pause_between(1150, 1500).await;
+
+            let cid = chat_id.to_string();
+            let to_records = |room: ExtractedRoom| {
+                let title = match room.title.trim() {
+                    "" => target_title.trim(),
+                    t => t,
+                };
+                build_records(&cid, title, &self_name, room.items)
+            };
+
+            let mut records = to_records(page.extract_room(&target_title, auto_media).await?);
+            for _ in 0..DEEP_RETRY_SCROLL_PAGES {
+                let bridged = records
+                    .messages
+                    .first()
+                    .is_some_and(|first| first.timestamp <= earliest_gap_after);
+                if bridged || !page.scroll_room_up().await? {
+                    break;
+                }
+                sleep(Duration::from_millis(950)).await;
+                let next = to_records(page.extract_room(&target_title, auto_media).await?);
+                if next.messages.len() <= records.messages.len() {
+                    break;
+                }
+                records = next;
+            }
+            let _ = sess.park_idle().await;
+
+            let (Some(first), Some(last)) =
+                (records.messages.first(), records.messages.last())
+            else {
+                return Ok((false, 0));
+            };
+            let (first_ts, last_ts) = (first.timestamp, last.timestamp);
+            let RoomRecords { chat, messages, .. } = records;
+            let outcome = self
+                .with_store(move |store| store.ingest_history_backfill(chat, messages))
+                .await?;
+            let removed = self.resolve_history_gaps_covered_by(chat_id, first_ts, last_ts);
+            let bridged = removed > 0 || first_ts <= earliest_gap_after;
+            Ok((bridged, outcome.result.backfilled_count))
+        }
+        .await;
+
+        let mut st = self.write_state();
+        st.current_sync_chat = None;
+        if st.phase == CollectorPhase::Syncing {
+            st.phase = CollectorPhase::LoggedIn;
+        }
+        if let Err(ref err) = run {
+            st.error_message = Some(format!("{err:#}"));
+        }
+        run
     }
 
     /// Capture the open room, scrolling up until it connects with the stored history. Returns the
@@ -298,7 +410,8 @@ impl CollectorManager {
         ctx: &SyncContext,
         page: &LinePage,
         remote: &RemoteChat,
-    ) -> Result<(RoomRecords, Vec<MessageRecord>)> {
+        max_scroll_pages: usize,
+    ) -> Result<(RoomRecords, Vec<MessageRecord>, Option<HistoryGap>)> {
         let with_media = ctx.config.auto_download_media;
         let to_records = |room: ExtractedRoom| {
             let title = match room.title.trim() {
@@ -317,7 +430,7 @@ impl CollectorManager {
             .with_store(move |store| store.read_messages_jsonl_on_disk(&chat_id))
             .await?;
         let Some(newest_stored) = history.last().map(|m| m.timestamp) else {
-            return Ok((records, history));
+            return Ok((records, history, None));
         };
 
         let connects = |records: &RoomRecords| {
@@ -327,7 +440,7 @@ impl CollectorManager {
                 .is_none_or(|first| first.timestamp <= newest_stored)
                 || glb_dedup::has_anchor_overlap(&history, &records.messages)
         };
-        for _ in 0..MAX_SCROLL_PAGES {
+        for _ in 0..max_scroll_pages {
             if connects(&records) || !page.scroll_room_up().await? {
                 break;
             }
@@ -338,13 +451,27 @@ impl CollectorManager {
             }
             records = next;
         }
-        if !connects(&records) {
+        let gap = if !connects(&records) {
             warn!(
-                "Capture of {} does not reach the stored history; messages in between are missing",
+                "Capture of {} does not reach the stored history; recording unanchored HistoryGap",
                 records.chat.chat_id
             );
-        }
-        Ok((records, history))
+            let before_timestamp = records
+                .messages
+                .first()
+                .map(|m| m.timestamp)
+                .unwrap_or_else(|| Local::now().fixed_offset());
+            Some(HistoryGap {
+                chat_id: records.chat.chat_id.clone(),
+                chat_title: records.chat.title.clone(),
+                detected_at: Local::now().fixed_offset(),
+                after_timestamp: newest_stored,
+                before_timestamp,
+            })
+        } else {
+            None
+        };
+        Ok((records, history, gap))
     }
 
     /// Attach captured images to new messages and to recent ones still lacking their media.
@@ -372,6 +499,7 @@ impl CollectorManager {
             {
                 taken.insert(target.seq);
                 uploads.push(MediaUpload {
+                    target_id: Some(target.id.clone()),
                     target_seq: Some(target.seq),
                     filename: media_filename(target, &mime),
                     mime: Some(mime),
@@ -413,6 +541,7 @@ impl CollectorManager {
                 Ok(Some((filename, bytes))) => {
                     let chat_id = chat_id.to_string();
                     let upload = MediaUpload {
+                        target_id: Some(msg.id.clone()),
                         target_seq: Some(msg.seq),
                         filename,
                         mime: None,

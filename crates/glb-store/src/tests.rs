@@ -5,6 +5,7 @@ use tempfile::tempdir;
 
 fn png_upload(seq: u64, filename: &str, bytes: &[u8]) -> MediaUpload {
     MediaUpload {
+        target_id: None,
         target_seq: Some(seq),
         filename: filename.into(),
         mime: Some("image/png".into()),
@@ -566,4 +567,113 @@ fn recovers_missing_chat_json_and_marks_unsent_by_id() {
     let loaded = store.query_messages("c", MessageWindow::Latest, 10).unwrap();
     assert!(loaded[0].unsent);
     assert_eq!(loaded[0].text.as_deref(), Some("keep this when unsent"));
+}
+
+#[test]
+fn media_upload_by_target_id_survives_concurrent_txt_backfill_renumbering() {
+    let dir = tempdir().unwrap();
+    let store = open_temp(dir.path());
+
+    // 1) Bot message arrives first with seq=1 and permanent ID `line_88001` (plus another at seq=2).
+    let mut bot_img = msg("c", 30, "[圖片]");
+    bot_img.id = "line_88001".into();
+    bot_img.msg_type = MessageType::Image;
+    bot_img.source = MessageSource::Bot;
+
+    let mut bot_txt = msg("c", 31, "follow-up text");
+    bot_txt.id = "line_88002".into();
+    bot_txt.source = MessageSource::Bot;
+
+    let outcome = store
+        .ingest_with_mapping(chat("c"), vec![bot_img, bot_txt])
+        .unwrap();
+    assert_eq!(outcome.appended[0].1.seq, 1);
+
+    // 2) While Bot media download is in flight, a TXT historical backfill inserts 2 older messages,
+    //    shifting `line_88001` from seq=1 to seq=3!
+    let backfill = store
+        .ingest_chat_messages(
+            chat("c"),
+            vec![
+                msg("c", 1, "older history 1"),
+                msg("c", 2, "older history 2"),
+            ],
+        )
+        .unwrap();
+    assert_eq!(backfill.backfilled_count, 2);
+
+    // 3) Bot media download finishes and attaches using `target_id = Some("line_88001")`.
+    //    Had it used stale `seq = 1`, it would have attached to "older history 1"!
+    let updated = store
+        .attach_media_file(
+            "c",
+            MediaUpload {
+                target_id: Some("line_88001".into()),
+                target_seq: None,
+                filename: "bot_88001.png".into(),
+                mime: Some("image/png".into()),
+                bytes: b"png-bytes-for-88001".to_vec(),
+            },
+        )
+        .unwrap();
+    assert_eq!(updated.id, "line_88001");
+    assert_eq!(updated.seq, 3);
+
+    for records in [
+        store.read_messages_jsonl_on_disk("c").unwrap(),
+        store.query_messages("c", MessageWindow::Latest, 10).unwrap(),
+    ] {
+        assert!(records[0].media.is_none(), "seq=1 must NOT get Bot media");
+        assert!(records[1].media.is_none(), "seq=2 must NOT get Bot media");
+        assert!(records[2].media.is_some(), "seq=3 (line_88001) MUST get Bot media");
+        assert_eq!(records[2].id, "line_88001");
+        assert!(records[3].media.is_none());
+    }
+    assert!(store.verify_backup_integrity().unwrap().healthy);
+}
+
+#[test]
+fn ingest_history_backfill_bridges_unanchored_middle_gap_without_duplication() {
+    let dir = tempdir().unwrap();
+    let store = open_temp(dir.path());
+
+    // Simulate unanchored history on disk: early message at m=1, then gap, then post-gap at m=30..31.
+    let mut early = msg("c", 1, "before gap");
+    early.source = MessageSource::ChromeExt;
+    let mut post1 = msg("c", 30, "after gap 1");
+    post1.source = MessageSource::ChromeExt;
+    let mut post2 = msg("c", 31, "after gap 2");
+    post2.source = MessageSource::ChromeExt;
+    store
+        .ingest_chat_messages(chat("c"), vec![early.clone(), post1.clone(), post2.clone()])
+        .unwrap();
+
+    // Deep-scroll retry captures m=1, m=15, m=16, m=30, m=31 (all with MessageSource::ChromeExt):
+    let mut mid1 = msg("c", 15, "missing middle 1");
+    mid1.source = MessageSource::ChromeExt;
+    let mut mid2 = msg("c", 16, "missing middle 2");
+    mid2.source = MessageSource::ChromeExt;
+
+    let outcome = store
+        .ingest_history_backfill(chat("c"), vec![early, mid1, mid2, post1, post2])
+        .unwrap();
+    assert_eq!(outcome.result.backfilled_count, 2);
+    assert_eq!(outcome.result.appended_count, 2);
+
+    let texts: Vec<_> = store
+        .query_messages("c", MessageWindow::Latest, 10)
+        .unwrap()
+        .into_iter()
+        .map(|m| (m.seq, m.text.unwrap()))
+        .collect();
+    assert_eq!(
+        texts,
+        vec![
+            (1, "before gap".into()),
+            (2, "missing middle 1".into()),
+            (3, "missing middle 2".into()),
+            (4, "after gap 1".into()),
+            (5, "after gap 2".into()),
+        ]
+    );
 }

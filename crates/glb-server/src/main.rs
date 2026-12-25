@@ -1,6 +1,6 @@
 mod notify;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::Parser;
 use glb_api::{ApiConfig, run_server};
 use glb_collector_chrome::CollectorManager;
@@ -39,9 +39,60 @@ struct Cli {
     )]
     collector_dir: PathBuf,
 
-    /// Optional Web UI login password (strongly recommended when bound to 0.0.0.0)
+    /// Web UI login password (required when bound to any non-loopback address such as 0.0.0.0)
     #[arg(long, env = "GLB_AUTH_PASSWORD")]
     auth_password: Option<String>,
+
+    /// Explicit opt-out allowing unauthenticated non-loopback binding (only for isolated VPN/proxy)
+    #[arg(long, env = "GLB_ALLOW_INSECURE_NO_AUTH", default_value_t = false)]
+    allow_insecure_no_auth: bool,
+}
+
+const MIN_AUTH_PASSWORD_LEN: usize = 8;
+const FORBIDDEN_PLACEHOLDER_PASSWORDS: &[&str] = &[
+    "change-this-strong-password",
+    "change-this-vnc-password",
+    "changeme",
+    "password",
+    "12345678",
+    "admin123",
+];
+
+fn validate_bind_auth(
+    bind: SocketAddr,
+    auth_password: Option<&str>,
+    allow_insecure_no_auth: bool,
+) -> Result<()> {
+    if bind.ip().is_loopback() {
+        return Ok(());
+    }
+    let trimmed = auth_password.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        if allow_insecure_no_auth {
+            warn!(
+                "SECURITY WARNING: glb-server is bound to non-loopback {} without GLB_AUTH_PASSWORD (GLB_ALLOW_INSECURE_NO_AUTH enabled)!",
+                bind
+            );
+            return Ok(());
+        }
+        bail!(
+            "拒絕啟動：glb-server 綁定非本機位址 ({bind}) 時必須設定 GLB_AUTH_PASSWORD（至少 {MIN_AUTH_PASSWORD_LEN} 碼），或改綁定 127.0.0.1:8080"
+        );
+    }
+    if trimmed.chars().count() < MIN_AUTH_PASSWORD_LEN {
+        bail!(
+            "拒絕啟動：非本機綁定 ({bind}) 之 GLB_AUTH_PASSWORD 長度至少需 {MIN_AUTH_PASSWORD_LEN} 個字元"
+        );
+    }
+    if FORBIDDEN_PLACEHOLDER_PASSWORDS
+        .iter()
+        .any(|weak| trimmed.eq_ignore_ascii_case(weak))
+    {
+        bail!(
+            "拒絕啟動：GLB_AUTH_PASSWORD 不可使用預設範例或常見弱密碼，請更換為自訂強密碼"
+        );
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -55,13 +106,11 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-
-    if !cli.bind.ip().is_loopback() && cli.auth_password.as_deref().unwrap_or("").is_empty() {
-        warn!(
-            "SECURITY WARNING: glb-server is bound to {} without GLB_AUTH_PASSWORD set!",
-            cli.bind
-        );
-    }
+    validate_bind_auth(
+        cli.bind,
+        cli.auth_password.as_deref(),
+        cli.allow_insecure_no_auth,
+    )?;
 
     let store = Arc::new(BackupStore::open(
         cli.backup_dir,
@@ -114,4 +163,31 @@ async fn shutdown_signal(collector: Arc<CollectorManager>) {
 
     info!("Shutting down");
     collector.shutdown_preserve_session().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforces_strong_password_for_non_loopback_binds() {
+        let lo: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let lan: SocketAddr = "0.0.0.0:8080".parse().unwrap();
+
+        // Loopback allows local passwordless convenience:
+        assert!(validate_bind_auth(lo, None, false).is_ok());
+
+        // Non-loopback without password must fail unless explicitly overridden:
+        assert!(validate_bind_auth(lan, None, false).is_err());
+        assert!(validate_bind_auth(lan, Some("   "), false).is_err());
+        assert!(validate_bind_auth(lan, None, true).is_ok());
+
+        // Non-loopback rejects placeholder & too-short passwords even with override flag:
+        assert!(validate_bind_auth(lan, Some("change-this-strong-password"), false).is_err());
+        assert!(validate_bind_auth(lan, Some("change-this-strong-password"), true).is_err());
+        assert!(validate_bind_auth(lan, Some("short7!"), false).is_err());
+
+        // Non-loopback accepts strong custom password:
+        assert!(validate_bind_auth(lan, Some("Glacier#2026!Strong"), false).is_ok());
+    }
 }

@@ -1,7 +1,7 @@
 use super::*;
 use axum::body::{Body, Bytes};
 use axum::http::{Request, Response, StatusCode};
-use glb_model::{Edition, IntegrityReport, MessageRecord, SearchHit};
+use glb_model::{CollectorStatus, Edition, HistoryGap, IntegrityReport, MessageRecord, SearchHit};
 use http_body_util::BodyExt;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -12,6 +12,7 @@ const TOKEN: &str = "secret-tok-123";
 
 struct TestApp {
     router: Router,
+    collector: Arc<CollectorManager>,
     _dir: TempDir,
 }
 
@@ -27,14 +28,18 @@ impl TestApp {
         let collector = CollectorManager::new(dir.path().join("collector"), Arc::clone(&store));
         let router = build_router(ApiConfig {
             store,
-            collector,
+            collector: Arc::clone(&collector),
             host: None,
             session_token: session_token.map(str::to_string),
             auth_password: auth_password.map(str::to_string),
             loopback_host_guard: true,
             static_web_dir: None,
         });
-        Self { router, _dir: dir }
+        Self {
+            router,
+            collector,
+            _dir: dir,
+        }
     }
 
     async fn send(
@@ -256,4 +261,32 @@ async fn zip_export_streams_with_its_unicode_filename() {
 
     let resp = app.get("/api/chats/missing/export/zip").await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn txt_import_automatically_resolves_covered_history_gaps() {
+    let app = TestApp::new(Some(TOKEN), None);
+    let chat_id = app.import("2026.12.20 星期日\n10:00 王小明 第一則\n").await;
+
+    let t1 = chrono::DateTime::parse_from_rfc3339("2026-12-20T10:00:35+08:00").unwrap();
+    let t2 = chrono::DateTime::parse_from_rfc3339("2026-12-24T10:30:18+08:00").unwrap();
+    assert!(app.collector.record_history_gap(HistoryGap {
+        chat_id: chat_id.clone(),
+        chat_title: "專案".into(),
+        detected_at: t2,
+        after_timestamp: t1,
+        before_timestamp: t2,
+    }));
+
+    let status: CollectorStatus = parse(app.get("/api/collector/status").await).await;
+    assert_eq!(status.history_gaps.len(), 1);
+
+    // Importing a .txt export spanning 2026.12.20 10:00 .. 2026.12.24 10:30 bridges the gap:
+    app.import(
+        "2026.12.20 星期日\n10:00 王小明 第一則\n2026.12.22 星期二\n12:00 王小明 補回中間缺口\n2026.12.24 星期四\n10:30 王小明 接回最新\n",
+    )
+    .await;
+
+    let status_after: CollectorStatus = parse(app.get("/api/collector/status").await).await;
+    assert!(status_after.history_gaps.is_empty());
 }

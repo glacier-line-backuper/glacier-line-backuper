@@ -44,6 +44,14 @@ const zhTW = {
   syncFailedLabel: '備份失敗',
   syncDeferredUnreadLabel: '未讀暫緩',
   syncUnsentCaughtLabel: '攔截收回',
+  syncHistoryGapsLabel: '歷史缺口',
+  historyGapTitle: '⚠️ 偵測到未銜接的歷史對話區間',
+  historyGapDesc:
+    '部分聊天室新訊息較多，自動向上捲動後仍未接回既有備份歷史。您可重試深度向上捲動，或從手機版 LINE 匯出 .txt 回補缺口：',
+  historyGapRetryBtn: '重試深度回溯',
+  historyGapImportBtn: '匯入 TXT 回補',
+  historyGapBridgedMsg: '已成功銜接歷史缺口並補回訊息數：',
+  historyGapStillOpenMsg: 'LINE 擴充功能可載入的歷史範圍有限，建議從手機版 LINE 匯出 .txt 完整回補（已補回訊息數：',
   integrityTitle: '備份完整性健康檢查（SHA-256 校驗）',
   integrityDesc:
     '逐一驗證所有聊天室 JSONL 格式與媒體原檔的 SHA-256 雜湊值，確保長期保存無任何損毀或缺檔。',
@@ -213,6 +221,15 @@ const en: MessageDict = {
   syncFailedLabel: 'failed',
   syncDeferredUnreadLabel: 'unread deferred',
   syncUnsentCaughtLabel: 'unsent preserved',
+  syncHistoryGapsLabel: 'history gaps',
+  historyGapTitle: '⚠️ Unanchored Chat History Interval Detected',
+  historyGapDesc:
+    'Auto-scroll did not reach your previously stored history in the chats below. Retry a deeper scroll or export .txt from mobile LINE to backfill:',
+  historyGapRetryBtn: 'Retry Deep Scroll',
+  historyGapImportBtn: 'Import TXT Backfill',
+  historyGapBridgedMsg: 'Bridged history gap! Older messages backfilled: ',
+  historyGapStillOpenMsg:
+    'LINE extension history window did not reach far enough back; please export .txt from mobile LINE (backfilled so far: ',
   integrityTitle: 'Backup Integrity Scrub (SHA-256 Verification)',
   integrityDesc:
     'Verifies all canonical JSONL files and SHA-256 digests of every backed-up media file on disk.',
@@ -391,6 +408,9 @@ const ja: MessageDict = {
   loadNewer: '新しいメッセージを読み込む',
   backfilledLabel: 'うち過去分の補完',
   syncFailedLabel: '失敗',
+  syncHistoryGapsLabel: '履歴ギャップ',
+  historyGapRetryBtn: '深掘り再取得',
+  historyGapImportBtn: 'TXT で補完',
 };
 
 const th: MessageDict = {
@@ -432,6 +452,9 @@ const th: MessageDict = {
   loadNewer: 'โหลดข้อความที่ใหม่กว่า',
   backfilledLabel: 'รวมข้อความเก่าที่เติมกลับ',
   syncFailedLabel: 'ล้มเหลว',
+  syncHistoryGapsLabel: 'ช่วงข้อความขาดหาย',
+  historyGapRetryBtn: 'ลองเลื่อนดึงข้อมูลลึกขึ้น',
+  historyGapImportBtn: 'นำเข้า TXT เติมประวัติ',
 };
 
 export const messages: Record<Locale, MessageDict> = {

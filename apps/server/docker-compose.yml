@@ -7,8 +7,8 @@ services:
     restart: unless-stopped
     shm_size: "1gb"
     ports:
-      # Glacier Web UI & API (recommend placing behind Tailscale or HTTPS reverse proxy)
-      - "8080:8080"
+      # Glacier Web UI & API — bound ONLY to localhost by default; expose via Tailscale / HTTPS reverse proxy
+      - "${GLB_HOST_BIND:-127.0.0.1}:8080:8080"
       # Optional jlesage noVNC debug display — bound ONLY to localhost for security
       - "127.0.0.1:5800:5800"
     volumes:
@@ -20,10 +20,10 @@ services:
       - USER_ID=1000
       - GROUP_ID=1000
       - TZ=Asia/Taipei
-      # REQUIRED: Protect Glacier Web UI with a strong password
-      - GLB_AUTH_PASSWORD=change-this-strong-password
+      # REQUIRED (>= 8 chars, no default weak password): set in apps/server/.env or shell environment
+      - GLB_AUTH_PASSWORD=${GLB_AUTH_PASSWORD:?Please set a strong GLB_AUTH_PASSWORD (>= 8 chars) in .env or environment}
       # REQUIRED: Protect optional noVNC display
-      - VNC_PASSWORD=change-this-vnc-password
+      - VNC_PASSWORD=${VNC_PASSWORD:?Please set a strong VNC_PASSWORD in .env or environment}
       # Optional: Alert via Telegram Bot when LINE session expires or errors occur
       # - GLB_TELEGRAM_BOT_TOKEN=123456:ABC-DEF...
       # - GLB_TELEGRAM_CHAT_ID=987654321

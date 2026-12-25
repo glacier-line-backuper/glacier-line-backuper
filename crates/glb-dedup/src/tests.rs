@@ -269,3 +269,31 @@ fn sender_alias_or_fiber_timestamp_upgrade_is_not_false_unsent() {
     );
     assert!(res.to_append.is_empty());
 }
+
+#[test]
+fn deduplicates_duplicate_authoritative_bot_ids_within_same_batch() {
+    let mut b1 = mk_dom_msg(1, "2026-12-25T10:00:00+08:00", "User A", "hello");
+    b1.id = "line_90001".into();
+    b1.source = MessageSource::Bot;
+    let b1_dup = b1.clone();
+    let mut b2 = mk_dom_msg(2, "2026-12-25T10:00:02+08:00", "User B", "world");
+    b2.id = "line_90002".into();
+    b2.source = MessageSource::Bot;
+
+    // 1) Empty existing history: duplicate ID inside the very first batch must still be dropped.
+    let first = align_and_dedup(&[], vec![b1.clone(), b1_dup, b2.clone()]);
+    assert_eq!(first.to_append.len(), 2);
+    assert_eq!(first.appended_from, vec![0, 2]);
+    assert_eq!(first.duplicate_count, 1);
+
+    // 2) Non-empty existing history: both existing IDs and intra-batch duplicate IDs are dropped.
+    let mut b3 = mk_dom_msg(3, "2026-12-25T10:00:05+08:00", "User A", "next");
+    b3.id = "line_90003".into();
+    b3.source = MessageSource::Bot;
+    let second = align_and_dedup(&first.to_append, vec![b1, b3.clone(), b3, b2]);
+    assert_eq!(second.to_append.len(), 1);
+    assert_eq!(second.to_append[0].id, "line_90003");
+    assert_eq!(second.to_append[0].seq, 3);
+    assert_eq!(second.appended_from, vec![1]);
+    assert_eq!(second.duplicate_count, 3);
+}

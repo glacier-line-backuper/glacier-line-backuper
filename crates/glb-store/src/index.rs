@@ -93,7 +93,8 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<()> {
              edited INTEGER NOT NULL DEFAULT 0,
              reactions_json TEXT NOT NULL DEFAULT '[]',
              source TEXT NOT NULL,
-             UNIQUE(chat_id, seq)
+             UNIQUE(chat_id, seq),
+             UNIQUE(chat_id, id)
          );
 
          CREATE INDEX IF NOT EXISTS idx_messages_chat_seq ON messages(chat_id, seq);
@@ -107,6 +108,23 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<()> {
              tokenize='trigram'
          );",
     )?;
+    // Upgrade existing SQLite databases created before UNIQUE(chat_id, id) was added.
+    // If a pre-existing disposable cache holds legacy duplicate synthetic IDs, clear and flag it
+    // dirty so `BackupStore::open` rebuilds cleanly from canonical JSONL files.
+    if conn
+        .execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_chat_msgid ON messages(chat_id, id)",
+            [],
+        )
+        .is_err()
+    {
+        clear_all(conn)?;
+        set_meta(conn, META_DIRTY, "1")?;
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_chat_msgid ON messages(chat_id, id)",
+            [],
+        )?;
+    }
     Ok(())
 }
 

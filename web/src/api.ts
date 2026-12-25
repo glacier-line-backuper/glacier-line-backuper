@@ -168,6 +168,20 @@ export interface BackupGap {
   resumed_at: string | null;
 }
 
+export interface HistoryGap {
+  chat_id: string;
+  chat_title: string;
+  detected_at: string;
+  after_timestamp: string;
+  before_timestamp: string;
+}
+
+export interface RetryHistoryGapResponse {
+  bridged: boolean;
+  backfilled_count: number;
+  status: CollectorStatus;
+}
+
 export interface RemoteChatEntry {
   title: string;
   preview: string;
@@ -185,6 +199,7 @@ export interface SyncSummary {
   messages_appended: number;
   images_saved: number;
   unsent_detected?: number;
+  history_gaps_detected?: number;
 }
 
 export interface CollectorStatus {
@@ -196,6 +211,7 @@ export interface CollectorStatus {
   last_sync: SyncSummary | null;
   error_message: string | null;
   gaps: BackupGap[];
+  history_gaps?: HistoryGap[];
   config: CollectorConfig;
 }
 
@@ -468,6 +484,11 @@ export const api = {
     }),
   triggerCollectorSync: () =>
     apiFetch<CollectorStatus>('/api/collector/sync', { method: 'POST' }),
+  retryHistoryGap: (chat_id: string) =>
+    apiFetch<RetryHistoryGapResponse>('/api/collector/history-gaps/retry', {
+      method: 'POST',
+      body: JSON.stringify({ chat_id }),
+    }),
   checkAuthRequired: () =>
     apiFetch<{ required: boolean }>('/api/auth/required'),
   loginWithPassword: (password: string) =>
