@@ -64,9 +64,15 @@ pub(crate) async fn pause(
 
 /// Start a backup in the background; progress is visible in the status.
 pub(crate) async fn sync(State(state): State<AppState>) -> Result<Json<CollectorStatus>, ApiError> {
-    match state.collector.status().phase {
+    let status = state.collector.status();
+    match status.phase {
         CollectorPhase::Syncing => {}
         CollectorPhase::LoggedIn => {
+            if !status.config.select_all_chats && status.config.selected_chat_titles.is_empty() {
+                return Err(ApiError::bad_request(
+                    "請至少勾選一個要備份的聊天室（或開啟「全選所有聊天室」）",
+                ));
+            }
             let collector = Arc::clone(&state.collector);
             tokio::spawn(async move {
                 if let Err(err) = collector.run_sync_now().await {

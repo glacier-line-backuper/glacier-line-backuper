@@ -60,7 +60,9 @@ impl CollectorManager {
                 bail!("請先掃碼登入 LINE 才能執行自動備份");
             }
             if !st.config.select_all_chats && st.config.selected_chat_titles.is_empty() {
-                bail!("請至少勾選一個要備份的聊天室（或開啟「全選所有聊天室」）");
+                let msg = "請至少勾選一個要備份的聊天室（或開啟「全選所有聊天室」）";
+                st.error_message = Some(msg.to_string());
+                bail!("{msg}");
             }
             st.phase = CollectorPhase::Syncing;
             st.error_message = None;
