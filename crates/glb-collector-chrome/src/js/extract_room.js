@@ -342,9 +342,18 @@ async (S, fallbackTitle, mediaBudget) => {
         const flexEl = el.querySelector('[class*="FlexMessage-module__flex-renderer__"]');
         const iframeWrap = el.querySelector('[class*="iframeMessageContent-module__"]');
         if (flexEl || iframeWrap || (fmeta && fmeta.alt_text)) {
-            let richText = flexEl ? flexEl.innerText.trim() : '';
-            if (!richText && iframeWrap) {
-                const ifr = iframeWrap.querySelector('iframe');
+            let richText = '';
+            if (flexEl) {
+                const cloned = flexEl.cloneNode(true);
+                for (const meta of cloned.querySelectorAll('[class*="metaInfo-module__"]')) {
+                    meta.remove();
+                }
+                richText = (cloned.innerText || cloned.textContent || '').trim();
+                if (timeText && richText === timeText) richText = '';
+            }
+            if (!richText && (iframeWrap || flexEl)) {
+                const scope = iframeWrap || flexEl;
+                const ifr = scope.querySelector('iframe');
                 if (ifr) {
                     try {
                         if (ifr.contentDocument && ifr.contentDocument.body) {

@@ -87,8 +87,16 @@ export function SearchPage({ chats }: { chats: ChatSummary[] }) {
           hits.map((hit) => (
             <div
               key={`${hit.message.chat_id}-${hit.message.seq}`}
+              role="button"
+              tabIndex={0}
               className="hit-item"
               onClick={() => openChat(hit.message.chat_id, hit.message.seq)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  openChat(hit.message.chat_id, hit.message.seq);
+                }
+              }}
             >
               <div
                 style={{

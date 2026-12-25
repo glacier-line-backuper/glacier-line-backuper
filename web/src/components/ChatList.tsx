@@ -60,60 +60,48 @@ export function ChatList({ chats, selectedChatId, onSelect }: ChatListProps) {
                         return (
                           <div
                             key={c.chat_id}
-                            role="button"
-                            tabIndex={0}
                             className={`chat-item ${
                               selectedChatId === c.chat_id ? 'selected' : ''
                             }`}
-                            onClick={() => {
-                              onSelect(c.chat_id);
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') {
-                                e.preventDefault();
-                                onSelect(c.chat_id);
-                              }
-                            }}
                           >
-                            <div className="chat-item-top">
-                              <span
-                                className="chat-item-title"
-                                style={{ display: 'flex', alignItems: 'center', gap: 5 }}
-                              >
-                                {isPinned && (
-                                  <Pin size={12} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-                                )}
-                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                                  {c.title}
+                            <button
+                              type="button"
+                              className="chat-item-main"
+                              onClick={() => onSelect(c.chat_id)}
+                            >
+                              <div className="chat-item-top">
+                                <span
+                                  className="chat-item-title"
+                                  style={{ display: 'flex', alignItems: 'center', gap: 5 }}
+                                >
+                                  {isPinned && (
+                                    <Pin size={12} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                                  )}
+                                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                    {c.title}
+                                  </span>
                                 </span>
-                              </span>
-                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                                 <span className="chat-item-count">
                                   {c.message_count.toLocaleString()}
                                 </span>
-                                <button
-                                  type="button"
-                                  title={t.pinChatTitle}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    togglePin(c.chat_id);
-                                  }}
-                                  style={{
-                                    border: 'none',
-                                    background: 'transparent',
-                                    cursor: 'pointer',
-                                    padding: 2,
-                                    color: isPinned ? 'var(--accent)' : 'var(--text-muted)',
-                                    opacity: isPinned ? 1 : 0.45,
-                                  }}
-                                >
-                                  <Pin size={12} />
-                                </button>
-                              </span>
-                            </div>
-                            <div className="chat-item-preview">
-                              {c.last_message_preview ?? ''}
-                            </div>
+                              </div>
+                              <div className="chat-item-preview">
+                                {c.last_message_preview ?? ''}
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              title={t.pinChatTitle}
+                              aria-label={t.pinChatTitle}
+                              onClick={() => togglePin(c.chat_id)}
+                              className="chat-item-pin"
+                              style={{
+                                color: isPinned ? 'var(--accent)' : 'var(--text-muted)',
+                                opacity: isPinned ? 1 : 0.5,
+                              }}
+                            >
+                              <Pin size={12} />
+                            </button>
                           </div>
                         );
                       })

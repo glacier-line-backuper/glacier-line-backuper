@@ -277,10 +277,33 @@ html, body, #root {
 }
 
 .chat-item {
-  padding: 12px 16px;
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 10px 12px 10px 16px;
   border-bottom: 1px solid var(--border);
-  cursor: pointer;
   transition: background 0.12s;
+}
+
+.chat-item-main {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  padding: 2px 0;
+  cursor: pointer;
+}
+
+.chat-item-pin {
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  padding: 4px;
+  flex-shrink: 0;
+  margin-top: 1px;
 }
 
 .chat-item:hover {

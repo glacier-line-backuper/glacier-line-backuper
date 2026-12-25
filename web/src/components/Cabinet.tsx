@@ -56,8 +56,8 @@ export function Cabinet({ chatId, refreshKey }: CabinetProps) {
   return (
     <aside className="cabinet-drawer">
       <div className="cabinet-tabs">
-        {tabButton('photos', t.cabinetPhotosTab)}
-        {tabButton('files', t.cabinetFilesTab)}
+        {tabButton('photos', `${t.cabinetPhotosTab} (${photos.length})`)}
+        {tabButton('files', `${t.cabinetFilesTab} (${files.length})`)}
         {tabButton('links', `${t.cabinetLinksTab} (${links.length})`)}
       </div>
 
