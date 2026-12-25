@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-latest, windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -33,9 +33,20 @@ jobs:
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
 
-      - name: Run workspace unit tests
-        run: cargo test --workspace
+      - name: Run clippy & unit tests (Desktop + Server on macOS/Windows)
+        if: matrix.os != 'ubuntu-latest'
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Run clippy & unit tests (Server Edition & core crates on Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo clippy --workspace --exclude glb-desktop --all-targets -- -D warnings
+          cargo test --workspace --exclude glb-desktop

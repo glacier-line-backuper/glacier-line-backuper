@@ -51,7 +51,6 @@ export function ChatsPage({ chats, target, gaps, refreshKey, selfNames }: ChatsP
   const attachInputRef = useRef<HTMLInputElement | null>(null);
   const attachTargetSeq = useRef<number | undefined>(undefined);
   const loadingMore = useRef(false);
-  const { adoptDefaultSelf } = selfNames;
 
   useEffect(() => {
     if (!target) {
@@ -74,13 +73,11 @@ export function ChatsPage({ chats, target, gaps, refreshKey, selfNames }: ChatsP
       if (stale) return;
       pendingScroll.current = seq === undefined ? { to: 'bottom' } : { to: 'message', seq };
       setConversation({ info, messages, hasNewer: newer.length > 0 });
-      // The only member of a personal memo chat is the user.
-      if (info.members.length === 1) adoptDefaultSelf(info.members[0].display_name);
     });
     return () => {
       stale = true;
     };
-  }, [target, load, adoptDefaultSelf]);
+  }, [target, load]);
 
   // Show what a backup has added, without moving away from what the user is reading.
   const conversationRef = useRef(conversation);

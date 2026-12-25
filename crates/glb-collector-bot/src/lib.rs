@@ -53,6 +53,7 @@ impl BotConfig {
 pub struct WebhookIngestSummary {
     pub events_received: usize,
     pub messages_appended: usize,
+    pub messages_marked_unsent: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,6 +70,13 @@ struct WebhookEvent {
     timestamp: i64,
     source: Option<EventSource>,
     message: Option<EventMessage>,
+    unsend: Option<UnsendDetail>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UnsendDetail {
+    message_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -150,7 +158,15 @@ pub async fn ingest_webhook_payload(
 
     // One batch per chat, so that a chat's history is read and written only once.
     let mut batches: BTreeMap<String, ChatBatch> = BTreeMap::new();
+    let mut unsends: Vec<(String, String)> = Vec::new();
     for event in payload.events {
+        if event.event_type == "unsend"
+            && let (Some(source), Some(detail)) = (&event.source, &event.unsend)
+        {
+            let (chat_id, _, _) = chat_identity(source);
+            unsends.push((chat_id, format!("line_{}", detail.message_id)));
+            continue;
+        }
         if let Some((chat, incoming)) = convert_event(event) {
             batches
                 .entry(chat.chat_id.clone())
@@ -165,8 +181,9 @@ pub async fn ingest_webhook_payload(
     }
 
     let store_for_ingest = Arc::clone(&store);
-    let (messages_appended, downloads) =
-        tokio::task::spawn_blocking(move || ingest_batches(&store_for_ingest, batches)).await??;
+    let (messages_appended, messages_marked_unsent, downloads) =
+        tokio::task::spawn_blocking(move || ingest_batches(&store_for_ingest, batches, &unsends))
+            .await??;
 
     if let Some(token) = cfg.channel_access_token.clone()
         && !downloads.is_empty()
@@ -177,6 +194,7 @@ pub async fn ingest_webhook_payload(
     Ok(WebhookIngestSummary {
         events_received,
         messages_appended,
+        messages_marked_unsent,
     })
 }
 
@@ -195,7 +213,8 @@ struct IncomingMessage {
 fn ingest_batches(
     store: &BackupStore,
     batches: BTreeMap<String, ChatBatch>,
-) -> Result<(usize, Vec<PendingDownload>)> {
+    unsends: &[(String, String)],
+) -> Result<(usize, usize, Vec<PendingDownload>)> {
     let mut appended = 0;
     let mut downloads = Vec::new();
     for (chat_id, batch) in batches {
@@ -215,7 +234,27 @@ fn ingest_batches(
             }
         }
     }
-    Ok((appended, downloads))
+    let mut marked_unsent = 0;
+    for (chat_id, message_id) in unsends {
+        if store.mark_message_unsent_by_id(chat_id, message_id)? {
+            marked_unsent += 1;
+        }
+    }
+    Ok((appended, marked_unsent, downloads))
+}
+
+fn chat_identity(source: &EventSource) -> (String, String, bool) {
+    let (kind, id, label) = match source.source_type.as_str() {
+        "group" => ("group", source.group_id.as_deref(), "群組"),
+        "room" => ("room", source.room_id.as_deref(), "聊天室"),
+        _ => ("user", source.user_id.as_deref(), "用戶"),
+    };
+    let id = id.unwrap_or("unknown");
+    (
+        format!("bot_{kind}_{id}"),
+        format!("LINE {label} ({})", short_id(id)),
+        kind != "user",
+    )
 }
 
 fn convert_event(event: WebhookEvent) -> Option<(ChatInfo, IncomingMessage)> {
@@ -223,21 +262,16 @@ fn convert_event(event: WebhookEvent) -> Option<(ChatInfo, IncomingMessage)> {
         ("message", Some(msg), Some(source)) => (msg, source),
         _ => return None,
     };
-    let (kind, id, label) = match source.source_type.as_str() {
-        "group" => ("group", source.group_id.as_deref(), "群組"),
-        "room" => ("room", source.room_id.as_deref(), "聊天室"),
-        _ => ("user", source.user_id.as_deref(), "用戶"),
-    };
-    let id = id.unwrap_or("unknown");
+    let (chat_id, title, is_group) = chat_identity(&source);
     let sender_uid = source.user_id.as_deref().unwrap_or("line_member");
     let sender = Sender {
         id: sender_uid.to_string(),
         display_name: format!("User {}", short_id(sender_uid)),
     };
     let chat = ChatInfo {
-        chat_id: format!("bot_{kind}_{id}"),
-        title: format!("LINE {label} ({})", short_id(id)),
-        is_group: kind != "user",
+        chat_id,
+        title,
+        is_group,
         members: vec![sender.clone()],
     };
 
@@ -485,5 +519,24 @@ mod tests {
             .unwrap();
         assert_eq!(summary2.messages_appended, 0);
         assert_eq!(store.stats().unwrap(), (1, 2));
+
+        // LINE `unsend` webhook marks `line_5400001` as unsent while preserving its text:
+        let unsend_payload = br#"{
+            "events": [{
+                "type": "unsend",
+                "timestamp": 1735089610000,
+                "source": { "type": "group", "groupId": "C1234567890abcdef", "userId": "U9876543210fedcba" },
+                "unsend": { "messageId": "5400001" }
+            }]
+        }"#;
+        let summary3 = ingest_webhook_payload(Arc::clone(&store), &cfg, unsend_payload)
+            .await
+            .unwrap();
+        assert_eq!(summary3.messages_marked_unsent, 1);
+        let msgs = store
+            .query_messages("bot_group_C1234567890abcdef", glb_store::MessageWindow::Latest, 10)
+            .unwrap();
+        assert!(msgs[0].unsent);
+        assert_eq!(msgs[0].text.as_deref(), Some("專案群組自動備份測試"));
     }
 }

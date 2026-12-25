@@ -545,3 +545,25 @@ fn edge_cases_unique_synthetic_ids_inverted_dates_reply_html_and_integrity_trave
     assert!(!report.healthy);
     assert!(report.malformed_lines.iter().any(|l| l.contains("../../Cargo.toml")));
 }
+
+#[test]
+fn recovers_missing_chat_json_and_marks_unsent_by_id() {
+    let dir = tempdir().unwrap();
+    let store = open_temp(dir.path());
+    let mut m1 = msg("c", 1, "keep this when unsent");
+    m1.id = "line_777".into();
+    store.ingest_chat_messages(chat("c"), vec![m1]).unwrap();
+
+    // Simulate missing chat.json on disk: rebuild_index must still discover & recover the chat!
+    fs::remove_file(dir.path().join("backup/chats/c/chat.json")).unwrap();
+    let (chats, msgs) = store.rebuild_index_from_disk().unwrap();
+    assert_eq!((chats, msgs), (1, 1));
+    assert!(dir.path().join("backup/chats/c/chat.json").is_file());
+
+    // Mark message unsent by authoritative ID (used by Bot `unsend` webhooks):
+    assert!(store.mark_message_unsent_by_id("c", "line_777").unwrap());
+    assert!(!store.mark_message_unsent_by_id("c", "line_777").unwrap());
+    let loaded = store.query_messages("c", MessageWindow::Latest, 10).unwrap();
+    assert!(loaded[0].unsent);
+    assert_eq!(loaded[0].text.as_deref(), Some("keep this when unsent"));
+}

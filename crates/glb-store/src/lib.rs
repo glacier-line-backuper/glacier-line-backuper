@@ -280,6 +280,44 @@ impl BackupStore {
         self.rebuild_index(&self.backup_dir())
     }
 
+    /// Flag an existing message (by authoritative `id`, e.g. `line_<messageId>` from a Bot
+    /// `unsend` webhook) as `unsent = true`, preserving its original text and media intact.
+    pub fn mark_message_unsent_by_id(&self, chat_id: &str, message_id: &str) -> Result<bool> {
+        let _write = self.write_guard();
+        let chat_dir = self.chat_dir(chat_id);
+        if !chat_dir.exists() {
+            return Ok(false);
+        }
+        let mut log = MessageLog::load(&chat_dir)?;
+        let mut updated_seqs = Vec::new();
+        for m in &mut log.records {
+            if m.id == message_id && !m.unsent {
+                m.unsent = true;
+                updated_seqs.push(m.seq);
+            }
+        }
+        if updated_seqs.is_empty() {
+            return Ok(false);
+        }
+        let manifest_path = self.backup_dir().join("manifest.json");
+        self.commit_canonical(
+            || {
+                log.rewrite()?;
+                touch_manifest(&manifest_path, self.edition)
+            },
+            |tx| {
+                for seq in &updated_seqs {
+                    tx.execute(
+                        "UPDATE messages SET unsent = 1 WHERE chat_id = ?1 AND seq = ?2",
+                        params![chat_id, *seq as i64],
+                    )?;
+                }
+                Ok(())
+            },
+        )?;
+        Ok(true)
+    }
+
     fn rebuild_index(&self, backup_dir: &Path) -> Result<(usize, usize)> {
         let dirs = chat_dirs(backup_dir)?;
         let mut conn = self.conn();
@@ -290,7 +328,13 @@ impl BackupStore {
             let log = MessageLog::load(dir)?;
             let chat = match read_chat_info(dir)? {
                 Some(chat) => chat,
-                None => recover_chat_info(dir, &log.records),
+                None => {
+                    let recovered = recover_chat_info(dir, &log.records);
+                    if !log.records.is_empty() {
+                        let _ = write_chat_info(dir, &recovered);
+                    }
+                    recovered
+                }
             };
             upsert_chat_row(&tx, &chat)?;
             for msg in &log.records {
@@ -339,12 +383,12 @@ fn touch_manifest(path: &Path, edition: Edition) -> Result<()> {
     atomic_write(path, serde_json::to_string_pretty(&manifest)?.as_bytes())
 }
 
-/// All chat folders, i.e. subfolders of `chats/` containing a `chat.json`.
+/// All chat folders, i.e. subfolders of `chats/` containing `chat.json` or `messages.jsonl`.
 fn chat_dirs(backup_dir: &Path) -> Result<Vec<PathBuf>> {
     let mut dirs = Vec::new();
     for entry in fs::read_dir(backup_dir.join("chats"))? {
         let dir = entry?.path();
-        if dir.join("chat.json").is_file() {
+        if dir.join("chat.json").is_file() || dir.join("messages.jsonl").is_file() {
             dirs.push(dir);
         }
     }

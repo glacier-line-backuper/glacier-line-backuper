@@ -96,6 +96,19 @@ impl LineBrowserSession {
             .arg("no-first-run")
             .arg("no-default-browser-check");
 
+        #[cfg(target_os = "linux")]
+        if Path::new("/.dockerenv").exists()
+            || Path::new("/run/.containerenv").exists()
+            || std::env::var_os("GLB_CHROME_NO_SANDBOX").is_some()
+        {
+            // Unprivileged Docker containers lack user-namespace sandbox support unless granted
+            // CAP_SYS_ADMIN; keep full OS sandbox on bare-metal desktops.
+            builder = builder
+                .no_sandbox()
+                .arg("disable-dev-shm-usage")
+                .arg("disable-gpu");
+        }
+
         builder = match opts.window_mode {
             WindowMode::Headed => builder.with_head().window_size(1000, 720),
             WindowMode::HeadlessNew => builder.new_headless_mode().window_size(1000, 720),
