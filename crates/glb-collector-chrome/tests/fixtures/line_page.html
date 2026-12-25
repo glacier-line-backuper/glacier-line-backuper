@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html>
+<body>
+<!-- Minimal imitation of the LINE extension's markup; class names follow rules/chrome-ext.json. -->
+<style>
+  .chatlist-module__chatlist__x { height: 400px; overflow-y: auto; position: relative; }
+  .chatlistItem-module__chatlist_item__x { position: absolute; height: 60px; }
+  .message_list { display: flex; flex-direction: column-reverse; height: 300px; overflow-y: auto; }
+</style>
+<nav class="gnb-module__gnb__x">
+  <ul class="gnb-module__nav_list__x">
+    <button class="gnb-module__button_action__x">friends</button>
+    <button class="gnb-module__button_action__x">chats</button>
+  </ul>
+</nav>
+<div class="friendlistItem-module__text__x">Me</div>
+<div class="chatlist-module__chatlist__x"><div id="canvas" style="height: 18000px"></div></div>
+<div class="chatroom-module__chatroom__x">
+  <div class="chatroomHeader-module__name__x"></div>
+  <div class="message_list"></div>
+</div>
+<script>
+  const list = document.querySelector('.chatlist-module__chatlist__x');
+  const canvas = document.getElementById('canvas');
+  const header = document.querySelector('.chatroomHeader-module__name__x');
+  const room = document.querySelector('.message_list');
+  const PIXEL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+  function message(body, { self = false, sender = '', time = '' } = {}) {
+    return `<div class="message-module__message__x" data-direction="${self ? 'reverse' : ''}">
+      ${sender && `<span class="username-module__username__x">${sender}</span>`}
+      ${body}
+      ${time && `<span class="metaInfo-module__send_time__x">${time}</span>`}
+    </div>`;
+  }
+
+  function openChat(index) {
+    if (index === 7) return;
+    setTimeout(() => {
+      header.innerText = `Chat ${index}`;
+      // Newest first, as rendered by LINE.
+      room.innerHTML = [
+        message(
+          '<span class="fileMessageContent-module__name__x">a (1).pdf</span>' +
+          '<span class="fileMessageContent-module__size__x">12 KB</span>',
+          { self: true, time: '17:40' }
+        ),
+        '<div class="systemMessage-module__text__x">Bob joined</div>',
+        message(`<div class="imageMessageContent-module__x"><img src="${PIXEL}"></div>`, { time: '17:35' }),
+        message(`<span class="textMessageContent-module__text__x">first of Chat ${index}</span>`,
+          { sender: 'Alice', time: '下午5:34' }),
+        '<div class="messageDate-module__date__x">2026.10.13 星期二</div>',
+      ].join('');
+    }, 400);
+  }
+
+  function render() {
+    const first = Math.floor(list.scrollTop / 60);
+    canvas.innerHTML = '';
+    for (let i = first; i < Math.min(300, first + 8); i++) {
+      const item = document.createElement('div');
+      item.className = 'chatlistItem-module__chatlist_item__x';
+      item.style.top = `${i * 60}px`;
+      item.innerHTML = `<button class="chatlistItem-module__button_chatlist_item__x">
+        <span class="chatlistItem-module__text__x">Chat ${i}</span>
+        <span class="chatlistItem-module__description__x">preview ${i}</span>
+        <span class="chatlistItem-module__date__x">17:40</span>
+        ${i === 1 ? '<span class="chatlistItem-module__message_count__x">3</span>' : ''}
+      </button>`;
+      item.querySelector('button').onclick = () => openChat(i);
+      canvas.appendChild(item);
+    }
+  }
+  list.addEventListener('scroll', render);
+  render();
+</script>
+</body>
+</html>

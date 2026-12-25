@@ -180,12 +180,14 @@ async fn main() -> Result<()> {
                         Err(e) => eprintln!("JS eval error: {e:#}"),
                     }
                 } else {
-                    println!("Unknown command: '{input}'. Available: probe, shot, dom, eval <js>, quit");
+                    println!(
+                        "Unknown command: '{input}'. Available: probe, shot, dom, eval <js>, quit"
+                    );
                 }
             }
 
             info!("Closing Chrome for Testing cleanly...");
-            session.close().await?;
+            session.close().await;
         }
     }
 

@@ -1,0 +1,205 @@
+//! Canonical on-disk files: crash-safe writes, tolerant JSONL reads and safe path segments.
+
+use anyhow::{Context, Result};
+use chrono::Local;
+use glb_model::{ChatInfo, MessageRecord};
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use tracing::warn;
+
+/// Longest attachment file name we create, in bytes (most file systems allow 255).
+const MAX_FILENAME_BYTES: usize = 180;
+
+/// Replace `path` atomically: readers and crashes see either the old or the new content.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_write_with(path, |w| Ok(w.write_all(bytes)?))
+}
+
+fn atomic_write_with(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
+) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = with_suffix(path, ".tmp");
+    let mut writer = BufWriter::new(
+        File::create(&tmp).with_context(|| format!("Failed to create {}", tmp.display()))?,
+    );
+    write(&mut writer)?;
+    let file = writer.into_inner().map_err(|e| e.into_error())?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, path).with_context(|| format!("Failed to replace {}", path.display()))?;
+    Ok(())
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = OsString::from(path);
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Keep a copy of a damaged file before it gets replaced, so nothing is lost silently.
+fn preserve_damaged_copy(path: &Path) -> Result<()> {
+    let suffix = format!(".damaged-{}", Local::now().format("%Y%m%d%H%M%S%3f"));
+    let copy = with_suffix(path, &suffix);
+    fs::copy(path, &copy)?;
+    warn!(
+        "Kept a copy of damaged {} at {}",
+        path.display(),
+        copy.display()
+    );
+    Ok(())
+}
+
+/// Read `chat.json`. A damaged file is reported and treated as missing.
+pub(crate) fn read_chat_info(chat_dir: &Path) -> Result<Option<ChatInfo>> {
+    let path = chat_dir.join("chat.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    match serde_json::from_slice(&fs::read(&path)?) {
+        Ok(chat) => Ok(Some(chat)),
+        Err(err) => {
+            warn!("Ignoring damaged {}: {err}", path.display());
+            Ok(None)
+        }
+    }
+}
+
+pub(crate) fn write_chat_info(chat_dir: &Path, chat: &ChatInfo) -> Result<()> {
+    let path = chat_dir.join("chat.json");
+    if path.exists() && read_chat_info(chat_dir)?.is_none() {
+        preserve_damaged_copy(&path)?;
+    }
+    atomic_write(&path, serde_json::to_string_pretty(chat)?.as_bytes())
+}
+
+/// The canonical `messages.jsonl` of one chat, loaded into memory.
+#[derive(Default)]
+pub(crate) struct MessageLog {
+    path: PathBuf,
+    pub(crate) records: Vec<MessageRecord>,
+    /// 1-based numbers of lines that are not valid records.
+    pub(crate) malformed_lines: Vec<usize>,
+    ends_with_newline: bool,
+}
+
+impl MessageLog {
+    /// Malformed lines (disk errors, a write interrupted by power loss) are skipped and recorded
+    /// instead of making the whole chat unreadable.
+    pub(crate) fn load(chat_dir: &Path) -> Result<Self> {
+        let path = chat_dir.join("messages.jsonl");
+        let mut log = Self {
+            path,
+            ends_with_newline: true,
+            ..Self::default()
+        };
+        if !log.path.exists() {
+            return Ok(log);
+        }
+        let mut reader = BufReader::new(File::open(&log.path)?);
+        let mut line = Vec::new();
+        for number in 1usize.. {
+            line.clear();
+            if reader.read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
+            log.ends_with_newline = line.ends_with(b"\n");
+            let trimmed = line.trim_ascii();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match serde_json::from_slice(trimmed) {
+                Ok(record) => log.records.push(record),
+                Err(_) => log.malformed_lines.push(number),
+            }
+        }
+        if !log.malformed_lines.is_empty() {
+            warn!(
+                "Skipped {} malformed line(s) in {}",
+                log.malformed_lines.len(),
+                log.path.display()
+            );
+        }
+        Ok(log)
+    }
+
+    /// Append `new` records on disk and in memory.
+    pub(crate) fn append(&mut self, new: &[MessageRecord]) -> Result<()> {
+        if new.is_empty() {
+            return Ok(());
+        }
+        let mut buf = Vec::new();
+        if !self.ends_with_newline {
+            // Never glue a record onto an interrupted line.
+            buf.push(b'\n');
+        }
+        write_records(&mut buf, new)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        file.write_all(&buf)?;
+        file.sync_data()?;
+        self.ends_with_newline = true;
+        self.records.extend_from_slice(new);
+        Ok(())
+    }
+
+    /// Atomically replace the file with the in-memory records.
+    pub(crate) fn rewrite(&mut self) -> Result<()> {
+        if !self.malformed_lines.is_empty() {
+            preserve_damaged_copy(&self.path)?;
+        }
+        atomic_write_with(&self.path, |w| write_records(w, &self.records))?;
+        self.malformed_lines.clear();
+        self.ends_with_newline = true;
+        Ok(())
+    }
+}
+
+fn write_records(w: &mut impl Write, records: &[MessageRecord]) -> Result<()> {
+    for record in records {
+        serde_json::to_writer(&mut *w, record)?;
+        w.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
+/// Turn arbitrary text into a single, portable path segment.
+pub fn sanitize_path_segment(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    match cleaned.trim() {
+        "" => "chat".to_string(),
+        "." | ".." => "_".to_string(),
+        trimmed => trimmed.to_string(),
+    }
+}
+
+/// Like [`sanitize_path_segment`], additionally limiting the length while keeping the extension.
+pub fn sanitize_filename(name: &str) -> String {
+    let safe = sanitize_path_segment(name);
+    if safe.len() <= MAX_FILENAME_BYTES {
+        return safe;
+    }
+    let (stem, ext) = match safe.rsplit_once('.') {
+        Some((stem, ext)) if ext.len() <= 12 => (stem, format!(".{ext}")),
+        _ => (safe.as_str(), String::new()),
+    };
+    let mut end = (MAX_FILENAME_BYTES - ext.len()).min(stem.len());
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{ext}", &stem[..end])
+}

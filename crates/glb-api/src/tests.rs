@@ -1,0 +1,259 @@
+use super::*;
+use axum::body::{Body, Bytes};
+use axum::http::{Request, Response, StatusCode};
+use glb_model::{Edition, IntegrityReport, MessageRecord, SearchHit};
+use http_body_util::BodyExt;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+const TOKEN: &str = "secret-tok-123";
+
+struct TestApp {
+    router: Router,
+    _dir: TempDir,
+}
+
+impl TestApp {
+    fn new(session_token: Option<&str>, auth_password: Option<&str>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BackupStore::open(
+            dir.path().join("backup"),
+            dir.path().join("index.db"),
+            Edition::Desktop,
+        );
+        let store = Arc::new(store.unwrap());
+        let collector = CollectorManager::new(dir.path().join("collector"), Arc::clone(&store));
+        let router = build_router(ApiConfig {
+            store,
+            collector,
+            host: None,
+            session_token: session_token.map(str::to_string),
+            auth_password: auth_password.map(str::to_string),
+            loopback_host_guard: true,
+            static_web_dir: None,
+        });
+        Self { router, _dir: dir }
+    }
+
+    async fn send(
+        &self,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> Response<Body> {
+        let mut req = Request::builder().method(method).uri(uri);
+        if !headers.iter().any(|(name, _)| *name == "Host") {
+            req = req.header("Host", "127.0.0.1:8080");
+        }
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let body = match body {
+            Some(json) => {
+                req = req.header("Content-Type", "application/json");
+                Body::from(json.to_string())
+            }
+            None => Body::empty(),
+        };
+        let req = req.body(body).unwrap();
+        self.router.clone().oneshot(req).await.unwrap()
+    }
+
+    async fn get(&self, uri: &str) -> Response<Body> {
+        self.send("GET", uri, &[("X-GLB-Token", TOKEN)], None).await
+    }
+
+    async fn post(&self, uri: &str, body: Value) -> Response<Body> {
+        let headers = [("X-GLB-Token", TOKEN)];
+        self.send("POST", uri, &headers, Some(body)).await
+    }
+
+    async fn import(&self, content: &str) -> String {
+        let filename = "[LINE] 與專案群組的聊天.txt";
+        let body = json!({ "content": content, "filename": filename });
+        let resp = self.post("/api/import/txt", body).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let result: Value = parse(resp).await;
+        assert_eq!(result["chat_title"], "專案群組");
+        result["chat_id"].as_str().unwrap().to_string()
+    }
+}
+
+async fn bytes(resp: Response<Body>) -> Bytes {
+    resp.into_body().collect().await.unwrap().to_bytes()
+}
+
+async fn parse<T: DeserializeOwned>(resp: Response<Body>) -> T {
+    serde_json::from_slice(&bytes(resp).await).unwrap()
+}
+
+#[tokio::test]
+async fn rejects_foreign_hosts_sites_and_missing_tokens() {
+    let app = TestApp::new(Some(TOKEN), None);
+    let foreign_host = [("Host", "evil.example.com"), ("X-GLB-Token", TOKEN)];
+    for uri in ["/api/status", "/api/auth/required", "/metrics"] {
+        let resp = app.send("GET", uri, &foreign_host, None).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{uri}");
+    }
+
+    let resp = app.send("GET", "/api/status", &[], None).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(app.get("/api/status").await.status(), StatusCode::OK);
+    let uri = format!("/api/status?token={TOKEN}");
+    let resp = app.send("GET", &uri, &[], None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Without password and token, other websites must still not be able to trigger actions.
+    let open = TestApp::new(None, None);
+    for (origin, expected) in [
+        ("https://evil.example", StatusCode::FORBIDDEN),
+        ("tauri://localhost", StatusCode::OK),
+    ] {
+        let headers = [("Sec-Fetch-Site", "cross-site"), ("Origin", origin)];
+        let resp = open
+            .send("POST", "/api/index/rebuild", &headers, None)
+            .await;
+        assert_eq!(resp.status(), expected, "{origin}");
+    }
+}
+
+#[tokio::test]
+async fn login_hands_out_the_token_only_for_the_password() {
+    // Desktop: a token but no password. Nobody may obtain the token through the login route.
+    let desktop = TestApp::new(Some(TOKEN), None);
+    let login = json!({ "password": "" });
+    let resp = desktop
+        .send("POST", "/api/auth/login", &[], Some(login))
+        .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(!String::from_utf8_lossy(&bytes(resp).await).contains(TOKEN));
+
+    let server = TestApp::new(None, Some("hunter2"));
+    let wrong = json!({ "password": "hunter3" });
+    let resp = server
+        .send("POST", "/api/auth/login", &[], Some(wrong))
+        .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let right = json!({ "password": "hunter2" });
+    let resp = server
+        .send("POST", "/api/auth/login", &[], Some(right))
+        .await;
+    let login: Value = parse(resp).await;
+    let bearer = format!("Bearer {}", login["token"].as_str().unwrap());
+    let headers = [("Authorization", bearer.as_str())];
+    let resp = server.send("GET", "/api/status", &headers, None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn serves_import_search_paging_integrity_and_metrics() {
+    let app = TestApp::new(Some(TOKEN), None);
+    let chat_id = app
+        .import("2026.12.24 星期四\n10:30 王小明 測試整合搜尋關鍵字\n10:31 小華 收到\n")
+        .await;
+
+    let search = "/api/search?q=%E6%95%B4%E5%90%88%E6%90%9C%E5%B0%8B\
+                  &date_from=2026-12-24&date_to=2026-12-24";
+    let hits: Vec<SearchHit> = parse(app.get(search).await).await;
+    assert_eq!(hits.len(), 1);
+
+    for (query, expected) in [("after_seq=1", 2), ("before_seq=2", 1)] {
+        let uri = format!("/api/chats/{chat_id}/messages?{query}");
+        let page: Vec<MessageRecord> = parse(app.get(&uri).await).await;
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].seq, expected, "{query}");
+    }
+
+    let resp = app.post("/api/integrity/verify", json!({})).await;
+    let report: IntegrityReport = parse(resp).await;
+    assert!(report.healthy);
+    assert_eq!(report.chats_checked, 1);
+
+    let metrics = bytes(app.get("/metrics").await).await;
+    let metrics = String::from_utf8_lossy(&metrics);
+    assert!(metrics.contains("glb_chats_total 1\n"));
+    assert!(metrics.contains("glb_messages_total 2\n"));
+}
+
+#[tokio::test]
+async fn media_supports_ranges_and_never_renders_documents() {
+    let app = TestApp::new(Some(TOKEN), None);
+    let chat_id = app
+        .import("2026.12.24 星期四\n10:30 王小明 影片\n10:31 王小明 報告.html\n")
+        .await;
+    let attach = |seq: u64, filename: &str, data: &str| {
+        let body = json!({
+            "target_seq": seq,
+            "filename": filename,
+            "data_base64": data,
+        });
+        (format!("/api/chats/{chat_id}/media"), body)
+    };
+
+    let mut urls = Vec::new();
+    for (seq, filename, data) in [
+        (1, "clip.mp4", "MDEyMzQ1Njc4OQ=="), // 0123456789
+        (2, "報告.html", "PGgxPg=="),
+    ] {
+        let (uri, body) = attach(seq, filename, data);
+        let resp = app.post(&uri, body).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let record: MessageRecord = parse(resp).await;
+        let path = record.media.unwrap().path;
+        urls.push(format!("/api/chats/{chat_id}/{}", percent_encode(&path)));
+    }
+
+    let headers = [("X-GLB-Token", TOKEN), ("Range", "bytes=2-4")];
+    let resp = app.send("GET", &urls[0], &headers, None).await;
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(resp.headers()["content-type"], "video/mp4");
+    assert!(!resp.headers().contains_key("content-disposition"));
+    assert_eq!(bytes(resp).await, "234");
+
+    let resp = app.get(&urls[1]).await;
+    assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+    let disposition = resp.headers()["content-disposition"].to_str().unwrap();
+    assert!(disposition.starts_with("attachment; filename*=UTF-8''"));
+
+    let resp = app
+        .get(&format!(
+            "/api/chats/{chat_id}/media/..%2F..%2Fmanifest.json"
+        ))
+        .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+fn percent_encode(path: &str) -> String {
+    path.bytes()
+        .map(|b| match b {
+            b'/' | b'.' | b'_' | b'-' => char::from(b).to_string(),
+            b if b.is_ascii_alphanumeric() => char::from(b).to_string(),
+            b => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn zip_export_streams_with_its_unicode_filename() {
+    let app = TestApp::new(Some(TOKEN), None);
+    let chat_id = app.import("2026.12.24 星期四\n10:30 王小明 哈囉\n").await;
+    let resp = app.get(&format!("/api/chats/{chat_id}/export/zip")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let disposition = resp.headers()["content-disposition"].to_str().unwrap();
+    assert!(disposition.contains("%E5%B0%88%E6%A1%88"), "{disposition}");
+    let length: usize = resp.headers()["content-length"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let body = bytes(resp).await;
+    assert_eq!(body.len(), length);
+    assert!(body.starts_with(b"PK\x03\x04"));
+
+    let resp = app.get("/api/chats/missing/export/zip").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}

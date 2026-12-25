@@ -10,15 +10,18 @@
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use chrono::{FixedOffset, Local, TimeZone, Utc};
+use chrono::{Local, TimeZone, Utc};
 use glb_model::{
-    ChatInfo, FORMAT_VERSION, MessageRecord, MessageSource, MessageType, Sender, TimestampPrecision,
+    ChatInfo, FORMAT_VERSION, MessageRecord, MessageSource, MessageType, Sender,
+    TimestampPrecision, ext_for_mime,
 };
-use glb_store::BackupStore;
+use glb_store::{BackupStore, MediaUpload};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::Sha256;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
 use tracing::{info, warn};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -62,8 +65,9 @@ struct WebhookPayload {
 struct WebhookEvent {
     #[serde(rename = "type")]
     event_type: String,
+    #[serde(default)]
     timestamp: i64,
-    source: EventSource,
+    source: Option<EventSource>,
     message: Option<EventMessage>,
 }
 
@@ -122,170 +126,208 @@ pub fn compute_line_signature(channel_secret: &str, raw_body: &[u8]) -> String {
     BASE64.encode(mac.finalize().into_bytes())
 }
 
-/// Parse and ingest a verified LINE Messaging API webhook JSON body into `BackupStore`.
+/// Media announced by a webhook event and still to be fetched from the LINE Data API.
+struct PendingDownload {
+    chat_id: String,
+    seq: u64,
+    line_message_id: String,
+    file_name: Option<String>,
+    msg_type: MessageType,
+}
+
+/// Parse and store a verified LINE Messaging API webhook JSON body.
+///
+/// Media is downloaded by a background task: LINE expects a quick response and redelivers the
+/// webhook otherwise. Must be called from within a Tokio runtime.
 pub async fn ingest_webhook_payload(
-    store: &BackupStore,
+    store: Arc<BackupStore>,
     cfg: &BotConfig,
     raw_body: &[u8],
 ) -> Result<WebhookIngestSummary> {
     let payload: WebhookPayload =
         serde_json::from_slice(raw_body).context("Invalid LINE webhook JSON payload")?;
     let events_received = payload.events.len();
-    let local_offset: FixedOffset = *Local::now().fixed_offset().offset();
 
-    let http_client = cfg.channel_access_token.as_ref().and_then(|_| {
-        reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .ok()
-    });
-
-    let mut messages_appended = 0usize;
-
-    for ev in payload.events {
-        if ev.event_type != "message" {
-            continue;
+    // One batch per chat, so that a chat's history is read and written only once.
+    let mut batches: BTreeMap<String, ChatBatch> = BTreeMap::new();
+    for event in payload.events {
+        if let Some((chat, incoming)) = convert_event(event) {
+            batches
+                .entry(chat.chat_id.clone())
+                .and_modify(|batch| batch.chat.members.extend(chat.members.iter().cloned()))
+                .or_insert_with(|| ChatBatch {
+                    chat,
+                    messages: Vec::new(),
+                })
+                .messages
+                .push(incoming);
         }
-        let Some(msg) = ev.message else {
-            continue;
-        };
+    }
 
-        let (chat_id, title, is_group) = match ev.source.source_type.as_str() {
-            "group" => {
-                let gid = ev
-                    .source
-                    .group_id
-                    .clone()
-                    .unwrap_or_else(|| "unknown_group".to_string());
-                let short = &gid[..gid.len().min(8)];
-                (format!("bot_group_{gid}"), format!("LINE 群組 ({short})"), true)
-            }
-            "room" => {
-                let rid = ev
-                    .source
-                    .room_id
-                    .clone()
-                    .unwrap_or_else(|| "unknown_room".to_string());
-                let short = &rid[..rid.len().min(8)];
-                (format!("bot_room_{rid}"), format!("LINE 聊天室 ({short})"), true)
-            }
-            _ => {
-                let uid = ev
-                    .source
-                    .user_id
-                    .clone()
-                    .unwrap_or_else(|| "unknown_user".to_string());
-                let short = &uid[..uid.len().min(8)];
-                (format!("bot_user_{uid}"), format!("LINE 用戶 ({short})"), false)
-            }
-        };
+    let store_for_ingest = Arc::clone(&store);
+    let (messages_appended, downloads) =
+        tokio::task::spawn_blocking(move || ingest_batches(&store_for_ingest, batches)).await??;
 
-        let sender_uid = ev
-            .source
-            .user_id
-            .clone()
-            .unwrap_or_else(|| "line_member".to_string());
-        let short_uid = &sender_uid[..sender_uid.len().min(8)];
-        let sender = Sender {
-            id: sender_uid.clone(),
-            display_name: format!("User {short_uid}"),
-        };
-
-        let ts_utc = Utc
-            .timestamp_millis_opt(ev.timestamp)
-            .single()
-            .unwrap_or_else(Utc::now);
-        let timestamp = ts_utc.with_timezone(&local_offset);
-
-        let (mapped_type, text) = map_event_message(&msg);
-        let raw_meta: Option<Value> = if mapped_type == MessageType::Sticker {
-            Some(serde_json::json!({
-                "packageId": msg.package_id,
-                "stickerId": msg.sticker_id,
-            }))
-        } else {
-            None
-        };
-
-        let record = MessageRecord {
-            format_version: FORMAT_VERSION,
-            id: format!("line_{}", msg.id),
-            chat_id: chat_id.clone(),
-            seq: 1,
-            timestamp,
-            timestamp_precision: TimestampPrecision::Millisecond,
-            sender: sender.clone(),
-            msg_type: mapped_type,
-            text,
-            media: None,
-            reply_to: msg.quoted_message_id.as_ref().map(|q| format!("line_{q}")),
-            unsent: false,
-            edited: false,
-            reactions: Vec::new(),
-            source: MessageSource::Bot,
-            raw: raw_meta,
-        };
-
-        let chat_info = ChatInfo {
-            chat_id: chat_id.clone(),
-            title,
-            is_group,
-            members: vec![sender],
-        };
-
-        let import_res = store.ingest_chat_messages(chat_info, vec![record])?;
-        messages_appended += import_res.appended_count;
-
-        // Download original binary attachment via LINE Messaging Data API if token is configured
-        let should_download_binary = matches!(
-            mapped_type,
-            MessageType::Image | MessageType::Video | MessageType::Audio | MessageType::File
-        ) && msg
-            .content_provider
-            .as_ref()
-            .map(|p| p.provider_type == "line")
-            .unwrap_or(true);
-
-        if import_res.appended_count > 0
-            && should_download_binary
-            && let (Some(token), Some(client)) = (&cfg.channel_access_token, &http_client)
-        {
-            match download_bot_content(client, token, &msg.id).await {
-                Ok((bytes, content_type)) => {
-                    let target_seq = store
-                        .read_messages_jsonl_on_disk(&chat_id)
-                        .ok()
-                        .and_then(|list| {
-                            let expected_id = format!("line_{}", msg.id);
-                            list.into_iter().rev().find(|m| m.id == expected_id).map(|m| m.seq)
-                        });
-                    let fname = msg.file_name.clone().unwrap_or_else(|| {
-                        let ext = ext_from_mime(content_type.as_deref(), mapped_type);
-                        format!("bot_{}.{}", msg.id, ext)
-                    });
-                    if let Err(err) = store.attach_media_file(
-                        &chat_id,
-                        target_seq,
-                        &fname,
-                        content_type,
-                        &bytes,
-                    ) {
-                        warn!("Failed to attach Bot webhook media for {}: {err:#}", msg.id);
-                    } else {
-                        info!("Saved Bot webhook media {} ({} bytes)", fname, bytes.len());
-                    }
-                }
-                Err(err) => {
-                    warn!("Failed to download LINE Data API content for {}: {err:#}", msg.id);
-                }
-            }
-        }
+    if let Some(token) = cfg.channel_access_token.clone()
+        && !downloads.is_empty()
+    {
+        tokio::spawn(download_all(store, token, downloads));
     }
 
     Ok(WebhookIngestSummary {
         events_received,
         messages_appended,
     })
+}
+
+struct ChatBatch {
+    chat: ChatInfo,
+    messages: Vec<IncomingMessage>,
+}
+
+struct IncomingMessage {
+    record: MessageRecord,
+    line_message_id: String,
+    file_name: Option<String>,
+    has_line_content: bool,
+}
+
+fn ingest_batches(
+    store: &BackupStore,
+    batches: BTreeMap<String, ChatBatch>,
+) -> Result<(usize, Vec<PendingDownload>)> {
+    let mut appended = 0;
+    let mut downloads = Vec::new();
+    for (chat_id, batch) in batches {
+        let records = batch.messages.iter().map(|m| m.record.clone()).collect();
+        let outcome = store.ingest_with_mapping(batch.chat, records)?;
+        appended += outcome.result.appended_count;
+        for (idx, stored) in outcome.appended {
+            let incoming = &batch.messages[idx];
+            if incoming.has_line_content {
+                downloads.push(PendingDownload {
+                    chat_id: chat_id.clone(),
+                    seq: stored.seq,
+                    line_message_id: incoming.line_message_id.clone(),
+                    file_name: incoming.file_name.clone(),
+                    msg_type: stored.msg_type,
+                });
+            }
+        }
+    }
+    Ok((appended, downloads))
+}
+
+fn convert_event(event: WebhookEvent) -> Option<(ChatInfo, IncomingMessage)> {
+    let (msg, source) = match (event.event_type.as_str(), event.message, event.source) {
+        ("message", Some(msg), Some(source)) => (msg, source),
+        _ => return None,
+    };
+    let (kind, id, label) = match source.source_type.as_str() {
+        "group" => ("group", source.group_id.as_deref(), "群組"),
+        "room" => ("room", source.room_id.as_deref(), "聊天室"),
+        _ => ("user", source.user_id.as_deref(), "用戶"),
+    };
+    let id = id.unwrap_or("unknown");
+    let sender_uid = source.user_id.as_deref().unwrap_or("line_member");
+    let sender = Sender {
+        id: sender_uid.to_string(),
+        display_name: format!("User {}", short_id(sender_uid)),
+    };
+    let chat = ChatInfo {
+        chat_id: format!("bot_{kind}_{id}"),
+        title: format!("LINE {label} ({})", short_id(id)),
+        is_group: kind != "user",
+        members: vec![sender.clone()],
+    };
+
+    let (msg_type, text) = map_event_message(&msg);
+    let is_media = matches!(
+        msg_type,
+        MessageType::Image | MessageType::Video | MessageType::Audio | MessageType::File
+    );
+    let hosted_by_line = msg
+        .content_provider
+        .as_ref()
+        .is_none_or(|p| p.provider_type == "line");
+    let record = MessageRecord {
+        format_version: FORMAT_VERSION,
+        id: format!("line_{}", msg.id),
+        chat_id: chat.chat_id.clone(),
+        seq: 1,
+        timestamp: Utc
+            .timestamp_millis_opt(event.timestamp)
+            .single()
+            .unwrap_or_else(Utc::now)
+            .with_timezone(&Local)
+            .fixed_offset(),
+        timestamp_precision: TimestampPrecision::Millisecond,
+        sender,
+        msg_type,
+        text,
+        media: None,
+        reply_to: msg.quoted_message_id.map(|q| format!("line_{q}")),
+        unsent: false,
+        edited: false,
+        reactions: Vec::new(),
+        source: MessageSource::Bot,
+        raw: (msg_type == MessageType::Sticker).then(
+            || serde_json::json!({ "packageId": msg.package_id, "stickerId": msg.sticker_id }),
+        ),
+    };
+    let incoming = IncomingMessage {
+        record,
+        line_message_id: msg.id,
+        file_name: msg.file_name,
+        has_line_content: is_media && hosted_by_line,
+    };
+    Some((chat, incoming))
+}
+
+fn short_id(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+async fn download_all(store: Arc<BackupStore>, token: String, downloads: Vec<PendingDownload>) {
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()
+    {
+        Ok(client) => client,
+        Err(err) => {
+            warn!("Cannot create HTTP client for Bot media: {err}");
+            return;
+        }
+    };
+    for item in downloads {
+        let id = item.line_message_id.clone();
+        match download_and_attach(&store, &client, &token, item).await {
+            Ok(()) => info!("Saved Bot webhook media {id}"),
+            Err(err) => warn!("Failed to save Bot webhook media {id}: {err:#}"),
+        }
+    }
+}
+
+async fn download_and_attach(
+    store: &Arc<BackupStore>,
+    client: &reqwest::Client,
+    token: &str,
+    item: PendingDownload,
+) -> Result<()> {
+    let (bytes, mime) = download_bot_content(client, token, &item.line_message_id).await?;
+    let filename = item.file_name.unwrap_or_else(|| {
+        let ext = file_extension(mime.as_deref(), item.msg_type);
+        format!("bot_{}.{ext}", item.line_message_id)
+    });
+    let upload = MediaUpload {
+        target_seq: Some(item.seq),
+        filename,
+        mime,
+        bytes,
+    };
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || store.attach_media_file(&item.chat_id, upload)).await??;
+    Ok(())
 }
 
 fn map_event_message(msg: &EventMessage) -> (MessageType, Option<String>) {
@@ -352,23 +394,13 @@ async fn download_bot_content(
     Ok((bytes, mime))
 }
 
-fn ext_from_mime(mime: Option<&str>, fallback: MessageType) -> &'static str {
-    match mime.unwrap_or("") {
-        "image/png" => "png",
-        "image/gif" => "gif",
-        "image/webp" => "webp",
-        "image/jpeg" => "jpg",
-        "video/mp4" => "mp4",
-        "audio/mp4" | "audio/x-m4a" => "m4a",
-        "audio/mpeg" => "mp3",
-        "application/pdf" => "pdf",
-        _ => match fallback {
-            MessageType::Image => "jpg",
-            MessageType::Video => "mp4",
-            MessageType::Audio => "m4a",
-            _ => "bin",
-        },
-    }
+fn file_extension(mime: Option<&str>, msg_type: MessageType) -> &'static str {
+    mime.and_then(ext_for_mime).unwrap_or(match msg_type {
+        MessageType::Image => "jpg",
+        MessageType::Video => "mp4",
+        MessageType::Audio => "m4a",
+        _ => "bin",
+    })
 }
 
 #[cfg(test)]
@@ -390,12 +422,14 @@ mod tests {
     #[tokio::test]
     async fn ingests_group_webhook_events_and_deduplicates_retries() {
         let dir = tempdir().unwrap();
-        let store = BackupStore::open(
-            dir.path().join("backup"),
-            dir.path().join("index.db"),
-            Edition::Server,
-        )
-        .unwrap();
+        let store = Arc::new(
+            BackupStore::open(
+                dir.path().join("backup"),
+                dir.path().join("index.db"),
+                Edition::Server,
+            )
+            .unwrap(),
+        );
 
         let cfg = BotConfig {
             channel_secret: "sec".into(),
@@ -405,6 +439,7 @@ mod tests {
         let payload = r#"{
             "destination": "Udeadbeef",
             "events": [
+                { "type": "accountEvent", "mode": "active" },
                 {
                     "type": "message",
                     "timestamp": 1735089600123,
@@ -438,12 +473,16 @@ mod tests {
         }"#
         .as_bytes();
 
-        let summary1 = ingest_webhook_payload(&store, &cfg, payload).await.unwrap();
-        assert_eq!(summary1.events_received, 2);
+        let summary1 = ingest_webhook_payload(Arc::clone(&store), &cfg, payload)
+            .await
+            .unwrap();
+        assert_eq!(summary1.events_received, 3);
         assert_eq!(summary1.messages_appended, 2);
 
         // Webhook redelivery with identical LINE message IDs must append 0 duplicates
-        let summary2 = ingest_webhook_payload(&store, &cfg, payload).await.unwrap();
+        let summary2 = ingest_webhook_payload(Arc::clone(&store), &cfg, payload)
+            .await
+            .unwrap();
         assert_eq!(summary2.messages_appended, 0);
         assert_eq!(store.stats().unwrap(), (1, 2));
     }

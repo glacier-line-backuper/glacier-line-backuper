@@ -8,7 +8,7 @@
 //!   and media/file placeholder classification.
 
 use anyhow::{Result, bail};
-use chrono::{FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
+use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use glb_model::{
     ChatInfo, FORMAT_VERSION, MessageRecord, MessageSource, MessageType, Sender, TimestampPrecision,
 };
@@ -22,31 +22,32 @@ pub struct ParsedTxtChat {
     pub messages: Vec<MessageRecord>,
 }
 
+#[derive(Debug, Clone, Default)]
 pub struct ParseOptions {
-    /// Timezone offset used for local timestamps in `.txt` files (default: UTC+8 Asia/Taipei).
-    pub tz_offset: FixedOffset,
+    /// UTC offset of the timestamps in the file; `None` uses this computer's time zone.
+    pub tz_offset: Option<FixedOffset>,
     /// Optional explicit chat ID; if omitted, derived deterministically from chat title.
     pub chat_id: Option<String>,
     /// Optional explicit chat title; if omitted, extracted from `[LINE]` header or filename.
     pub chat_title: Option<String>,
     /// Optional known member display names to disambiguate space-containing names in Mac format.
+    /// The list is taken as complete: any other name makes the line a continuation.
     pub known_members: Vec<String>,
+    /// Possibly incomplete list of names, only used to recognise names containing spaces.
+    pub member_hints: Vec<String>,
 }
 
-impl Default for ParseOptions {
-    fn default() -> Self {
-        Self {
-            tz_offset: FixedOffset::east_opt(8 * 3600).unwrap(),
-            chat_id: None,
-            chat_title: None,
-            known_members: Vec::new(),
-        }
-    }
-}
-
+/// A full date, optionally followed by a weekday and nothing else, so that a message line such as
+/// `2026/12/15 開會` is not mistaken for a date divider.
 static RE_DATE_YMD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?P<y>20\d{2})[./\-年](?P<m>\d{1,2})[./\-月](?P<d>\d{1,2})日?\s*(?:\(?[（\[]?(?:星期|週|礼拝)?[^\d\n]{1,12}[）\])]?)?$",
+        r"(?ix)^(?P<y>20\d{2})[./\-年]\s?(?P<m>\d{1,2})[./\-月]\s?(?P<d>\d{1,2})日?
+          \s*[(（\[]?\s*
+          (?:(?:星期|週|周|礼拝)?[一二三四五六日天月火水木金土](?:曜日?)?
+            |(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?
+            |[\u{0E00}-\u{0E7F}.\s]+
+          )?
+          \s*[)）\]]?$",
     )
     .unwrap()
 });
@@ -60,7 +61,7 @@ static RE_DATE_EN: LazyLock<Regex> = LazyLock::new(|| {
 
 static RE_TIME_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?:(?P<ampm_pre>上午|下午|AM|PM)\s*)?(?P<h>\d{1,2}):(?P<min>\d{2})(?:\s*(?P<ampm_post>AM|PM|am|pm))?(?P<sep>\t| )(?P<rest>.*)$",
+        r"^(?:(?P<ampm_pre>上午|下午|午前|午後|AM|PM)\s*)?(?P<h>\d{1,2}):(?P<min>\d{2})(?:\s*(?P<ampm_post>AM|PM|am|pm))?(?P<sep>\t| )(?P<rest>.*)$",
     )
     .unwrap()
 });
@@ -79,7 +80,11 @@ pub fn derive_txt_sender_id(display_name: &str) -> String {
     format!("u_txt_{hex}")
 }
 
-pub fn parse_line_txt(raw_content: &str, filename_hint: Option<&str>, opts: &ParseOptions) -> Result<ParsedTxtChat> {
+pub fn parse_line_txt(
+    raw_content: &str,
+    filename_hint: Option<&str>,
+    opts: &ParseOptions,
+) -> Result<ParsedTxtChat> {
     let content = raw_content.strip_prefix('\u{feff}').unwrap_or(raw_content);
     let normalized = content.replace("\r\n", "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
@@ -113,8 +118,11 @@ pub fn parse_line_txt(raw_content: &str, filename_hint: Option<&str>, opts: &Par
         }
     }
 
-    // Sort known senders longest-first so multi-word names ("John Wang") match before "John"
-    known_senders.sort_by(|a, b| b.len().cmp(&a.len()));
+    // Longest names first, so that "John Wang" matches before "John"
+    let mut hints = opts.member_hints.clone();
+    for names in [&mut known_senders, &mut hints] {
+        names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    }
 
     let resolved_title = opts
         .chat_title
@@ -176,7 +184,9 @@ pub fn parse_line_txt(raw_content: &str, filename_hint: Option<&str>, opts: &Par
                         ));
                     }
                     continue;
-                } else if let Some((sender, body)) = split_space_sender(rest, &known_senders) {
+                } else if let Some((sender, body)) =
+                    split_space_sender(rest, &known_senders, &hints)
+                {
                     let dt = NaiveDateTime::new(date, time);
                     draft_messages.push((dt, sender, body, false));
                     continue;
@@ -205,11 +215,7 @@ pub fn parse_line_txt(raw_content: &str, filename_hint: Option<&str>, opts: &Par
         }
 
         let seq = (i as u64) + 1;
-        let ts = opts
-            .tz_offset
-            .from_local_datetime(&ndt)
-            .single()
-            .unwrap_or_else(|| opts.tz_offset.from_utc_datetime(&ndt));
+        let ts = resolve_timestamp(ndt, opts.tz_offset);
 
         let sender = if is_system {
             Sender {
@@ -221,9 +227,7 @@ pub fn parse_line_txt(raw_content: &str, filename_hint: Option<&str>, opts: &Par
                 id: derive_txt_sender_id(&sender_name),
                 display_name: sender_name.clone(),
             };
-            members_map
-                .entry(sender_name)
-                .or_insert_with(|| s.clone());
+            members_map.entry(sender_name).or_insert_with(|| s.clone());
             s
         };
 
@@ -281,26 +285,21 @@ pub fn parse_line_txt(raw_content: &str, filename_hint: Option<&str>, opts: &Par
     })
 }
 
+fn resolve_timestamp(ndt: NaiveDateTime, offset: Option<FixedOffset>) -> DateTime<FixedOffset> {
+    match offset {
+        Some(offset) => offset.from_local_datetime(&ndt).single(),
+        // `earliest` picks one of the two candidates when clocks are set back.
+        None => Local
+            .from_local_datetime(&ndt)
+            .earliest()
+            .map(|dt| dt.fixed_offset()),
+    }
+    .unwrap_or_else(|| ndt.and_utc().fixed_offset())
+}
+
 fn parse_header_title(line: &str) -> Option<String> {
     let rest = line.strip_prefix("[LINE]")?.trim();
-    if rest.is_empty() {
-        return None;
-    }
-    // "[LINE] 與王小明的聊天記錄" / "[LINE] 王小明的聊天記錄" / "[LINE] Chat history with Alice"
-    let t = rest
-        .strip_prefix('與')
-        .unwrap_or(rest)
-        .strip_suffix("的聊天記錄")
-        .or_else(|| rest.strip_suffix("的聊天紀錄"))
-        .or_else(|| rest.strip_prefix("Chat history with "))
-        .or_else(|| rest.strip_suffix("のトーク履歴"))
-        .unwrap_or(rest)
-        .trim();
-    if t.is_empty() {
-        None
-    } else {
-        Some(t.to_string())
-    }
+    (!rest.is_empty()).then(|| strip_title_decoration(rest).to_string())
 }
 
 fn clean_filename_title(stem: &str) -> String {
@@ -309,18 +308,26 @@ fn clean_filename_title(stem: &str) -> String {
         .or_else(|| stem.strip_prefix("LINE_"))
         .unwrap_or(stem)
         .trim();
-    let s = s
-        .strip_prefix('與')
-        .unwrap_or(s)
-        .strip_suffix("的聊天記錄")
-        .or_else(|| s.strip_suffix("的聊天紀錄"))
-        .unwrap_or(s)
-        .trim();
     if s.is_empty() {
         stem.to_string()
     } else {
-        s.to_string()
+        strip_title_decoration(s).to_string()
     }
+}
+
+/// Reduce `與王小明的聊天記錄`, `Chat history with Alice`, ... to the chat title, so the import
+/// lands in the same chat as automatically collected messages.
+fn strip_title_decoration(s: &str) -> &str {
+    const SUFFIXES: [&str; 4] = ["的聊天記錄", "的聊天紀錄", "的聊天", "のトーク履歴"];
+    const PREFIXES: [&str; 2] = ["Chat history with ", "Chat with "];
+    let title = SUFFIXES
+        .iter()
+        .find_map(|suffix| s.strip_suffix(suffix))
+        .map(|t| t.strip_prefix('與').unwrap_or(t))
+        .or_else(|| PREFIXES.iter().find_map(|prefix| s.strip_prefix(prefix)))
+        .unwrap_or(s)
+        .trim();
+    if title.is_empty() { s } else { title }
 }
 
 fn is_save_date_line(line: &str) -> bool {
@@ -360,8 +367,8 @@ fn parse_time_prefix(line: &str) -> Option<(NaiveTime, &str, &str)> {
         .map(|m| m.as_str().to_uppercase());
 
     if let Some(ap) = ampm {
-        let is_pm = ap == "下午" || ap == "PM";
-        let is_am = ap == "上午" || ap == "AM";
+        let is_pm = matches!(ap.as_str(), "下午" | "午後" | "PM");
+        let is_am = matches!(ap.as_str(), "上午" | "午前" | "AM");
         if is_pm && h < 12 {
             h += 12;
         } else if is_am && h == 12 {
@@ -375,57 +382,43 @@ fn parse_time_prefix(line: &str) -> Option<(NaiveTime, &str, &str)> {
     Some((time, sep, rest))
 }
 
-fn split_space_sender(rest: &str, known_senders: &[String]) -> Option<(String, String)> {
-    // 1. If we have a known member list, try longest matching member prefix followed by a space
-    if !known_senders.is_empty() {
-        for member in known_senders {
-            if let Some(after) = rest.strip_prefix(member.as_str())
-                && let Some(body) = after.strip_prefix(' ')
-            {
-                return Some((member.clone(), body.to_string()));
-            }
-        }
-        // Per §12: when an explicit member list is provided, a continuation line starting with
-        // `HH:MM something` where `something` is NOT in the member list is treated as continuation!
-        return None;
+fn split_space_sender(rest: &str, known: &[String], hints: &[String]) -> Option<(String, String)> {
+    let split_known = |names: &[String]| {
+        names.iter().find_map(|name| {
+            let body = rest.strip_prefix(name.as_str())?.strip_prefix(' ')?;
+            Some((name.clone(), body.to_string()))
+        })
+    };
+    if !known.is_empty() {
+        // The list is complete: anything else that looks like `HH:MM name ...` is message text.
+        return split_known(known);
     }
-
-    // 2. Without an explicit member list, split on first space
-    let (sender, body) = rest.split_once(' ')?;
-    let s = sender.trim();
-    if s.is_empty() {
-        return None;
-    }
-    Some((s.to_string(), body.to_string()))
+    split_known(hints).or_else(|| {
+        let (sender, body) = rest.split_once(' ')?;
+        let sender = sender.trim();
+        (!sender.is_empty()).then(|| (sender.to_string(), body.to_string()))
+    })
 }
 
 fn classify_txt_body(body: &str) -> MessageType {
+    const FILE_EXTS: &[&str] = &[
+        ".pdf", ".zip", ".rar", ".7z", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".csv",
+        ".dmg", ".pkg", ".apk", ".ipa", ".json", ".pages", ".numbers", ".key",
+    ];
     let t = body.trim();
-    match t {
-        "圖片" | "照片" | "[照片]" | "[圖片]" | "[Photo]" | "Photo" | "Photos" => {
-            MessageType::Image
-        }
-        "影片" | "[影片]" | "[Video]" | "Video" | "Videos" => MessageType::Video,
-        "貼圖" | "[貼圖]" | "[Sticker]" | "Sticker" => MessageType::Sticker,
-        "語音訊息" | "[語音訊息]" | "[Voice message]" | "Voice message" => {
-            MessageType::Audio
-        }
-        "檔案" | "[檔案]" | "[File]" => MessageType::File,
-        _ => {
-            // Single-line filename heuristic from Mac TXT exports (e.g. `17:35 王小明 Resume.pdf`)
-            if !t.contains('\n') && !t.starts_with("http://") && !t.starts_with("https://") {
-                let lower = t.to_ascii_lowercase();
-                const FILE_EXTS: &[&str] = &[
-                    ".pdf", ".zip", ".rar", ".7z", ".doc", ".docx", ".xls", ".xlsx", ".ppt",
-                    ".pptx", ".csv", ".dmg", ".pkg", ".apk", ".ipa", ".json", ".pages", ".numbers",
-                    ".key",
-                ];
-                if FILE_EXTS.iter().any(|ext| lower.ends_with(ext)) {
-                    return MessageType::File;
-                }
-            }
-            MessageType::Text
-        }
+    if let Some(kind) = MessageType::from_placeholder(t) {
+        return kind;
+    }
+    // Single-line file name from Mac TXT exports (e.g. `17:35 王小明 Resume.pdf`)
+    let lower = t.to_ascii_lowercase();
+    let is_file_name = !t.contains('\n')
+        && !lower.starts_with("http://")
+        && !lower.starts_with("https://")
+        && FILE_EXTS.iter().any(|ext| lower.ends_with(ext));
+    if is_file_name {
+        MessageType::File
+    } else {
+        MessageType::Text
     }
 }
 
@@ -475,9 +468,15 @@ mod tests {
         assert_eq!(parsed.chat.title, "身分證 學生證");
         assert_eq!(parsed.messages.len(), 3);
         assert_eq!(parsed.messages[0].sender.display_name, "王 小明");
-        assert_eq!(parsed.messages[0].timestamp.format("%H:%M").to_string(), "09:05");
+        assert_eq!(
+            parsed.messages[0].timestamp.format("%H:%M").to_string(),
+            "09:05"
+        );
         assert_eq!(parsed.messages[1].msg_type, MessageType::Image);
-        assert_eq!(parsed.messages[1].timestamp.format("%H:%M").to_string(), "17:34");
+        assert_eq!(
+            parsed.messages[1].timestamp.format("%H:%M").to_string(),
+            "17:34"
+        );
         assert_eq!(parsed.messages[2].msg_type, MessageType::System);
     }
 
@@ -499,5 +498,57 @@ mod tests {
             parsed.messages[0].text.as_deref(),
             Some("Hello there!\n10:05 fake continuation line that is not a member")
         );
+    }
+
+    #[test]
+    fn dates_inside_messages_are_not_dividers() {
+        for divider in [
+            "2026.10.13 星期二",
+            "2026/12/15（二）",
+            "2026/12/15(Tue)",
+            "2026-12-15",
+            "2026/12/15(火)",
+            "2026年12月15日火曜日",
+            "2026.12.15 Tuesday",
+        ] {
+            assert!(parse_date_line(divider).is_some(), "{divider}");
+        }
+        for text in [
+            "2026/12/15 開會討論",
+            "2026.12.15 deadline",
+            "2026/12/15 交報告",
+        ] {
+            assert!(parse_date_line(text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn titles_lose_export_decoration() {
+        for name in [
+            "[LINE] 與王小明的聊天",
+            "[LINE] 與王小明的聊天紀錄",
+            "[LINE] 王小明的聊天記錄",
+            "[LINE] Chat with 王小明",
+            "LINE_王小明",
+        ] {
+            assert_eq!(clean_filename_title(name), "王小明", "{name}");
+        }
+        assert_eq!(clean_filename_title("與神對話"), "與神對話");
+    }
+
+    #[test]
+    fn hints_recognise_names_with_spaces_without_hiding_new_members() {
+        let sample = "2026.12.15 星期二\n10:00 John Wang Hello\n10:05 Newcomer Hi all\n";
+        let opts = ParseOptions {
+            member_hints: vec!["John Wang".into()],
+            ..Default::default()
+        };
+        let parsed = parse_line_txt(sample, None, &opts).unwrap();
+        let got: Vec<_> = parsed
+            .messages
+            .iter()
+            .map(|m| (m.sender.display_name.as_str(), m.text.as_deref().unwrap()))
+            .collect();
+        assert_eq!(got, [("John Wang", "Hello"), ("Newcomer", "Hi all")]);
     }
 }

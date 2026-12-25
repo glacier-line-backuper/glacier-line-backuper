@@ -51,10 +51,7 @@ fn read_varint(buf: &[u8]) -> Option<(u64, usize)> {
 /// `AsymmetricKeyProof`:
 ///   optional bytes public_key = 1;
 ///   optional bytes signature = 2;
-pub fn find_pubkey_in_crx3_header<'a>(
-    header: &'a [u8],
-    expected_id: &str,
-) -> Option<&'a [u8]> {
+pub fn find_pubkey_in_crx3_header<'a>(header: &'a [u8], expected_id: &str) -> Option<&'a [u8]> {
     let mut pos = 0;
     while pos < header.len() {
         let (tag, n) = read_varint(&header[pos..])?;
@@ -127,12 +124,16 @@ fn extract_pubkey_from_proof(proof: &[u8]) -> Option<&[u8]> {
 
 /// Compute the byte offset where the embedded ZIP payload begins inside a CRX buffer,
 /// along with an optional verified DER public key matching `expected_id`.
-pub fn parse_crx<'a>(buf: &'a [u8], expected_id: Option<&str>) -> Result<(usize, Option<&'a [u8]>)> {
+pub fn parse_crx<'a>(
+    buf: &'a [u8],
+    expected_id: Option<&str>,
+) -> Result<(usize, Option<&'a [u8]>)> {
     if buf.len() < 16 {
         bail!("CRX buffer too small ({} bytes)", buf.len());
     }
     if &buf[0..4] != b"Cr24" {
-        if &buf[0..4] == b"PK\x03\x04" {
+        // A bare ZIP carries no key, so its origin cannot be verified.
+        if &buf[0..4] == b"PK\x03\x04" && expected_id.is_none() {
             return Ok((0, None));
         }
         bail!(
@@ -194,34 +195,23 @@ pub fn parse_crx<'a>(buf: &'a [u8], expected_id: Option<&str>) -> Result<(usize,
 
 /// Extract a CRX byte buffer into `dest_dir`, verifying `expected_id` and injecting `"key"`
 /// into `manifest.json` so unpacked loading preserves `chrome-extension://<expected_id>`.
-pub fn extract_crx_bytes(
-    buf: &[u8],
-    dest_dir: &Path,
-    expected_id: Option<&str>,
-) -> Result<String> {
+pub fn extract_crx_bytes(buf: &[u8], dest_dir: &Path, expected_id: Option<&str>) -> Result<String> {
     let (offset, verified_pubkey) = parse_crx(buf, expected_id)?;
     let zip_slice = &buf[offset..];
 
-    if dest_dir.exists() {
-        fs::remove_dir_all(dest_dir)
-            .with_context(|| format!("Failed to clean existing dir {}", dest_dir.display()))?;
-    }
-    fs::create_dir_all(dest_dir)
-        .with_context(|| format!("Failed to create dir {}", dest_dir.display()))?;
+    // Unpack next to the destination, so an interruption never leaves a half-written extension.
+    let staging = dest_dir.with_extension("partial");
+    remove_dir_if_exists(&staging)?;
+    fs::create_dir_all(&staging)
+        .with_context(|| format!("Failed to create dir {}", staging.display()))?;
+    zip::ZipArchive::new(Cursor::new(zip_slice))
+        .context("Failed to open embedded CRX ZIP")?
+        .extract(&staging)
+        .with_context(|| format!("Failed to extract CRX ZIP to {}", staging.display()))?;
 
-    let cursor = Cursor::new(zip_slice);
-    let mut archive = zip::ZipArchive::new(cursor).context("Failed to open embedded CRX ZIP")?;
-    archive
-        .extract(dest_dir)
-        .with_context(|| format!("Failed to extract CRX ZIP to {}", dest_dir.display()))?;
-
-    let manifest_path = dest_dir.join("manifest.json");
-    let manifest_raw = fs::read_to_string(&manifest_path).with_context(|| {
-        format!(
-            "manifest.json missing after extracting to {}",
-            dest_dir.display()
-        )
-    })?;
+    let manifest_path = staging.join("manifest.json");
+    let manifest_raw =
+        fs::read_to_string(&manifest_path).context("manifest.json missing in extension")?;
     let mut manifest: serde_json::Value =
         serde_json::from_str(&manifest_raw).context("Invalid JSON in extension manifest.json")?;
 
@@ -229,10 +219,16 @@ pub fn extract_crx_bytes(
         && let Some(obj) = manifest.as_object_mut()
         && !obj.contains_key("key")
     {
-        obj.insert("key".to_string(), serde_json::Value::String(BASE64.encode(pk)));
+        obj.insert(
+            "key".to_string(),
+            serde_json::Value::String(BASE64.encode(pk)),
+        );
         fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)
             .context("Failed to write manifest.json with injected public key")?;
     }
+    remove_dir_if_exists(dest_dir)?;
+    fs::rename(&staging, dest_dir)
+        .with_context(|| format!("Failed to install extension to {}", dest_dir.display()))?;
 
     let version = manifest
         .get("version")
@@ -241,6 +237,14 @@ pub fn extract_crx_bytes(
         .to_string();
 
     Ok(version)
+}
+
+fn remove_dir_if_exists(dir: &Path) -> Result<()> {
+    if dir.exists() {
+        fs::remove_dir_all(dir)
+            .with_context(|| format!("Failed to clean existing dir {}", dir.display()))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

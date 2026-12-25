@@ -49,7 +49,8 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+                // chromiumoxide warns about every CDP event it does not know, several per second.
+                .unwrap_or_else(|_| "info,chromiumoxide=error".into()),
         )
         .init();
 
@@ -70,7 +71,12 @@ async fn main() -> Result<()> {
     let collector = CollectorManager::new(cli.collector_dir, Arc::clone(&store));
     spawn_alert_observer(Arc::clone(&collector), AlertConfig::from_env());
 
-    info!("Starting Glacier LINE Backuper Server on http://{}", cli.bind);
+    let collector_for_exit = Arc::clone(&collector);
+
+    info!(
+        "Starting Glacier LINE Backuper Server on http://{}",
+        cli.bind
+    );
 
     run_server(
         cli.bind,
@@ -83,6 +89,29 @@ async fn main() -> Result<()> {
             loopback_host_guard: cli.bind.ip().is_loopback(),
             static_web_dir: Some(cli.web_dir),
         },
+        shutdown_signal(collector_for_exit),
     )
     .await
+}
+
+/// Wait for Ctrl-C or `docker stop`, then save the LINE session and close the browser.
+async fn shutdown_signal(collector: Arc<CollectorManager>) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            },
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+
+    info!("Shutting down");
+    collector.shutdown_preserve_session().await;
 }

@@ -1,6 +1,10 @@
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, Duration, FixedOffset, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+mod media;
+
+pub use media::{ext_for_mime, guess_mime_from_filename, strip_file_size_suffix};
 
 pub const FORMAT_VERSION: u32 = 1;
 
@@ -228,7 +232,11 @@ pub struct ImportResult {
     pub chat_id: String,
     pub chat_title: String,
     pub parsed_count: usize,
+    /// All newly stored messages, including `backfilled_count`.
     pub appended_count: usize,
+    /// Newly stored messages that were inserted before or between existing ones (older history).
+    #[serde(default)]
+    pub backfilled_count: usize,
     pub duplicate_count: usize,
     #[serde(default)]
     pub unsent_count: usize,
@@ -329,6 +337,8 @@ pub struct SyncSummary {
     pub chats_skipped_unchanged: usize,
     #[serde(default)]
     pub chats_deferred_unread: usize,
+    #[serde(default)]
+    pub chats_failed: usize,
     pub messages_appended: usize,
     pub images_saved: usize,
     #[serde(default)]
@@ -347,4 +357,36 @@ pub struct CollectorStatus {
     #[serde(default)]
     pub gaps: Vec<BackupGap>,
     pub config: CollectorConfig,
+}
+/// How long the user wants to pause automatic backups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PauseMode {
+    #[serde(rename = "1h")]
+    OneHour,
+    /// Until 9:00 the next morning.
+    #[serde(rename = "tomorrow")]
+    Tomorrow,
+    #[serde(rename = "indefinite")]
+    Indefinite,
+    #[serde(rename = "resume")]
+    Resume,
+}
+
+impl PauseMode {
+    /// Time until which backups are paused; `None` means not at all.
+    pub fn until<Tz: TimeZone>(self, now: DateTime<Tz>) -> Option<DateTime<FixedOffset>> {
+        let until = match self {
+            Self::Resume => return None,
+            Self::OneHour => now + Duration::hours(1),
+            Self::Indefinite => now + Duration::days(3650),
+            Self::Tomorrow => {
+                let nine = (now.date_naive() + Duration::days(1)).and_hms_opt(9, 0, 0)?;
+                now.timezone()
+                    .from_local_datetime(&nine)
+                    .earliest()
+                    .unwrap_or_else(|| now + Duration::hours(16))
+            }
+        };
+        Some(until.fixed_offset())
+    }
 }

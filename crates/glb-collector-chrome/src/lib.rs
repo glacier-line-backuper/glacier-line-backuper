@@ -1,8 +1,13 @@
-pub mod crx;
-pub mod manager;
-pub mod provision;
-pub mod rules;
-pub mod session;
+//! Collector A: official LINE Chrome extension driven through the Chrome DevTools Protocol.
+
+mod crx;
+mod dom;
+mod manager;
+mod provision;
+mod records;
+mod rules;
+mod schedule;
+mod session;
 
 pub use crx::LINE_EXTENSION_ID;
 pub use manager::CollectorManager;

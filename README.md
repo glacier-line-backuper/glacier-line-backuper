@@ -23,12 +23,12 @@
 glacier-line-backuper/
 ├── crates/
 │   ├── glb-model/             # 共用資料模型與 JSONL 儲存格式定義
-│   ├── glb-dedup/             # 對齊追加法（Anchor Alignment + LCS 容錯去重）
+│   ├── glb-dedup/             # 對齊追加法（Anchor Alignment + LCS 容錯去重、TXT 補回較早歷史與登出缺口）
 │   ├── glb-collector-txt/     # 跨平台 LINE .txt 聊天記錄解析器
-│   ├── glb-collector-chrome/  # Chrome for Testing + LINE 擴充功能佈建、CDP 控制與熱更新規則包
+│   ├── glb-collector-chrome/  # Chrome for Testing + LINE 擴充功能佈建、登入／排程／同步流程；頁面腳本在 src/js/
 │   ├── glb-collector-bot/     # 官方帳號 Messaging API Webhook 採集器（採集器 C）
-│   ├── glb-store/             # JSONL 正本讀寫、動態資料夾切換、SQLite FTS5 trigram 索引、HTML 匯出
-│   ├── glb-api/               # 共用 axum HTTP API（含隨機 Token、DNS rebinding 防護與 /metrics）
+│   ├── glb-store/             # JSONL 正本原子寫入、資料夾切換、SQLite FTS5 trigram 索引（可自動重建）、HTML / ZIP 匯出
+│   ├── glb-api/               # 共用 axum HTTP API（Token、DNS rebinding 與跨站請求防護、媒體 Range 串流、/metrics）
 │   ├── glb-server/            # 專業版獨立 HTTP 伺服器與 Telegram / Webhook 告警器
 │   └── glb-poc/               # M0 技術驗證 CLI
 ├── apps/
@@ -75,3 +75,14 @@ cd apps/server && docker compose up -d --build
 ```bash
 cargo test --workspace
 ```
+
+頁面腳本（`crates/glb-collector-chrome/src/js/`）另有一個需要真實瀏覽器的測試，對仿製的 LINE 頁面執行，不需登入：
+
+```bash
+GLB_TEST_CHROME="/path/to/Google Chrome for Testing" cargo test -p glb-collector-chrome -- --ignored
+```
+
+### 已知限制
+
+- LINE 擴充功能的畫面不提供聊天室 ID，因此以**標題**辨識聊天室；同名聊天室無法區分，只會備份列表中的第一個。
+- 每次同步最多向上回溯數頁。離線太久而無法與既有歷史銜接時，請在手機匯出 `.txt` 後匯入，缺少的訊息會補進正確位置。

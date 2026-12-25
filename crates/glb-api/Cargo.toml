@@ -17,11 +17,12 @@ glb-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile = "3.16"
 tokio.workspace = true
+tokio-util = { version = "0.7", features = ["io"] }
 tower-http = { version = "0.6", features = ["cors", "fs"] }
 tracing.workspace = true
 
 [dev-dependencies]
 http-body-util = "0.1"
-tempfile = "3.16"
 tower = { version = "0.5", features = ["util"] }

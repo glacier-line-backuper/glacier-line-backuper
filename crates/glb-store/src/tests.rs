@@ -1,0 +1,487 @@
+use super::*;
+use chrono::DateTime;
+use glb_model::{MessageSource, MessageType, Sender, TimestampPrecision};
+use tempfile::tempdir;
+
+fn png_upload(seq: u64, filename: &str, bytes: &[u8]) -> MediaUpload {
+    MediaUpload {
+        target_seq: Some(seq),
+        filename: filename.into(),
+        mime: Some("image/png".into()),
+        bytes: bytes.to_vec(),
+    }
+}
+
+#[test]
+fn stores_dedups_searches_cjk_and_rebuilds_index() {
+    let dir = tempdir().unwrap();
+    let backup_dir = dir.path().join("backup");
+    let index_path = dir.path().join("index.db");
+
+    let store =
+        BackupStore::open(backup_dir.clone(), index_path.clone(), Edition::Desktop).unwrap();
+
+    let chat = ChatInfo {
+        chat_id: "chat_id_docs".into(),
+        title: "身分證 學生證".into(),
+        is_group: true,
+        members: vec![Sender {
+            id: "u_1".into(),
+            display_name: "王小明".into(),
+        }],
+    };
+
+    let mk = |seq: u64, ts: &str, text: &str| MessageRecord {
+        format_version: FORMAT_VERSION,
+        id: format!("m_{seq}"),
+        chat_id: "chat_id_docs".into(),
+        seq,
+        timestamp: DateTime::parse_from_rfc3339(ts).unwrap(),
+        timestamp_precision: TimestampPrecision::Minute,
+        sender: Sender {
+            id: "u_1".into(),
+            display_name: "王小明".into(),
+        },
+        msg_type: MessageType::Text,
+        text: Some(text.into()),
+        media: None,
+        reply_to: None,
+        unsent: false,
+        edited: false,
+        reactions: vec![],
+        source: MessageSource::TxtImport,
+        raw: None,
+    };
+
+    let batch1 = vec![
+        mk(1, "2026-12-15T10:00:00+08:00", "這是身分證正面備份"),
+        mk(2, "2026-12-15T10:01:00+08:00", "這是學生證反面備份"),
+    ];
+    let res1 = store.ingest_chat_messages(chat.clone(), batch1).unwrap();
+    assert_eq!(res1.appended_count, 2);
+
+    // Re-importing overlapping history + 1 new line appends only the new line
+    let batch2 = vec![
+        mk(1, "2026-12-15T10:00:00+08:00", "這是身分證正面備份"),
+        mk(2, "2026-12-15T10:01:00+08:00", "這是學生證反面備份"),
+        mk(3, "2026-12-15T10:05:00+08:00", "護照掃描檔也放這裡"),
+    ];
+    let res2 = store.ingest_chat_messages(chat, batch2).unwrap();
+    assert_eq!(res2.appended_count, 1);
+    assert_eq!(res2.duplicate_count, 2);
+
+    // 3+ char CJK search (hits FTS5 trigram!)
+    let hits3 = store
+        .search_messages(
+            SearchFilter {
+                query: "身分證正面",
+                ..Default::default()
+            },
+            20,
+        )
+        .unwrap();
+    assert_eq!(hits3.len(), 1);
+
+    // 2-char CJK search (hits LIKE fallback!)
+    let hits2 = store
+        .search_messages(
+            SearchFilter {
+                query: "護照",
+                ..Default::default()
+            },
+            20,
+        )
+        .unwrap();
+    assert_eq!(hits2.len(), 1);
+
+    // Date-range filtering works
+    let hits_date_miss = store
+        .search_messages(
+            SearchFilter {
+                query: "護照",
+                date_from: Some("2026-12-16"),
+                ..Default::default()
+            },
+            20,
+        )
+        .unwrap();
+    assert_eq!(hits_date_miss.len(), 0);
+    let hits_date_hit = store
+        .search_messages(
+            SearchFilter {
+                query: "",
+                date_from: Some("2026-12-15"),
+                date_to: Some("2026-12-15"),
+                ..Default::default()
+            },
+            20,
+        )
+        .unwrap();
+    assert_eq!(hits_date_hit.len(), 3);
+    assert!(available_disk_bytes(&backup_dir).unwrap_or(0) > 0);
+
+    // HTML export works (with right-aligned self bubble)
+    let (fname, html) = store
+        .export_chat_html("chat_id_docs", Some("王小明"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(fname, "身分證 學生證.html");
+    assert!(html.contains("護照掃描檔也放這裡"));
+    assert!(html.contains("msg self"));
+
+    // Media attachment works, deduplicates identical SHA-256 binaries, and persists across index rebuilds
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake_sticker";
+    let attached1 = store
+        .attach_media_file("chat_id_docs", png_upload(1, "id_front.png", png_bytes))
+        .unwrap();
+    let attached2 = store
+        .attach_media_file(
+            "chat_id_docs",
+            png_upload(2, "duplicate_sticker.png", png_bytes),
+        )
+        .unwrap();
+    assert_eq!(attached1.msg_type, MessageType::Image);
+    // Second identical binary reuses the first file's path via SHA-256 content addressing!
+    assert_eq!(
+        attached1.media.as_ref().unwrap().path,
+        attached2.media.as_ref().unwrap().path
+    );
+    assert_eq!(store.list_media(None, 20).unwrap().len(), 2);
+
+    // Link extraction & full ZIP export & integrity scrub work
+    let batch_link = vec![
+        mk(1, "2026-12-15T10:00:00+08:00", "這是身分證正面備份"),
+        // Note: seq 2 omitted here simulates user unsending message #2!
+        mk(3, "2026-12-15T10:05:00+08:00", "護照掃描檔也放這裡"),
+        mk(
+            4,
+            "2026-12-15T10:06:00+08:00",
+            "請參考官網 https://glacier.example.com/docs?v=1 說明",
+        ),
+    ];
+    let chat_again = store.get_chat("chat_id_docs").unwrap().unwrap();
+    let res_unsent = store.ingest_chat_messages(chat_again, batch_link).unwrap();
+    assert_eq!(res_unsent.unsent_count, 1);
+    let all_msgs = store
+        .query_messages("chat_id_docs", MessageWindow::Latest, 20)
+        .unwrap();
+    // Message #2 is STILL preserved with its original text AND marked unsent!
+    let msg2 = all_msgs.iter().find(|m| m.seq == 2).unwrap();
+    assert!(msg2.unsent);
+    assert_eq!(msg2.text.as_deref(), Some("這是學生證反面備份"));
+
+    let links = store.list_chat_links("chat_id_docs", 20).unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].url, "https://glacier.example.com/docs?v=1");
+
+    let mut zip_file = std::io::Cursor::new(Vec::new());
+    let zip_name = store
+        .export_chat_zip("chat_id_docs", Some("王小明"), &mut zip_file)
+        .unwrap()
+        .unwrap();
+    let zip_bytes = zip_file.into_inner();
+    assert_eq!(zip_name, "身分證 學生證.zip");
+    assert!(zip_bytes.starts_with(b"PK\x03\x04"));
+
+    let integrity = store.verify_backup_integrity().unwrap();
+    assert!(integrity.healthy);
+    assert_eq!(integrity.chats_checked, 1);
+    assert_eq!(integrity.messages_checked, 4);
+    assert_eq!(integrity.media_files_verified, 2);
+
+    // Drop store, delete index.db, reopen -> auto-rebuilds index from messages.jsonl!
+    drop(store);
+    fs::remove_file(&index_path).unwrap();
+    let reopened = BackupStore::open(backup_dir.clone(), index_path, Edition::Desktop).unwrap();
+    assert_eq!(reopened.stats().unwrap(), (1, 4));
+    assert_eq!(
+        reopened
+            .search_messages(
+                SearchFilter {
+                    query: "學生證反面",
+                    ..Default::default()
+                },
+                20
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Dynamic backup folder relocation switches index to empty target and back cleanly
+    let alt_dir = dir.path().join("alt_backup");
+    assert_eq!(reopened.relocate_backup_dir(alt_dir).unwrap(), (0, 0));
+    assert_eq!(reopened.stats().unwrap(), (0, 0));
+    assert_eq!(reopened.relocate_backup_dir(backup_dir).unwrap(), (1, 4));
+
+    // Cloud-synced path detection
+    assert!(is_cloud_synced_path(Path::new(
+        "/Users/alice/Library/Mobile Documents/com~apple~CloudDocs/GLB"
+    )));
+    assert!(is_cloud_synced_path(Path::new(
+        "C:\\Users\\alice\\OneDrive\\GLB"
+    )));
+    assert!(!is_cloud_synced_path(Path::new(
+        "/Users/alice/Documents/GLB"
+    )));
+}
+
+fn open_temp(dir: &Path) -> BackupStore {
+    BackupStore::open(dir.join("backup"), dir.join("index.db"), Edition::Desktop).unwrap()
+}
+
+fn chat(id: &str) -> ChatInfo {
+    ChatInfo {
+        chat_id: id.into(),
+        title: id.into(),
+        is_group: false,
+        members: vec![],
+    }
+}
+
+fn msg(chat_id: &str, minute: u32, text: &str) -> MessageRecord {
+    MessageRecord {
+        format_version: FORMAT_VERSION,
+        id: format!("msg_{minute}"),
+        chat_id: chat_id.into(),
+        seq: 1,
+        timestamp: DateTime::parse_from_rfc3339(&format!("2026-12-15T10:{minute:02}:00+08:00"))
+            .unwrap(),
+        timestamp_precision: TimestampPrecision::Minute,
+        sender: Sender {
+            id: "u_1".into(),
+            display_name: "Alice".into(),
+        },
+        msg_type: MessageType::Text,
+        text: Some(text.into()),
+        media: None,
+        reply_to: None,
+        unsent: false,
+        edited: false,
+        reactions: vec![],
+        source: MessageSource::TxtImport,
+        raw: None,
+    }
+}
+
+#[test]
+fn backfilled_history_is_renumbered_on_disk_and_in_the_index() {
+    let dir = tempdir().unwrap();
+    let store = open_temp(dir.path());
+    store
+        .ingest_chat_messages(
+            chat("c"),
+            vec![msg("c", 30, "recent"), msg("c", 31, "with photo")],
+        )
+        .unwrap();
+    store
+        .attach_media_file("c", png_upload(2, "p.png", b"photo"))
+        .unwrap();
+
+    let res = store
+        .ingest_chat_messages(
+            chat("c"),
+            vec![
+                msg("c", 1, "ancient history"),
+                msg("c", 30, "recent"),
+                msg("c", 31, "with photo"),
+                msg("c", 40, "newest"),
+            ],
+        )
+        .unwrap();
+    assert_eq!((res.appended_count, res.backfilled_count), (2, 1));
+
+    let on_disk = store.read_messages_jsonl_on_disk("c").unwrap();
+    let indexed = store
+        .query_messages("c", MessageWindow::Latest, 50)
+        .unwrap();
+    for messages in [&on_disk, &indexed] {
+        let got: Vec<_> = messages
+            .iter()
+            .map(|m| (m.seq, m.text.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (1, "ancient history"),
+                (2, "recent"),
+                (3, "with photo"),
+                (4, "newest")
+            ]
+        );
+        assert!(messages[2].media.is_some());
+    }
+    let search = |query| {
+        store
+            .search_messages(
+                SearchFilter {
+                    query,
+                    ..Default::default()
+                },
+                10,
+            )
+            .unwrap()
+            .len()
+    };
+    assert_eq!(search("ancient"), 1);
+    assert_eq!(search("recent"), 1);
+    assert!(store.verify_backup_integrity().unwrap().healthy);
+
+    let window = |w| -> Vec<u64> {
+        store
+            .query_messages("c", w, 2)
+            .unwrap()
+            .iter()
+            .map(|m| m.seq)
+            .collect()
+    };
+    assert_eq!(window(MessageWindow::Latest), [3, 4]);
+    assert_eq!(window(MessageWindow::Before(3)), [1, 2]);
+    assert_eq!(window(MessageWindow::After(1)), [2, 3]);
+}
+
+#[test]
+fn concurrent_ingest_loses_nothing() {
+    let dir = tempdir().unwrap();
+    let store = open_temp(dir.path());
+    std::thread::scope(|scope| {
+        for worker in 0..4u32 {
+            let store = &store;
+            scope.spawn(move || {
+                for i in 0..10 {
+                    let mut m = msg("c", i, &format!("{worker}-{i}"));
+                    m.id = format!("line_{worker}_{i}");
+                    m.source = MessageSource::Bot;
+                    store.ingest_chat_messages(chat("c"), vec![m]).unwrap();
+                }
+            });
+        }
+    });
+    let seqs: Vec<u64> = store
+        .read_messages_jsonl_on_disk("c")
+        .unwrap()
+        .iter()
+        .map(|m| m.seq)
+        .collect();
+    assert_eq!(seqs, (1..=40).collect::<Vec<u64>>());
+    assert_eq!(store.stats().unwrap(), (1, 40));
+}
+
+#[test]
+fn interrupted_write_does_not_block_the_chat_or_startup() {
+    let dir = tempdir().unwrap();
+    let store = open_temp(dir.path());
+    store
+        .ingest_chat_messages(chat("c"), vec![msg("c", 1, "one"), msg("c", 2, "two")])
+        .unwrap();
+    drop(store);
+    let jsonl = dir.path().join("backup/chats/c/messages.jsonl");
+    let mut raw = fs::read_to_string(&jsonl).unwrap();
+    raw.push_str("{\"format_version\":1,\"id\":\"torn");
+    fs::write(&jsonl, raw).unwrap();
+    fs::remove_file(dir.path().join("index.db")).unwrap();
+
+    let store = open_temp(dir.path());
+    assert_eq!(store.stats().unwrap(), (1, 2));
+    let incoming = vec![msg("c", 1, "one"), msg("c", 2, "two"), msg("c", 3, "three")];
+    assert_eq!(
+        store
+            .ingest_chat_messages(chat("c"), incoming)
+            .unwrap()
+            .appended_count,
+        1
+    );
+    assert_eq!(store.read_messages_jsonl_on_disk("c").unwrap().len(), 3);
+    let report = store.verify_backup_integrity().unwrap();
+    assert_eq!(report.malformed_lines, ["c/messages.jsonl:L3"]);
+}
+
+#[test]
+fn stale_index_is_rebuilt_on_open() {
+    let dir = tempdir().unwrap();
+    let store = open_temp(dir.path());
+    store
+        .ingest_chat_messages(chat("c"), vec![msg("c", 1, "one")])
+        .unwrap();
+    // Simulate a crash after the canonical write, before the index update.
+    set_meta(&store.conn(), META_DIRTY, "1").unwrap();
+    store.conn().execute("DELETE FROM messages", []).unwrap();
+    drop(store);
+    assert_eq!(open_temp(dir.path()).stats().unwrap(), (1, 1));
+
+    // Same index file, different backup folder.
+    let other = BackupStore::open(
+        dir.path().join("other"),
+        dir.path().join("index.db"),
+        Edition::Desktop,
+    )
+    .unwrap();
+    assert_eq!(other.stats().unwrap(), (0, 0));
+}
+
+#[test]
+fn replacing_an_attachment_keeps_files_shared_with_other_messages() {
+    let dir = tempdir().unwrap();
+    let store = open_temp(dir.path());
+    store
+        .ingest_chat_messages(chat("c"), vec![msg("c", 1, "a"), msg("c", 2, "b")])
+        .unwrap();
+    store
+        .attach_media_file("c", png_upload(1, "p.png", b"original"))
+        .unwrap();
+    store
+        .attach_media_file("c", png_upload(2, "p.png", b"original"))
+        .unwrap();
+    let replaced = store
+        .attach_media_file("c", png_upload(1, "p.png", b"replacement"))
+        .unwrap();
+
+    let shared = store
+        .query_messages("c", MessageWindow::After(1), 1)
+        .unwrap()
+        .remove(0);
+    let read = |m: &MessageRecord| {
+        fs::read(
+            store
+                .resolve_media_file("c", &m.media.as_ref().unwrap().path)
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(read(&shared), b"original");
+    assert_eq!(read(&replaced), b"replacement");
+    assert!(store.verify_backup_integrity().unwrap().healthy);
+}
+
+#[test]
+fn path_segments_are_safe_and_bounded() {
+    assert_eq!(sanitize_path_segment(".."), "_");
+    assert_eq!(sanitize_path_segment("a/b\\c"), "a_b_c");
+    let long = sanitize_filename(&format!("{}.jpeg", "照".repeat(200)));
+    assert!(long.len() <= 180 && long.ends_with(".jpeg"));
+}
+
+#[test]
+fn exported_html_escapes_untrusted_values() {
+    let dir = tempdir().unwrap();
+    let store = open_temp(dir.path());
+    let mut system = msg("c", 2, "Tom & JERRY joined");
+    system.msg_type = MessageType::System;
+    store
+        .ingest_chat_messages(chat("c"), vec![msg("c", 1, "<script>x</script>"), system])
+        .unwrap();
+    let mut upload = png_upload(1, "100% #1.png", b"img");
+    upload.mime = Some("image/png\" onerror=\"alert(1)".into());
+    store.attach_media_file("c", upload).unwrap();
+
+    let (_, html) = store.export_chat_html("c", None).unwrap().unwrap();
+    assert!(!html.contains("<script>x") && !html.contains("\" onerror=\""));
+    // The filter compares lower-cased text, escaped exactly once.
+    assert!(html.contains("data-q=\"tom &amp; jerry joined\""));
+
+    let mut zip = std::io::Cursor::new(Vec::new());
+    store.export_chat_zip("c", None, &mut zip).unwrap().unwrap();
+    let mut archive = zip::ZipArchive::new(zip).unwrap();
+    let index = std::io::read_to_string(archive.by_name("index.html").unwrap()).unwrap();
+    assert!(index.contains("1_100%25%20%231.png"));
+}

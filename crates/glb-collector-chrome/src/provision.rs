@@ -10,6 +10,7 @@ use serde::Deserialize;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tracing::info;
 
 const CFT_GOOD_VERSIONS_URL: &str = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
@@ -75,13 +76,17 @@ pub async fn ensure_chrome_for_testing(runtime_dir: &Path) -> Result<PathBuf> {
     let cft_dir = runtime_dir.join("cft");
     let exe_path = cft_executable_path(&cft_dir, platform);
 
-    if exe_path.exists() {
-        info!("Chrome for Testing already provisioned at {}", exe_path.display());
+    // `VERSION` is written last; without it an earlier extraction was interrupted.
+    if exe_path.exists() && cft_dir.join("VERSION").exists() {
+        info!(
+            "Chrome for Testing already provisioned at {}",
+            exe_path.display()
+        );
         return Ok(exe_path);
     }
 
     fs::create_dir_all(&cft_dir)?;
-    let client = reqwest::Client::new();
+    let client = http_client().build()?;
 
     info!("Querying Chrome for Testing Stable metadata for platform '{platform}'...");
     let meta: CftResponse = client
@@ -105,7 +110,10 @@ pub async fn ensure_chrome_for_testing(runtime_dir: &Path) -> Result<PathBuf> {
         .with_context(|| format!("No CfT download found for platform '{platform}'"))?;
 
     let zip_path = cft_dir.join(format!("chrome-{platform}-{version}.zip"));
-    info!("Downloading Chrome for Testing {version} from {} ...", artifact.url);
+    info!(
+        "Downloading Chrome for Testing {version} from {} ...",
+        artifact.url
+    );
     download_to_file(&client, &artifact.url, &zip_path).await?;
 
     info!("Extracting Chrome for Testing archive...");
@@ -134,7 +142,10 @@ pub async fn ensure_chrome_for_testing(runtime_dir: &Path) -> Result<PathBuf> {
     }
 
     fs::write(cft_dir.join("VERSION"), version)?;
-    info!("Chrome for Testing {version} ready at {}", exe_path.display());
+    info!(
+        "Chrome for Testing {version} ready at {}",
+        exe_path.display()
+    );
     Ok(exe_path)
 }
 
@@ -154,7 +165,7 @@ pub async fn ensure_line_extension(runtime_dir: &Path, force_refresh: bool) -> R
     );
 
     info!("Downloading LINE extension ({LINE_EXTENSION_ID}) from Chrome Web Store...");
-    let client = reqwest::Client::builder()
+    let client = http_client()
         .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .build()?;
 
@@ -166,8 +177,14 @@ pub async fn ensure_line_extension(runtime_dir: &Path, force_refresh: bool) -> R
         .error_for_status()
         .context("Chrome Web Store returned error status for CRX download")?;
 
-    let bytes = resp.bytes().await.context("Failed to read CRX response body")?;
-    info!("Downloaded CRX payload ({} bytes), unpacking...", bytes.len());
+    let bytes = resp
+        .bytes()
+        .await
+        .context("Failed to read CRX response body")?;
+    info!(
+        "Downloaded CRX payload ({} bytes), unpacking...",
+        bytes.len()
+    );
 
     let version = extract_crx_bytes(&bytes, &ext_dir, Some(LINE_EXTENSION_ID))?;
     info!(
@@ -176,6 +193,13 @@ pub async fn ensure_line_extension(runtime_dir: &Path, force_refresh: bool) -> R
     );
 
     Ok(ext_dir)
+}
+
+/// Large downloads may take long in total, but must keep making progress.
+fn http_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(60))
 }
 
 async fn download_to_file(client: &reqwest::Client, url: &str, dest: &Path) -> Result<()> {
@@ -225,10 +249,10 @@ fn extract_zip_preserving_unix_perms(zip_path: &Path, dest_dir: &Path) -> Result
             .arg("-d")
             .arg(dest_dir)
             .status();
-        if let Ok(s) = status {
-            if s.success() {
-                return Ok(());
-            }
+        if let Ok(s) = status
+            && s.success()
+        {
+            return Ok(());
         }
     }
 

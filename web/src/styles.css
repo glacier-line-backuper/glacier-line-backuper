@@ -603,7 +603,8 @@ html, body, #root {
   cursor: pointer;
 }
 
-.media-card-thumb img {
+.media-card-thumb img,
+.media-card-thumb video {
   width: 100%;
   height: 100%;
   object-fit: cover;
@@ -723,3 +724,119 @@ mark.hl {
   background: var(--bg-hover);
 }
 
+.banner {
+  display: flex;
+  justify-content: space-between;
+  padding: 10px 20px;
+  font-size: 13px;
+  white-space: pre-line;
+}
+
+.banner-info {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.banner-error {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.banner button {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.page-title-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 20px;
+}
+
+.cloud-warning {
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.12);
+  color: #fbbf24;
+  font-size: 12px;
+}
+
+.gap-strip {
+  padding: 6px 18px;
+  font-size: 12px;
+  background: rgba(245, 158, 11, 0.12);
+  color: #fbbf24;
+  border-bottom: 1px solid var(--border);
+}
+
+.load-more {
+  text-align: center;
+  margin: 14px 0;
+}
+
+.self-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.msg-system {
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+  margin: 10px 0;
+}
+
+.cabinet-empty {
+  padding: 24px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.cabinet-photos {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+}
+
+.cabinet-photo {
+  padding: 0;
+  aspect-ratio: 1 / 1;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-hover);
+  cursor: pointer;
+}
+
+.cabinet-photo img,
+.cabinet-photo video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.cabinet-row {
+  padding: 10px 8px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.cabinet-row-meta {
+  margin-top: 2px;
+  color: var(--text-muted);
+}

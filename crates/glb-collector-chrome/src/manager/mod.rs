@@ -1,0 +1,492 @@
+//! Resident background collector (`CollectorManager`).
+//!
+//! - `mod.rs`: shared state, configuration, persistence and the public control interface
+//! - `login`: browser launch, QR login and automatic session resume
+//! - `sync`: one incremental backup pass over the selected chats
+//!
+//! The current phase doubles as the cancellation signal: setting it to `Stopped` makes a running
+//! login or sync finish at the next opportunity.
+
+mod login;
+mod sync;
+
+use crate::dom::{LinePage, LoginState, RemoteChat};
+use crate::rules::ChromeExtRulePack;
+use crate::schedule::ScheduleInput;
+use crate::session::LineBrowserSession;
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, FixedOffset, Local, Utc};
+use glb_model::{
+    BackupGap, CollectorConfig, CollectorPhase, CollectorStatus, RemoteChatEntry, SyncSummary,
+};
+use glb_store::{BackupStore, atomic_write};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::MissedTickBehavior;
+use tracing::{info, warn};
+
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Chat list entry as of the last successful backup of that chat.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ChatListSnapshot {
+    preview: String,
+    date_label: String,
+    /// How often missing media was retried while the chat itself did not change.
+    #[serde(default)]
+    media_attempts: u8,
+}
+
+struct SharedState {
+    phase: CollectorPhase,
+    qr_data_url: Option<String>,
+    pin_code: Option<String>,
+    account_name: Option<String>,
+    current_sync_chat: Option<String>,
+    last_sync: Option<SyncSummary>,
+    last_failure: Option<(DateTime<FixedOffset>, u32)>,
+    error_message: Option<String>,
+    gaps: Vec<BackupGap>,
+    config: CollectorConfig,
+    cached_remote_chats: Vec<RemoteChat>,
+    chat_snapshots: BTreeMap<String, ChatListSnapshot>,
+}
+
+/// Locations of the collector's private files.
+struct CollectorPaths {
+    config: PathBuf,
+    cookies: PathBuf,
+    gaps: PathBuf,
+    snapshots: PathBuf,
+    last_sync: PathBuf,
+    rules: PathBuf,
+    runtime: PathBuf,
+    profile: PathBuf,
+    downloads: PathBuf,
+}
+
+impl CollectorPaths {
+    fn new(dir: &Path) -> Self {
+        Self {
+            config: dir.join("collector_config.json"),
+            cookies: dir.join("session_cookies.json"),
+            gaps: dir.join("gaps.json"),
+            snapshots: dir.join("chat_snapshots.json"),
+            last_sync: dir.join("last_sync.json"),
+            rules: dir.join("chrome-ext.json"),
+            runtime: dir.join("runtime"),
+            profile: dir.join("profile"),
+            downloads: dir.join("tmp_downloads"),
+        }
+    }
+}
+
+pub struct CollectorManager {
+    paths: CollectorPaths,
+    rules: RwLock<ChromeExtRulePack>,
+    store: Arc<BackupStore>,
+    state: RwLock<SharedState>,
+    session: AsyncMutex<Option<LineBrowserSession>>,
+    /// Held for the whole of a login, sync or refresh, so that they never overlap.
+    op_lock: AsyncMutex<()>,
+}
+
+impl CollectorManager {
+    /// Load persisted state and start the background tasks. Must be called within a Tokio runtime.
+    pub fn new(collector_dir: PathBuf, store: Arc<BackupStore>) -> Arc<Self> {
+        let _ = fs::create_dir_all(&collector_dir);
+        let paths = CollectorPaths::new(&collector_dir);
+        let chat_snapshots: BTreeMap<String, ChatListSnapshot> =
+            read_json(&paths.snapshots).unwrap_or_default();
+        let last_sync = read_json(&paths.last_sync)
+            .or_else(|| last_sync_from_snapshots(&paths.snapshots, chat_snapshots.len()));
+        let has_saved_session =
+            paths.cookies.exists() || paths.profile.join("DevToolsActivePort").exists();
+
+        let mgr = Arc::new(Self {
+            rules: RwLock::new(ChromeExtRulePack::load_or_builtin(&paths.rules)),
+            store,
+            state: RwLock::new(SharedState {
+                phase: if has_saved_session {
+                    CollectorPhase::Provisioning
+                } else {
+                    CollectorPhase::Stopped
+                },
+                qr_data_url: None,
+                pin_code: None,
+                account_name: None,
+                current_sync_chat: None,
+                last_sync,
+                last_failure: None,
+                error_message: None,
+                gaps: read_json(&paths.gaps).unwrap_or_default(),
+                config: read_json(&paths.config).unwrap_or_default(),
+                cached_remote_chats: Vec::new(),
+                chat_snapshots,
+            }),
+            paths,
+            session: AsyncMutex::new(None),
+            op_lock: AsyncMutex::new(()),
+        });
+
+        if has_saved_session {
+            tokio::spawn(Arc::clone(&mgr).auto_resume());
+        }
+        tokio::spawn(Arc::clone(&mgr).run_scheduler());
+        mgr
+    }
+
+    fn read_state(&self) -> RwLockReadGuard<'_, SharedState> {
+        self.state.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write_state(&self) -> RwLockWriteGuard<'_, SharedState> {
+        self.state.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn phase(&self) -> CollectorPhase {
+        self.read_state().phase
+    }
+
+    async fn run_scheduler(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut idle_since = Utc::now();
+        let mut jitter_percent = random_jitter_percent();
+        loop {
+            tick.tick().await;
+            // The wall clock jumping ahead between two ticks means that the computer slept.
+            let jump = Utc::now() - idle_since;
+            let woke_from_sleep = jump.num_seconds() >= 120;
+            if woke_from_sleep {
+                info!(
+                    "System wake detected after {}s; waiting for network",
+                    jump.num_seconds()
+                );
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            if self.is_backup_due(jitter_percent, woke_from_sleep) {
+                info!("Scheduled incremental LINE backup (wake={woke_from_sleep})");
+                if let Err(err) = self.run_sync_with_mode(true).await {
+                    warn!("Scheduled sync error: {err:#}");
+                }
+                jitter_percent = random_jitter_percent();
+            }
+            // Measured after the backup: its own duration must not look like a sleep.
+            idle_since = Utc::now();
+        }
+    }
+
+    fn is_backup_due(&self, jitter_percent: i64, woke_from_sleep: bool) -> bool {
+        let now = Local::now().fixed_offset();
+        let pause_expired = self
+            .read_state()
+            .config
+            .paused_until
+            .is_some_and(|until| until <= now);
+        if pause_expired && let Err(err) = self.set_paused_until(None) {
+            warn!("Failed to end backup pause: {err:#}");
+        }
+
+        let st = self.read_state();
+        st.phase == CollectorPhase::LoggedIn
+            && st.config.schedule_enabled
+            && st.config.paused_until.is_none_or(|until| until <= now)
+            && ScheduleInput {
+                now,
+                interval_minutes: st.config.interval_minutes,
+                jitter_percent,
+                last_success: st.last_sync.as_ref().map(|s| s.finished_at),
+                last_failure: st.last_failure,
+                woke_from_sleep,
+            }
+            .is_due()
+    }
+
+    pub fn status(&self) -> CollectorStatus {
+        let st = self.read_state();
+        CollectorStatus {
+            phase: st.phase,
+            qr_data_url: st.qr_data_url.clone(),
+            pin_code: st.pin_code.clone(),
+            account_name: st.account_name.clone(),
+            current_sync_chat: st.current_sync_chat.clone(),
+            last_sync: st.last_sync.clone(),
+            error_message: st.error_message.clone(),
+            gaps: st.gaps.clone(),
+            config: st.config.clone(),
+        }
+    }
+
+    /// Set or clear temporary backup pause (`paused_until`).
+    pub fn set_paused_until(
+        &self,
+        until: Option<DateTime<FixedOffset>>,
+    ) -> Result<CollectorConfig> {
+        self.edit_config(|cfg| cfg.paused_until = until)
+    }
+
+    pub fn update_config(&self, next: CollectorConfig) -> Result<CollectorConfig> {
+        self.edit_config(|cfg| *cfg = next)
+    }
+
+    fn edit_config(&self, edit: impl FnOnce(&mut CollectorConfig)) -> Result<CollectorConfig> {
+        let mut st = self.write_state();
+        let mut next = st.config.clone();
+        edit(&mut next);
+        write_json(&self.paths.config, &next)?;
+        st.config = next.clone();
+        Ok(next)
+    }
+
+    pub fn current_rules(&self) -> ChromeExtRulePack {
+        self.rules
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Fetch, validate, persist, and hot-reload a newer DOM selector rule pack.
+    pub async fn update_rules_from_url(&self, url: &str) -> Result<ChromeExtRulePack> {
+        let pack = ChromeExtRulePack::download(url).await?;
+        let current = self.current_rules().rule_version;
+        if pack.rule_version < current {
+            bail!(
+                "遠端規則包版本 (v{}) 舊於目前版本 (v{current})，已略過",
+                pack.rule_version
+            );
+        }
+        pack.ensure_supported()?;
+        write_json(&self.paths.rules, &pack)?;
+        *self.rules.write().unwrap_or_else(PoisonError::into_inner) = pack.clone();
+        info!(
+            "Hot-reloaded DOM rule pack v{} (target LINE ext {})",
+            pack.rule_version, pack.target_extension_version
+        );
+        Ok(pack)
+    }
+
+    /// Return cached or live remote chat list decorated with user's `selected` state.
+    pub async fn list_remote_chats(&self, refresh: bool) -> Result<Vec<RemoteChatEntry>> {
+        // While a backup is running the cached list is recent, and waiting could take minutes.
+        if refresh && self.phase() == CollectorPhase::LoggedIn {
+            let _op = self.op_lock.lock().await;
+            if self.phase() == CollectorPhase::LoggedIn {
+                let mut guard = self.session.lock().await;
+                let sess = self.ensure_session(&mut guard).await?;
+                let refreshed = self.refresh_chat_list(sess).await;
+                let _ = sess.park_idle().await;
+                self.write_state().cached_remote_chats = refreshed?;
+            }
+        }
+
+        let st = self.read_state();
+        Ok(st
+            .cached_remote_chats
+            .iter()
+            .map(|c| RemoteChatEntry {
+                title: c.title.clone(),
+                preview: c.preview.clone(),
+                date_label: c.date_label.clone(),
+                unread_count: c.unread_count,
+                selected: is_chat_selected(&st.config, &c.title),
+            })
+            .collect())
+    }
+
+    async fn refresh_chat_list(&self, sess: &LineBrowserSession) -> Result<Vec<RemoteChat>> {
+        self.open_logged_in_page(sess).await?.chat_list().await
+    }
+
+    async fn line_page(&self, sess: &LineBrowserSession) -> Result<LinePage> {
+        LinePage::new(
+            sess.open_line_page().await?,
+            &self.current_rules().selectors,
+        )
+    }
+
+    /// Open the LINE page and make sure that the session is still valid.
+    async fn open_logged_in_page(&self, sess: &LineBrowserSession) -> Result<LinePage> {
+        let page = self.line_page(sess).await?;
+        match page.login_state().await? {
+            LoginState::LoggedIn => Ok(page),
+            LoginState::LoggedOut => {
+                self.mark_session_expired();
+                bail!("LINE 工作階段已登出，請重新掃碼登入")
+            }
+            LoginState::Unknown => bail!("LINE 畫面載入逾時，請確認網路連線；稍後會自動重試"),
+        }
+    }
+
+    /// Explicit user sign-out: deletes persisted session cookies and closes headless Chrome.
+    pub async fn logout_and_stop(&self) -> Result<()> {
+        {
+            let mut st = self.write_state();
+            st.phase = CollectorPhase::Stopped;
+            st.qr_data_url = None;
+            st.pin_code = None;
+            st.account_name = None;
+            st.current_sync_chat = None;
+            st.error_message = None;
+        }
+        // A running sync notices the phase change and releases the session.
+        let sess = self.session.lock().await.take();
+        remove_if_exists(&self.paths.cookies).context("無法刪除已儲存的 LINE 登入資訊")?;
+        if let Some(sess) = sess {
+            sess.close().await;
+        }
+        Ok(())
+    }
+
+    /// Graceful app exit: saves session cookies before closing headless Chrome so reopening the
+    /// app resumes the session without a QR scan. Gives up after a few seconds; Chrome is then
+    /// left running and picked up again on the next start.
+    pub async fn shutdown_preserve_session(&self) {
+        let was_logged_in = {
+            let mut st = self.write_state();
+            let logged_in = matches!(st.phase, CollectorPhase::LoggedIn | CollectorPhase::Syncing);
+            st.phase = CollectorPhase::Stopped;
+            logged_in
+        };
+        let shutdown = async {
+            if let Some(sess) = self.session.lock().await.take() {
+                if was_logged_in && let Err(err) = sess.save_cookies(&self.paths.cookies).await {
+                    warn!("Failed to save LINE session: {err:#}");
+                }
+                sess.close().await;
+            }
+        };
+        if tokio::time::timeout(SHUTDOWN_TIMEOUT, shutdown)
+            .await
+            .is_err()
+        {
+            warn!("Browser shutdown timed out");
+        }
+    }
+
+    fn mark_session_expired(&self) {
+        let _ = remove_if_exists(&self.paths.cookies);
+        let mut st = self.write_state();
+        st.phase = CollectorPhase::SessionExpired;
+        st.qr_data_url = None;
+        st.pin_code = None;
+        st.error_message = Some("LINE 已登出，請重新掃碼登入".to_string());
+        if st.gaps.iter().all(|g| g.resumed_at.is_some()) {
+            st.gaps.push(BackupGap {
+                detected_at: Local::now().fixed_offset(),
+                resumed_at: None,
+            });
+            persist(&self.paths.gaps, &st.gaps);
+        }
+    }
+}
+
+fn is_chat_selected(cfg: &CollectorConfig, title: &str) -> bool {
+    let listed = |titles: &[String]| titles.iter().any(|x| x.trim() == title.trim());
+    if cfg.select_all_chats {
+        !listed(&cfg.excluded_chat_titles)
+    } else {
+        listed(&cfg.selected_chat_titles)
+    }
+}
+
+/// Pseudo-random percentage in `-15..=15`.
+fn random_jitter_percent() -> i64 {
+    i64::from(Utc::now().timestamp_subsec_nanos() / 1000 % 31) - 15
+}
+
+/// Versions before `last_sync.json` only left chat snapshots behind. Their modification time is
+/// the time of the last backup; without it the schedule would wait for a manual backup.
+fn last_sync_from_snapshots(path: &Path, chats: usize) -> Option<SyncSummary> {
+    if chats == 0 {
+        return None;
+    }
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    Some(SyncSummary {
+        finished_at: DateTime::<Local>::from(modified).fixed_offset(),
+        chats_synced: 0,
+        chats_skipped_unchanged: 0,
+        chats_deferred_unread: 0,
+        chats_failed: 0,
+        messages_appended: 0,
+        images_saved: 0,
+        unsent_detected: 0,
+    })
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    let raw = fs::read(path).ok()?;
+    serde_json::from_slice(&raw)
+        .inspect_err(|err| warn!("Ignoring damaged {}: {err}", path.display()))
+        .ok()
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    atomic_write(path, serde_json::to_string_pretty(value)?.as_bytes())
+}
+
+/// Write state that can be recreated, so failing to save it is not an error for the caller.
+fn persist(path: &Path, value: &impl Serialize) {
+    if let Err(err) = write_json(path, value) {
+        warn!("Failed to save {}: {err:#}", path.display());
+    }
+}
+
+fn remove_if_exists(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glb_model::Edition;
+
+    fn manager(dir: &Path) -> Arc<CollectorManager> {
+        let store = BackupStore::open(dir.join("backup"), dir.join("index.db"), Edition::Desktop);
+        CollectorManager::new(dir.join("collector"), Arc::new(store.unwrap()))
+    }
+
+    #[tokio::test]
+    async fn schedule_continues_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("collector")).unwrap();
+        let summary = SyncSummary {
+            finished_at: Local::now().fixed_offset() - chrono::Duration::hours(2),
+            ..last_sync_from_snapshots(dir.path(), 1).unwrap()
+        };
+        write_json(&dir.path().join("collector/last_sync.json"), &summary).unwrap();
+
+        let mgr = manager(dir.path());
+        assert!(!mgr.is_backup_due(0, false), "not logged in yet");
+        mgr.write_state().phase = CollectorPhase::LoggedIn;
+        assert!(mgr.is_backup_due(0, false));
+
+        let later = Local::now().fixed_offset() + chrono::Duration::hours(1);
+        mgr.set_paused_until(Some(later)).unwrap();
+        assert!(!mgr.is_backup_due(0, false));
+        let past = Local::now().fixed_offset() - chrono::Duration::hours(1);
+        mgr.set_paused_until(Some(past)).unwrap();
+        assert!(mgr.is_backup_due(0, false));
+        assert_eq!(mgr.status().config.paused_until, None);
+    }
+
+    #[tokio::test]
+    async fn session_expiry_records_a_single_open_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(dir.path());
+        mgr.mark_session_expired();
+        mgr.mark_session_expired();
+        assert_eq!(mgr.status().gaps.len(), 1);
+        assert_eq!(mgr.phase(), CollectorPhase::SessionExpired);
+        assert_eq!(manager(dir.path()).status().gaps.len(), 1);
+    }
+}

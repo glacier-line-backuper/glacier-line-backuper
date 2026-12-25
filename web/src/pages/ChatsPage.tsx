@@ -1,0 +1,260 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { api, BackupGap, ChatInfo, ChatSummary, MessageRecord } from '../api';
+import { useApp } from '../AppContext';
+import { Cabinet } from '../components/Cabinet';
+import { ChatList } from '../components/ChatList';
+import { ChatToolbar } from '../components/ChatToolbar';
+import { MessageList } from '../components/MessageList';
+import { SelfNames } from '../hooks/useSelfNames';
+import { useStoredState } from '../hooks/useStoredState';
+import { errorMessage, formatTimestamp } from '../lib/format';
+
+const INITIAL_MESSAGES = 300;
+const PAGE_MESSAGES = 200;
+/** Upper limit of the API for one request. */
+const MAX_MESSAGES = 2000;
+const NEAR_BOTTOM_PX = 80;
+
+/** Chat to show, optionally positioned at one message. */
+export interface ChatTarget {
+  chatId: string;
+  seq?: number;
+}
+
+interface Conversation {
+  info: ChatInfo;
+  messages: MessageRecord[];
+  hasNewer: boolean;
+}
+
+/** Scroll position to establish once the next messages are rendered. */
+type PendingScroll =
+  | { to: 'bottom' }
+  | { to: 'message'; seq: number }
+  | { to: 'same-message'; previousHeight: number };
+
+interface ChatsPageProps {
+  chats: ChatSummary[];
+  target: ChatTarget | null;
+  gaps: BackupGap[];
+  /** Changes when a backup has finished. */
+  refreshKey: string | null;
+  selfNames: SelfNames;
+}
+
+export function ChatsPage({ chats, target, gaps, refreshKey, selfNames }: ChatsPageProps) {
+  const { t, run, load, openChat } = useApp();
+  const [conversation, setConversation] = useState<Conversation | null>(null);
+  const [showCabinet, setShowCabinet] = useStoredState('glb.showCabinet', false, sessionStorage);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const pendingScroll = useRef<PendingScroll | null>(null);
+  const attachInputRef = useRef<HTMLInputElement | null>(null);
+  const attachTargetSeq = useRef<number | undefined>(undefined);
+  const loadingMore = useRef(false);
+  const { adoptDefaultSelf } = selfNames;
+
+  useEffect(() => {
+    if (!target) {
+      setConversation(null);
+      return;
+    }
+    // Responses for a chat the user has already left must not replace the current one.
+    let stale = false;
+    const { chatId, seq } = target;
+    void load(async () => {
+      const [info, messages] = await Promise.all([
+        api.getChat(chatId),
+        api.getMessages(chatId, { aroundSeq: seq, limit: INITIAL_MESSAGES }),
+      ]);
+      const lastSeq = messages.at(-1)?.seq;
+      const newer =
+        seq !== undefined && lastSeq !== undefined
+          ? await api.getMessages(chatId, { afterSeq: lastSeq, limit: 1 })
+          : [];
+      if (stale) return;
+      pendingScroll.current = seq === undefined ? { to: 'bottom' } : { to: 'message', seq };
+      setConversation({ info, messages, hasNewer: newer.length > 0 });
+      // The only member of a personal memo chat is the user.
+      if (info.members.length === 1) adoptDefaultSelf(info.members[0].display_name);
+    });
+    return () => {
+      stale = true;
+    };
+  }, [target, load, adoptDefaultSelf]);
+
+  // Show what a backup has added, without moving away from what the user is reading.
+  const conversationRef = useRef(conversation);
+  conversationRef.current = conversation;
+  const shownRefreshKey = useRef(refreshKey);
+  useEffect(() => {
+    const shown = conversationRef.current;
+    if (shownRefreshKey.current === refreshKey) return;
+    shownRefreshKey.current = refreshKey;
+    if (!shown || shown.hasNewer) return;
+    void load(async () => {
+      const chatId = shown.info.chat_id;
+      const limit = Math.min(MAX_MESSAGES, Math.max(INITIAL_MESSAGES, shown.messages.length));
+      const [info, messages] = await Promise.all([
+        api.getChat(chatId),
+        api.getMessages(chatId, { limit }),
+      ]);
+      const pane = scrollRef.current;
+      if (conversationRef.current !== shown || !pane) return;
+      if (pane.scrollHeight - pane.scrollTop - pane.clientHeight < NEAR_BOTTOM_PX) {
+        pendingScroll.current = { to: 'bottom' };
+      }
+      setConversation({ info, messages, hasNewer: false });
+    });
+  }, [refreshKey, load]);
+
+  useLayoutEffect(() => {
+    const scroll = pendingScroll.current;
+    const pane = scrollRef.current;
+    pendingScroll.current = null;
+    if (!scroll || !pane) return;
+    if (scroll.to === 'bottom') {
+      pane.scrollTop = pane.scrollHeight;
+    } else if (scroll.to === 'message') {
+      scrollToMessage(scroll.seq, 'center');
+    } else {
+      pane.scrollTop += pane.scrollHeight - scroll.previousHeight;
+    }
+  }, [conversation]);
+
+  const loadMore = (direction: 'earlier' | 'newer') => {
+    const shown = conversation;
+    const edge = direction === 'earlier' ? shown?.messages[0] : shown?.messages.at(-1);
+    if (!shown || !edge || loadingMore.current) return;
+    loadingMore.current = true;
+    void run(async () => {
+      const page = await api.getMessages(shown.info.chat_id, {
+        [direction === 'earlier' ? 'beforeSeq' : 'afterSeq']: edge.seq,
+        limit: PAGE_MESSAGES,
+      });
+      if (conversationRef.current !== shown) return;
+      if (direction === 'earlier') {
+        const previousHeight = scrollRef.current?.scrollHeight ?? 0;
+        pendingScroll.current = { to: 'same-message', previousHeight };
+        setConversation({ ...shown, messages: [...page, ...shown.messages] });
+      } else {
+        setConversation({
+          ...shown,
+          messages: [...shown.messages, ...page],
+          hasNewer: page.length === PAGE_MESSAGES,
+        });
+      }
+    }).finally(() => {
+      loadingMore.current = false;
+    });
+  };
+
+  /** Ask for files; without `seq` the server finds the matching message for each of them. */
+  const pickAttachments = useCallback((seq?: number) => {
+    const input = attachInputRef.current;
+    if (!input) return;
+    attachTargetSeq.current = seq;
+    input.multiple = seq === undefined;
+    input.value = '';
+    input.click();
+  }, []);
+
+  const attachFiles = (files: File[]) =>
+    run(async () => {
+      if (!conversation) return;
+      const chatId = conversation.info.chat_id;
+      const failures: string[] = [];
+      for (const file of files) {
+        try {
+          const updated = await api.attachMedia(chatId, file, attachTargetSeq.current);
+          setConversation((prev) =>
+            prev?.info.chat_id === chatId
+              ? {
+                  ...prev,
+                  messages: prev.messages.map((m) => (m.seq === updated.seq ? updated : m)),
+                }
+              : prev
+          );
+        } catch (err) {
+          failures.push(`${file.name}: ${errorMessage(err)}`);
+        }
+      }
+      if (failures.length > 0) throw new Error(failures.join('\n'));
+    });
+
+  const latestGap = gaps.at(-1);
+  const mediaCount = conversation?.messages.filter((m) => m.media).length ?? 0;
+  return (
+    <div className="chats-shell">
+      <ChatList
+        chats={chats}
+        selectedChatId={target?.chatId ?? null}
+        onSelect={(chatId) => openChat(chatId)}
+      />
+      <div className="chat-view-pane">
+        {conversation ? (
+          <>
+            <ChatToolbar
+              info={conversation.info}
+              messages={conversation.messages}
+              selfNames={selfNames}
+              cabinetOpen={showCabinet}
+              onToggleCabinet={() => setShowCabinet((open) => !open)}
+              onAttach={() => pickAttachments()}
+              onJumpToSeq={(seq) => scrollToMessage(seq, 'start')}
+            />
+            {latestGap && (
+              <div className="gap-strip">
+                {t.gapWarningTitle} {formatTimestamp(latestGap.detected_at)} →{' '}
+                {latestGap.resumed_at ? formatTimestamp(latestGap.resumed_at) : t.gapOngoing}
+              </div>
+            )}
+            <input
+              ref={attachInputRef}
+              type="file"
+              style={{ display: 'none' }}
+              onChange={(e) => void attachFiles(Array.from(e.target.files ?? []))}
+            />
+            <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
+              <div className="chat-messages-scroll" ref={scrollRef}>
+                {(conversation.messages[0]?.seq ?? 1) > 1 && (
+                  <div className="load-more">
+                    <button type="button" className="btn" onClick={() => loadMore('earlier')}>
+                      {t.loadEarlier}
+                    </button>
+                  </div>
+                )}
+                <MessageList
+                  messages={conversation.messages}
+                  highlightSeq={target?.seq}
+                  selfName={selfNames.selfFor(conversation.info.chat_id)}
+                  onAttach={pickAttachments}
+                />
+                {conversation.hasNewer && (
+                  <div className="load-more">
+                    <button type="button" className="btn" onClick={() => loadMore('newer')}>
+                      {t.loadNewer}
+                    </button>
+                  </div>
+                )}
+              </div>
+              {showCabinet && (
+                <Cabinet
+                  chatId={conversation.info.chat_id}
+                  refreshKey={`${refreshKey}/${mediaCount}`}
+                />
+              )}
+            </div>
+          </>
+        ) : (
+          <div style={{ margin: 'auto', color: 'var(--text-muted)', fontSize: 14 }}>
+            {chats.length === 0 ? t.noChatsYet : '…'}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function scrollToMessage(seq: number, block: ScrollLogicalPosition) {
+  document.getElementById(`msg-seq-${seq}`)?.scrollIntoView({ block });
+}

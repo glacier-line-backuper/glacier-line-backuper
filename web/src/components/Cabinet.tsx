@@ -1,0 +1,141 @@
+import { ExternalLink } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { api, ChatLinkItem, MediaItem } from '../api';
+import { useApp } from '../AppContext';
+import { saveMedia } from '../lib/download';
+import { formatBytes, formatTimestamp } from '../lib/format';
+import { mediaFileName, toMediaRef } from '../lib/media';
+import { MediaThumb } from './MediaThumb';
+
+type CabinetTab = 'photos' | 'files' | 'links';
+
+interface CabinetProps {
+  chatId: string;
+  refreshKey: string;
+}
+
+/** Side panel with all media, files and links of a chat. */
+export function Cabinet({ chatId, refreshKey }: CabinetProps) {
+  const { t, load, download, openChat, openLightbox } = useApp();
+  const [tab, setTab] = useState<CabinetTab>('photos');
+  const [media, setMedia] = useState<MediaItem[]>([]);
+  const [links, setLinks] = useState<ChatLinkItem[]>([]);
+
+  useEffect(() => {
+    let stale = false;
+    void load(async () => {
+      const [nextMedia, nextLinks] = await Promise.all([
+        api.listMedia(chatId),
+        api.getChatLinks(chatId),
+      ]);
+      if (stale) return;
+      setMedia(nextMedia);
+      setLinks(nextLinks);
+    });
+    return () => {
+      stale = true;
+    };
+  }, [chatId, refreshKey, load]);
+
+  const entries = media.map((item) => ({ item, ref: toMediaRef(item, item.media) }));
+  const isPhoto = (kind: string) => kind === 'image' || kind === 'video';
+  const photos = entries.filter(({ ref }) => isPhoto(ref.kind));
+  const files = entries.filter(({ ref }) => !isPhoto(ref.kind));
+  const count = { photos: photos.length, files: files.length, links: links.length }[tab];
+
+  const tabButton = (id: CabinetTab, label: string) => (
+    <button
+      type="button"
+      className={`cabinet-tab-btn ${tab === id ? 'active' : ''}`}
+      onClick={() => setTab(id)}
+    >
+      {label}
+    </button>
+  );
+
+  return (
+    <aside className="cabinet-drawer">
+      <div className="cabinet-tabs">
+        {tabButton('photos', t.cabinetPhotosTab)}
+        {tabButton('files', t.cabinetFilesTab)}
+        {tabButton('links', `${t.cabinetLinksTab} (${links.length})`)}
+      </div>
+
+      <div style={{ flex: 1, overflowY: 'auto', padding: 12 }}>
+        {count === 0 && <div className="cabinet-empty">{t.cabinetEmpty}</div>}
+
+        {tab === 'photos' && (
+          <div className="cabinet-photos">
+            {photos.map(({ ref }) => (
+              <button
+                key={ref.seq}
+                type="button"
+                className="cabinet-photo"
+                title={ref.title}
+                onClick={() => openLightbox(ref)}
+              >
+                <MediaThumb item={ref} />
+              </button>
+            ))}
+          </div>
+        )}
+
+        {tab === 'files' &&
+          files.map(({ item, ref }) => (
+            <div key={ref.seq} className="cabinet-row">
+              <div style={{ fontWeight: 600, wordBreak: 'break-all' }}>
+                {item.text || mediaFileName(ref.path)}
+              </div>
+              <div className="cabinet-row-meta">
+                {item.sender.display_name} · {formatTimestamp(item.timestamp)}
+                {item.media.size != null && ` · ${formatBytes(item.media.size)}`}
+              </div>
+              <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void download(() => saveMedia(ref))}
+                >
+                  {t.downloadOriginal}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => openChat(chatId, ref.seq)}
+                >
+                  #{ref.seq}
+                </button>
+              </div>
+            </div>
+          ))}
+
+        {tab === 'links' &&
+          links.map((link, idx) => (
+            <div key={`${link.seq}-${idx}`} className="cabinet-row">
+              <a
+                href={link.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="msg-link"
+                style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+              >
+                <ExternalLink size={12} style={{ flexShrink: 0 }} />
+                <span>{link.url}</span>
+              </a>
+              <div className="cabinet-row-meta">
+                {link.sender.display_name} · {formatTimestamp(link.timestamp)}
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ marginTop: 5 }}
+                onClick={() => openChat(chatId, link.seq)}
+              >
+                {t.jumpToChat} #{link.seq}
+              </button>
+            </div>
+          ))}
+      </div>
+    </aside>
+  );
+}

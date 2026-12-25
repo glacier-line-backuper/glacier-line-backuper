@@ -117,6 +117,8 @@ export interface ImportResult {
   parsed_count: number;
   appended_count: number;
   duplicate_count: number;
+  /** Part of `appended_count` that was inserted before already stored messages. */
+  backfilled_count: number;
 }
 
 export type CollectorPhase =
@@ -179,6 +181,7 @@ export interface SyncSummary {
   chats_synced: number;
   chats_skipped_unchanged?: number;
   chats_deferred_unread?: number;
+  chats_failed?: number;
   messages_appended: number;
   images_saved: number;
   unsent_detected?: number;
@@ -194,6 +197,23 @@ export interface CollectorStatus {
   error_message: string | null;
   gaps: BackupGap[];
   config: CollectorConfig;
+}
+
+export interface AutostartStatus {
+  supported: boolean;
+  enabled: boolean;
+}
+
+export interface RulePackMeta {
+  rule_version: number;
+  min_app_version: string;
+  target_extension_version: string;
+}
+
+/** `supported` is false in a browser, where the page has to start the download itself. */
+export interface SaveResult {
+  supported: boolean;
+  saved_path: string | null;
 }
 
 const SS_SERVER_TOKEN = 'glb.serverToken';
@@ -212,6 +232,20 @@ export function setServerSessionToken(token: string | null) {
   } else {
     sessionStorage.removeItem(SS_SERVER_TOKEN);
   }
+}
+
+export function hasServerSessionToken(): boolean {
+  return sessionStorage.getItem(SS_SERVER_TOKEN) !== null;
+}
+
+const unauthorizedListeners = new Set<() => void>();
+
+/** Get notified when the server no longer accepts the session token. */
+export function onUnauthorized(listener: () => void): () => void {
+  unauthorizedListeners.add(listener);
+  return () => {
+    unauthorizedListeners.delete(listener);
+  };
 }
 
 export function hasInjectedDesktopToken(): boolean {
@@ -266,6 +300,10 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     headers,
   });
 
+  if (res.status === 401 && !path.startsWith('/api/auth/') && !hasInjectedDesktopToken()) {
+    setServerSessionToken(null);
+    unauthorizedListeners.forEach((listener) => listener());
+  }
   if (!res.ok) {
     let errMsg = `HTTP ${res.status}`;
     try {
@@ -288,10 +326,11 @@ export const api = {
     apiFetch<ChatInfo>(`/api/chats/${encodeURIComponent(chatId)}`),
   getMessages: (
     chatId: string,
-    opts?: { beforeSeq?: number; aroundSeq?: number; limit?: number }
+    opts?: { beforeSeq?: number; afterSeq?: number; aroundSeq?: number; limit?: number }
   ) => {
     const params = new URLSearchParams();
     if (opts?.beforeSeq) params.set('before_seq', String(opts.beforeSeq));
+    if (opts?.afterSeq) params.set('after_seq', String(opts.afterSeq));
     if (opts?.aroundSeq) params.set('around_seq', String(opts.aroundSeq));
     if (opts?.limit) params.set('limit', String(opts.limit));
     const qs = params.toString();
@@ -325,13 +364,12 @@ export const api = {
     );
   },
   listMedia: (chatId?: string) => {
-    const params = new URLSearchParams();
+    const params = new URLSearchParams({ limit: '500' });
     if (chatId) params.set('chat_id', chatId);
-    const qs = params.toString();
-    return apiFetch<MediaItem[]>(`/api/media${qs ? `?${qs}` : ''}`);
+    return apiFetch<MediaItem[]>(`/api/media?${params}`);
   },
   saveMediaToDownloads: (chatId: string, mediaPath: string, filename?: string) =>
-    apiFetch<{ supported: boolean; saved_path: string | null }>(
+    apiFetch<SaveResult>(
       `/api/chats/${encodeURIComponent(chatId)}/media/save`,
       {
         method: 'POST',
@@ -339,7 +377,7 @@ export const api = {
       }
     ),
   saveTextToDownloads: (filename: string, content: string) =>
-    apiFetch<{ supported: boolean; saved_path: string | null }>(
+    apiFetch<SaveResult>(
       '/api/system/save-text',
       {
         method: 'POST',
@@ -369,7 +407,7 @@ export const api = {
     );
   },
   saveChatZipToDownloads: (chatId: string, selfSender?: string) =>
-    apiFetch<{ supported: boolean; saved_path: string | null }>(
+    apiFetch<SaveResult>(
       `/api/chats/${encodeURIComponent(chatId)}/export/zip/save`,
       {
         method: 'POST',
@@ -389,9 +427,9 @@ export const api = {
     ),
   getDiagnostics: () => apiFetch<Record<string, unknown>>('/api/diagnostics'),
   getAutostart: () =>
-    apiFetch<{ supported: boolean; enabled: boolean }>('/api/system/autostart'),
+    apiFetch<AutostartStatus>('/api/system/autostart'),
   setAutostart: (enabled: boolean) =>
-    apiFetch<{ supported: boolean; enabled: boolean }>('/api/system/autostart', {
+    apiFetch<AutostartStatus>('/api/system/autostart', {
       method: 'POST',
       body: JSON.stringify({ enabled }),
     }),
@@ -438,17 +476,9 @@ export const api = {
       body: JSON.stringify({ password }),
     }),
   getRulePackMeta: () =>
-    apiFetch<{
-      rule_version: number;
-      min_app_version: string;
-      target_extension_version: string;
-    }>('/api/collector/rules'),
+    apiFetch<RulePackMeta>('/api/collector/rules'),
   updateRulePack: (url?: string) =>
-    apiFetch<{
-      rule_version: number;
-      min_app_version: string;
-      target_extension_version: string;
-    }>('/api/collector/rules/update', {
+    apiFetch<RulePackMeta>('/api/collector/rules/update', {
       method: 'POST',
       body: JSON.stringify({ url: url || undefined }),
     }),

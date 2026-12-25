@@ -1,0 +1,231 @@
+//! Chats, messages, search, import and export.
+
+use super::{SaveToDownloadsResponse, attachment_disposition, non_blank};
+use crate::error::ApiError;
+use crate::{AppState, blocking};
+use anyhow::{Context, Result};
+use axum::Json;
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
+use glb_collector_txt::{ParseOptions, parse_line_txt};
+use glb_model::{ChatInfo, ChatLinkItem, ChatSummary, ImportResult, MessageRecord, SearchHit};
+use glb_store::{BackupStore, MessageWindow, SearchFilter};
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::{Seek, SeekFrom};
+use tokio_util::io::ReaderStream;
+
+pub(crate) async fn list(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ChatSummary>>, ApiError> {
+    Ok(Json(state.with_store(|store| store.list_chats()).await?))
+}
+
+pub(crate) async fn get(
+    State(state): State<AppState>,
+    Path(chat_id): Path<String>,
+) -> Result<Json<ChatInfo>, ApiError> {
+    state
+        .with_store(move |store| store.get_chat(&chat_id))
+        .await?
+        .map(Json)
+        .ok_or_else(ApiError::chat_not_found)
+}
+
+/// At most one of the positions is used; without any, the latest messages are returned.
+#[derive(Deserialize)]
+pub(crate) struct MessagesQuery {
+    before_seq: Option<u64>,
+    after_seq: Option<u64>,
+    around_seq: Option<u64>,
+    limit: Option<usize>,
+}
+
+pub(crate) async fn messages(
+    State(state): State<AppState>,
+    Path(chat_id): Path<String>,
+    Query(q): Query<MessagesQuery>,
+) -> Result<Json<Vec<MessageRecord>>, ApiError> {
+    let window = match (q.around_seq, q.before_seq, q.after_seq) {
+        (Some(seq), _, _) => MessageWindow::Around(seq),
+        (_, Some(seq), _) => MessageWindow::Before(seq),
+        (_, _, Some(seq)) => MessageWindow::After(seq),
+        _ => MessageWindow::Latest,
+    };
+    let limit = q.limit.unwrap_or(300);
+    let messages = state
+        .with_store(move |store| store.query_messages(&chat_id, window, limit))
+        .await?;
+    Ok(Json(messages))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LinksQuery {
+    limit: Option<usize>,
+}
+
+pub(crate) async fn links(
+    State(state): State<AppState>,
+    Path(chat_id): Path<String>,
+    Query(q): Query<LinksQuery>,
+) -> Result<Json<Vec<ChatLinkItem>>, ApiError> {
+    let limit = q.limit.unwrap_or(200);
+    let links = state
+        .with_store(move |store| store.list_chat_links(&chat_id, limit))
+        .await?;
+    Ok(Json(links))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SearchQuery {
+    #[serde(default)]
+    q: String,
+    chat_id: Option<String>,
+    msg_type: Option<String>,
+    date_from: Option<String>,
+    date_to: Option<String>,
+    limit: Option<usize>,
+}
+
+pub(crate) async fn search(
+    State(state): State<AppState>,
+    Query(q): Query<SearchQuery>,
+) -> Result<Json<Vec<SearchHit>>, ApiError> {
+    let hits = state
+        .with_store(move |store| {
+            let filter = SearchFilter {
+                query: &q.q,
+                chat_id: q.chat_id.as_deref().filter(|id| !id.is_empty()),
+                msg_type: q.msg_type.as_deref(),
+                date_from: q.date_from.as_deref(),
+                date_to: q.date_to.as_deref(),
+            };
+            store.search_messages(filter, q.limit.unwrap_or(100))
+        })
+        .await?;
+    Ok(Json(hits))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ImportTxtRequest {
+    content: String,
+    filename: Option<String>,
+    chat_title: Option<String>,
+}
+
+pub(crate) async fn import_txt(
+    State(state): State<AppState>,
+    Json(req): Json<ImportTxtRequest>,
+) -> Result<Json<ImportResult>, ApiError> {
+    let store = std::sync::Arc::clone(&state.store);
+    let parsed = blocking(move || parse_import(&store, req))
+        .await
+        .map_err(ApiError::into_bad_request)?;
+    let result = state
+        .with_store(move |store| store.ingest_chat_messages(parsed.chat, parsed.messages))
+        .await?;
+    Ok(Json(result))
+}
+
+fn parse_import(
+    store: &BackupStore,
+    req: ImportTxtRequest,
+) -> Result<glb_collector_txt::ParsedTxtChat> {
+    let mut opts = ParseOptions {
+        chat_title: non_blank(req.chat_title),
+        ..Default::default()
+    };
+    let parsed = parse_line_txt(&req.content, req.filename.as_deref(), &opts)?;
+
+    // In space-separated exports a name like "John Wang" can only be told apart from the message
+    // if it is known, e.g. from automatic backups of the same chat.
+    if let Some(chat) = store.get_chat(&parsed.chat.chat_id)? {
+        opts.member_hints = chat
+            .members
+            .into_iter()
+            .map(|member| member.display_name)
+            .filter(|name| name.contains(' '))
+            .collect();
+    }
+    if opts.member_hints.is_empty() {
+        return Ok(parsed);
+    }
+    parse_line_txt(&req.content, req.filename.as_deref(), &opts)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ExportOptions {
+    /// Display name of the user, whose messages appear on the right-hand side.
+    self_sender: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct HtmlExport {
+    filename: String,
+    html: String,
+}
+
+pub(crate) async fn export_html(
+    State(state): State<AppState>,
+    Path(chat_id): Path<String>,
+    Query(opts): Query<ExportOptions>,
+) -> Result<Json<HtmlExport>, ApiError> {
+    state
+        .with_store(move |store| store.export_chat_html(&chat_id, opts.self_sender.as_deref()))
+        .await?
+        .map(|(filename, html)| Json(HtmlExport { filename, html }))
+        .ok_or_else(ApiError::chat_not_found)
+}
+
+/// Write the ZIP export to an anonymous temporary file: with media it may not fit into memory.
+async fn build_zip(
+    state: &AppState,
+    chat_id: String,
+    opts: ExportOptions,
+) -> Result<(String, File), ApiError> {
+    state
+        .with_store(move |store| {
+            let mut file = tempfile::tempfile().context("無法建立暫存檔")?;
+            let name = store.export_chat_zip(&chat_id, opts.self_sender.as_deref(), &mut file)?;
+            file.seek(SeekFrom::Start(0))?;
+            Ok(name.map(|name| (name, file)))
+        })
+        .await?
+        .ok_or_else(ApiError::chat_not_found)
+}
+
+pub(crate) async fn export_zip(
+    State(state): State<AppState>,
+    Path(chat_id): Path<String>,
+    Query(opts): Query<ExportOptions>,
+) -> Result<Response, ApiError> {
+    let (filename, file) = build_zip(&state, chat_id, opts).await?;
+    let size = file.metadata().map_err(anyhow::Error::from)?.len();
+    let body = Body::from_stream(ReaderStream::new(tokio::fs::File::from_std(file)));
+    let mut resp = body.into_response();
+    let headers = resp.headers_mut();
+    headers.insert(header::CONTENT_TYPE, "application/zip".parse().unwrap());
+    headers.insert(header::CONTENT_LENGTH, size.into());
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        attachment_disposition(&filename),
+    );
+    Ok(resp)
+}
+
+pub(crate) async fn save_zip(
+    State(state): State<AppState>,
+    Path(chat_id): Path<String>,
+    Json(opts): Json<ExportOptions>,
+) -> Result<Json<SaveToDownloadsResponse>, ApiError> {
+    if state.host.is_none() {
+        return Ok(Json(None.into()));
+    }
+    let (filename, mut file) = build_zip(&state, chat_id, opts).await?;
+    let saved = state
+        .with_host(move |host| host.save_to_downloads(&filename, &mut file))
+        .await?;
+    Ok(Json(saved.into()))
+}

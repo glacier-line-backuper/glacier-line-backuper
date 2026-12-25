@@ -1,0 +1,307 @@
+async (S, fallbackTitle, mediaBudget) => {
+    const room = document.querySelector(S.chatroom_root) || document.body;
+    const headerEl = document.querySelector(S.chatroom_header_title);
+    const title = (headerEl && headerEl.innerText.trim()) || fallbackTitle;
+
+    async function fetchBlobWithTimeout(url, maxBytes, timeoutMs = 6000) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+        try {
+            const resp = await fetch(url, { signal: ctrl.signal });
+            const blob = await resp.blob();
+            if (blob.size > maxBytes) return null;
+            return await new Promise((resolve) => {
+                const reader = new FileReader();
+                reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+                reader.onerror = () => resolve(null);
+                reader.readAsDataURL(blob);
+            });
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    async function imgToDataUrl(img) {
+        if (!img || !img.src) return null;
+        if (img.src.startsWith('data:image/')) return img.src;
+        try {
+            return await fetchBlobWithTimeout(img.src, 15 * 1024 * 1024);
+        } catch (_) {
+            try {
+                if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                    const c = document.createElement('canvas');
+                    c.width = img.naturalWidth;
+                    c.height = img.naturalHeight;
+                    c.getContext('2d').drawImage(img, 0, 0);
+                    return c.toDataURL('image/png');
+                }
+            } catch (_) {}
+            return null;
+        }
+    }
+
+    // Query date dividers, system notices, and message rows in DOM document order
+    const combinedSelector = `${S.date_divider}, ${S.system_message}, ${S.message_row}`;
+    const rawNodes = Array.from(room.querySelectorAll(combinedSelector));
+
+    // Filter out nested matches (keep outermost matched message_row)
+    const filtered = rawNodes.filter((el) => {
+        for (let p = el.parentElement; p && p !== room; p = p.parentElement) {
+            if (p.matches && p.matches(S.message_row)) return false;
+        }
+        return true;
+    });
+
+    // LINE Chrome extension renders `.message_list` with `flex-direction: column-reverse`
+    // (newest node first in DOM, oldest last). Sort strictly by visual top-to-bottom
+    // Y coordinate (`getBoundingClientRect().top`) so we ALWAYS emit oldest -> newest
+    // with every date divider preceding its day's messages!
+    const listEl = room.querySelector('.message_list') || room;
+    const isColReverse = getComputedStyle(listEl).flexDirection === 'column-reverse';
+    const nodes = filtered
+        .map((el, domIdx) => ({ el, domIdx, top: el.getBoundingClientRect().top }))
+        .sort((a, b) => {
+            if (Math.abs(a.top - b.top) > 0.5) return a.top - b.top;
+            return isColReverse ? (b.domIdx - a.domIdx) : (a.domIdx - b.domIdx);
+        })
+        .map((x) => x.el);
+
+    const items = [];
+    let imgBudget = mediaBudget;
+    const imgStartIdx = Math.max(0, nodes.length - 35);
+
+    function extractFiberMeta(el) {
+        try {
+            let node = el;
+            for (let d = 0; d < 4 && node; d++, node = node.parentElement) {
+                const fk = Object.keys(node).find(
+                    (k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')
+                );
+                if (!fk) continue;
+                let fiber = node[fk];
+                for (let hop = 0; hop < 14 && fiber; hop++, fiber = fiber.return) {
+                    const p = fiber.memoizedProps;
+                    if (!p || typeof p !== 'object') continue;
+                    const cand = p.message || p.msg || p.chatMessage || p.item || p;
+                    if (cand && typeof cand === 'object') {
+                        const rawId = cand.id || cand.messageId || cand.serverId;
+                        const rawTs = cand.createdTime || cand.deliveredTime || cand.timestamp;
+                        const rawFrom = cand.from || cand.fromMid || cand.senderMid;
+                        const meta = cand.contentMetadata || cand.metadata;
+                        if (
+                            rawId &&
+                            (typeof rawId === 'string' || typeof rawId === 'number') &&
+                            String(rawId).length >= 5
+                        ) {
+                            const tsNum = Number(rawTs);
+                            return {
+                                server_id: String(rawId),
+                                created_time_ms:
+                                    Number.isFinite(tsNum) && tsNum > 1000000000000
+                                        ? Math.trunc(tsNum)
+                                        : null,
+                                sender_mid: rawFrom ? String(rawFrom) : null,
+                                sticker_id: meta && meta.STKID ? String(meta.STKID) : null,
+                            };
+                        }
+                    }
+                }
+            }
+        } catch (_) {}
+        return null;
+    }
+
+    function extractReplyQuote(el) {
+        try {
+            const replyWrap = el.querySelector(
+                '[class*="replyMessage-module__"], [class*="replyMessageContent-module__"], [class*="reply_message"]'
+            );
+            if (!replyWrap) return null;
+            const mainTextEl = el.querySelector(S.text_body);
+            const quoteAuthorEl = replyWrap.querySelector(
+                '[class*="name"], [class*="sender"], [class*="author"], [class*="username"]'
+            );
+            const quoteTextEl =
+                replyWrap.querySelector(
+                    '[class*="description"], [class*="quote"], [class*="org_message"]'
+                ) || el.querySelector(S.reply_text);
+            const qAuthor = quoteAuthorEl ? quoteAuthorEl.innerText.trim() : '';
+            const qText = quoteTextEl ? quoteTextEl.innerText.trim() : '';
+            if (mainTextEl && quoteTextEl && mainTextEl !== quoteTextEl && qText) {
+                return qAuthor ? `${qAuthor}: ${qText}` : qText;
+            }
+            if (qAuthor && qText && (!mainTextEl || mainTextEl.innerText.trim() !== qText)) {
+                return `${qAuthor}: ${qText}`;
+            }
+        } catch (_) {}
+        return null;
+    }
+
+    for (let i = 0; i < nodes.length; i++) {
+        const el = nodes[i];
+        if (el.matches(S.date_divider)) {
+            items.push({ item_kind: "date", date_text: el.innerText.trim() });
+            continue;
+        }
+        if (el.matches(S.system_message)) {
+            items.push({ item_kind: "system", text: el.innerText.trim() });
+            continue;
+        }
+
+        const isSelf = el.getAttribute('data-direction') === 'reverse';
+        const senderEl = el.querySelector(S.sender_name);
+        const timeEl = el.querySelector(S.send_time);
+        const sender = senderEl ? senderEl.innerText.trim() : null;
+        const timeText = timeEl ? timeEl.innerText.trim() : null;
+        const fmeta = extractFiberMeta(el);
+        const replyQuote = extractReplyQuote(el);
+        const baseMeta = {
+            sender_mid: fmeta ? fmeta.sender_mid : null,
+            server_id: fmeta ? fmeta.server_id : null,
+            created_time_ms: fmeta ? fmeta.created_time_ms : null,
+            reply_quote: replyQuote,
+        };
+
+        const imgs = Array.from(el.querySelectorAll(S.image_el));
+        if (imgs.length > 0) {
+            for (let k = 0; k < imgs.length; k++) {
+                const img = imgs[k];
+                let dataUrl = null;
+                if (i >= imgStartIdx && imgBudget > 0) {
+                    dataUrl = await imgToDataUrl(img);
+                    if (dataUrl) imgBudget--;
+                }
+                items.push({
+                    item_kind: "message",
+                    is_self: isSelf,
+                    sender,
+                    ...baseMeta,
+                    server_id:
+                        baseMeta.server_id && imgs.length > 1
+                            ? `${baseMeta.server_id}_${k}`
+                            : baseMeta.server_id,
+                    time_text: timeText,
+                    msg_type: "image",
+                    text: "圖片",
+                    image_data_url: dataUrl,
+                });
+            }
+            continue;
+        }
+
+        const stickerImg = el.querySelector(S.sticker_el);
+        if (stickerImg) {
+            let dataUrl = null;
+            if (i >= imgStartIdx && imgBudget > 0) {
+                dataUrl = await imgToDataUrl(stickerImg);
+                if (!dataUrl && fmeta && fmeta.sticker_id) {
+                    try {
+                        dataUrl = await fetchBlobWithTimeout(
+                            `https://stickershop.line-scdn.net/stickershop/v1/sticker/${fmeta.sticker_id}/iPhone/sticker@2x.png`,
+                            5 * 1024 * 1024
+                        );
+                    } catch (_) {}
+                }
+                if (dataUrl) imgBudget--;
+            }
+            items.push({
+                item_kind: "message",
+                is_self: isSelf,
+                sender,
+                ...baseMeta,
+                time_text: timeText,
+                msg_type: "sticker",
+                text: "貼圖",
+                image_data_url: dataUrl,
+            });
+            continue;
+        }
+
+        const fileEl = el.querySelector(S.file_name);
+        if (fileEl) {
+            const sizeEl = el.querySelector('[class*="fileMessageContent-module__size__"]');
+            const fname = fileEl.innerText.trim() || "檔案";
+            const fsize = sizeEl ? sizeEl.innerText.trim() : "";
+            items.push({
+                item_kind: "message",
+                is_self: isSelf,
+                sender,
+                ...baseMeta,
+                time_text: timeText,
+                msg_type: "file",
+                text: fsize ? `${fname} (${fsize})` : fname,
+            });
+            continue;
+        }
+
+        const videoWrap = el.querySelector(S.video_wrap);
+        if (videoWrap) {
+            let dataUrl = null;
+            if (i >= imgStartIdx && imgBudget > 0) {
+                const vidEl = videoWrap.querySelector('video');
+                const thumbImg = videoWrap.querySelector('img');
+                if (vidEl && vidEl.src && vidEl.src.startsWith('blob:')) {
+                    try {
+                        dataUrl = await fetchBlobWithTimeout(vidEl.src, 25 * 1024 * 1024);
+                    } catch (_) {}
+                }
+                if (!dataUrl && thumbImg) {
+                    dataUrl = await imgToDataUrl(thumbImg);
+                }
+                if (dataUrl) imgBudget--;
+            }
+            items.push({
+                item_kind: "message",
+                is_self: isSelf,
+                sender,
+                ...baseMeta,
+                time_text: timeText,
+                msg_type: "video",
+                text: "影片",
+                image_data_url: dataUrl,
+            });
+            continue;
+        }
+
+        const audioWrap = el.querySelector(S.audio_wrap);
+        if (audioWrap) {
+            let dataUrl = null;
+            if (i >= imgStartIdx && imgBudget > 0) {
+                const audEl = audioWrap.querySelector('audio');
+                if (audEl && audEl.src && audEl.src.startsWith('blob:')) {
+                    try {
+                        dataUrl = await fetchBlobWithTimeout(audEl.src, 15 * 1024 * 1024);
+                    } catch (_) {}
+                }
+                if (dataUrl) imgBudget--;
+            }
+            items.push({
+                item_kind: "message",
+                is_self: isSelf,
+                sender,
+                ...baseMeta,
+                time_text: timeText,
+                msg_type: "audio",
+                text: "語音訊息",
+                image_data_url: dataUrl,
+            });
+            continue;
+        }
+
+        const textEl = el.querySelector(S.text_body) || el.querySelector(S.reply_text);
+        const body = textEl ? textEl.innerText : '';
+        if (body.trim().length > 0) {
+            items.push({
+                item_kind: "message",
+                is_self: isSelf,
+                sender,
+                ...baseMeta,
+                time_text: timeText,
+                msg_type: "text",
+                text: body,
+            });
+        }
+    }
+
+    return { title, items };
+}

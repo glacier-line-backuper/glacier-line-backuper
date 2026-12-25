@@ -1,0 +1,116 @@
+import { Archive, Download, PanelRight, Paperclip, UserCheck } from 'lucide-react';
+import { useMemo } from 'react';
+import { api, ChatInfo, MessageRecord } from '../api';
+import { useApp } from '../AppContext';
+import { SelfNames } from '../hooks/useSelfNames';
+import { saveChatZip, saveText } from '../lib/download';
+
+interface ChatToolbarProps {
+  info: ChatInfo;
+  messages: MessageRecord[];
+  selfNames: SelfNames;
+  cabinetOpen: boolean;
+  onToggleCabinet: () => void;
+  onAttach: () => void;
+  onJumpToSeq: (seq: number) => void;
+}
+
+export function ChatToolbar({
+  info,
+  messages,
+  selfNames,
+  cabinetOpen,
+  onToggleCabinet,
+  onAttach,
+  onJumpToSeq,
+}: ChatToolbarProps) {
+  const { t, download } = useApp();
+  const selfName = selfNames.selfFor(info.chat_id);
+  const selfSender = selfName || undefined;
+
+  const firstSeqByDate = useMemo(() => {
+    const dates = new Map<string, number>();
+    for (const m of messages) {
+      const date = m.timestamp.slice(0, 10);
+      if (!dates.has(date)) dates.set(date, m.seq);
+    }
+    return Array.from(dates);
+  }, [messages]);
+
+  const exportHtml = async () => {
+    const { filename, html } = await api.exportHtml(info.chat_id, selfSender);
+    return saveText(filename, html, 'text/html;charset=utf-8');
+  };
+
+  return (
+    <div className="chat-view-header">
+      <div>
+        <div style={{ fontWeight: 700, fontSize: 16 }}>{info.title}</div>
+        <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+          {info.members.length} {t.membersUnit}
+        </div>
+      </div>
+
+      <div className="chat-toolbar">
+        <label className="self-select">
+          <UserCheck size={14} />
+          <span>{t.selfPerspective}</span>
+          <select
+            className="select"
+            value={selfName}
+            onChange={(e) => selfNames.setSelfFor(info.chat_id, e.target.value)}
+          >
+            <option value="">{t.selfUnset}</option>
+            {info.members.map((m) => (
+              <option key={m.id} value={m.display_name}>
+                {m.display_name}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        {firstSeqByDate.length > 1 && (
+          <select
+            className="select"
+            value=""
+            onChange={(e) => onJumpToSeq(Number(e.target.value))}
+          >
+            <option value="" disabled>
+              {t.jumpToDate}
+            </option>
+            {firstSeqByDate.map(([date, seq]) => (
+              <option key={date} value={seq}>
+                {date}
+              </option>
+            ))}
+          </select>
+        )}
+
+        <button type="button" className="btn" onClick={onAttach}>
+          <Paperclip size={14} />
+          {t.batchAttachMedia}
+        </button>
+        <button type="button" className="btn" onClick={() => void download(exportHtml)}>
+          <Download size={14} />
+          {t.exportHtml}
+        </button>
+        <button
+          type="button"
+          className="btn"
+          onClick={() => void download(() => saveChatZip(info.chat_id, selfSender))}
+        >
+          <Archive size={14} />
+          {t.exportZip}
+        </button>
+        <button
+          type="button"
+          className={`btn ${cabinetOpen ? 'btn-primary' : ''}`}
+          onClick={onToggleCabinet}
+        >
+          <PanelRight size={14} />
+          {t.cabinetBtn}
+        </button>
+      </div>
+    </div>
+  );
+}

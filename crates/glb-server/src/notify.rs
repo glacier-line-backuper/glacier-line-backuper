@@ -95,8 +95,9 @@ async fn send_alerts(
             "content": format!("**{title}**\n{message}"),
             "text": format!("{title}\n{message}"),
         });
-        if let Err(err) = client.post(url).json(&payload).send().await {
-            warn!("Webhook alert delivery failed: {err}");
+        if let Err(err) = post_json(client, url, &payload).await {
+            // The URL may contain a secret.
+            warn!("Webhook alert delivery failed: {}", err.without_url());
         }
     }
 
@@ -106,8 +107,22 @@ async fn send_alerts(
             "chat_id": chat_id,
             "text": format!("{title}\n\n{message}"),
         });
-        if let Err(err) = client.post(&tg_url).json(&payload).send().await {
-            warn!("Telegram alert delivery failed: {err}");
+        if let Err(err) = post_json(client, &tg_url, &payload).await {
+            warn!("Telegram alert delivery failed: {}", err.without_url());
         }
     }
+}
+
+async fn post_json(
+    client: &reqwest::Client,
+    url: &str,
+    payload: &serde_json::Value,
+) -> reqwest::Result<()> {
+    client
+        .post(url)
+        .json(payload)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
 }

@@ -4,43 +4,26 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use glb_model::{ChatInfo, MediaAttachment, MessageRecord, MessageType};
+use glb_model::{ChatInfo, MediaAttachment, MessageRecord, MessageType, guess_mime_from_filename};
 use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
 const MAX_INLINE_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HtmlMediaMode {
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum HtmlMediaMode<'a> {
     /// Embed images <= 8 MB as `data:` URIs so a single `.html` file works standalone.
-    InlineBase64,
-    /// Link directly to relative `media/...` paths (used inside full `.zip` offline archives so
-    /// large photos, videos, audio, and PDFs work with zero size limits).
+    InlineBase64 { chat_dir: &'a Path },
+    /// Link to relative `media/...` paths (used inside `.zip` archives, without size limits).
     RelativePaths,
 }
 
-pub fn render_chat_html(
+pub(crate) fn render_chat_html(
     chat: &ChatInfo,
     messages: &[MessageRecord],
     self_sender: Option<&str>,
-    chat_dir: Option<&Path>,
-) -> String {
-    render_chat_html_with_mode(
-        chat,
-        messages,
-        self_sender,
-        chat_dir,
-        HtmlMediaMode::InlineBase64,
-    )
-}
-
-pub fn render_chat_html_with_mode(
-    chat: &ChatInfo,
-    messages: &[MessageRecord],
-    self_sender: Option<&str>,
-    chat_dir: Option<&Path>,
-    mode: HtmlMediaMode,
+    mode: HtmlMediaMode<'_>,
 ) -> String {
     let mut html = String::with_capacity(16_384 + messages.len() * 380);
     let self_name = self_sender.map(str::trim).filter(|s| !s.is_empty());
@@ -253,7 +236,7 @@ main {{
             let _ = writeln!(
                 html,
                 r#"<div class="msg system-msg" data-q="{q}">{time_str} · {body_esc}</div>"#,
-                q = escape_attr(&body_esc),
+                q = escape_attr(&m.text.as_deref().unwrap_or("").to_lowercase()),
             );
             continue;
         }
@@ -271,7 +254,7 @@ main {{
         let media_html = m
             .media
             .as_ref()
-            .and_then(|att| render_media_tag(mode, chat_dir, att, m.msg_type))
+            .and_then(|att| render_media_tag(mode, att, m.msg_type))
             .unwrap_or_default();
 
         let badge = if !media_html.is_empty() {
@@ -349,76 +332,59 @@ function filterMsgs(q) {
 }
 
 fn render_media_tag(
-    mode: HtmlMediaMode,
-    chat_dir: Option<&Path>,
+    mode: HtmlMediaMode<'_>,
     att: &MediaAttachment,
     msg_type: MessageType,
 ) -> Option<String> {
-    let mime = att.mime.as_deref().unwrap_or_else(|| guess_mime(&att.path));
-    match mode {
-        HtmlMediaMode::InlineBase64 => try_inline_image(chat_dir, &att.path, Some(mime)),
-        HtmlMediaMode::RelativePaths => {
-            let escaped_src = escape_attr(&att.path);
-            if mime.starts_with("image/") || msg_type == MessageType::Sticker {
-                Some(format!(r#"<img src="{escaped_src}" alt="" loading="lazy" />"#))
-            } else if mime.starts_with("video/") || msg_type == MessageType::Video {
-                Some(format!(
-                    r#"<video src="{escaped_src}" controls preload="metadata"></video>"#
-                ))
-            } else if mime.starts_with("audio/") || msg_type == MessageType::Audio {
-                Some(format!(
-                    r#"<audio src="{escaped_src}" controls preload="metadata"></audio>"#
-                ))
-            } else {
-                let fname = att.path.rsplit('/').next().unwrap_or(&att.path);
-                Some(format!(
-                    r#"<div><a class="file-link" href="{escaped_src}" download>📎 {}</a></div>"#,
-                    escape_html(fname)
-                ))
-            }
-        }
-    }
-}
-
-fn try_inline_image(
-    chat_dir: Option<&Path>,
-    rel_path: &str,
-    mime_opt: Option<&str>,
-) -> Option<String> {
-    let dir = chat_dir?;
-    let mime = mime_opt.unwrap_or_else(|| guess_mime(rel_path));
+    let mime = att
+        .mime
+        .as_deref()
+        .unwrap_or_else(|| guess_mime_from_filename(&att.path));
+    let chat_dir = match mode {
+        HtmlMediaMode::InlineBase64 { chat_dir } => chat_dir,
+        HtmlMediaMode::RelativePaths => return Some(link_media(att, mime, msg_type)),
+    };
     if !mime.starts_with("image/") {
         return None;
     }
-    let full = dir.join(rel_path);
-    let meta = fs::metadata(&full).ok()?;
-    if meta.len() > MAX_INLINE_IMAGE_BYTES {
+    let full = chat_dir.join(&att.path);
+    if fs::metadata(&full).ok()?.len() > MAX_INLINE_IMAGE_BYTES {
         return None;
     }
-    let bytes = fs::read(&full).ok()?;
-    let b64 = BASE64.encode(&bytes);
+    let b64 = BASE64.encode(fs::read(&full).ok()?);
+    let mime = escape_attr(mime);
     Some(format!(r#"<img src="data:{mime};base64,{b64}" alt="" />"#))
 }
 
-fn guess_mime(path: &str) -> &'static str {
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".png") {
-        "image/png"
-    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-        "image/jpeg"
-    } else if lower.ends_with(".gif") {
-        "image/gif"
-    } else if lower.ends_with(".webp") {
-        "image/webp"
-    } else if lower.ends_with(".mp4") {
-        "video/mp4"
-    } else if lower.ends_with(".m4a") {
-        "audio/mp4"
-    } else if lower.ends_with(".mp3") {
-        "audio/mpeg"
+fn link_media(att: &MediaAttachment, mime: &str, msg_type: MessageType) -> String {
+    let src = encode_relative_url(&att.path);
+    if mime.starts_with("image/") || msg_type == MessageType::Sticker {
+        format!(r#"<img src="{src}" alt="" loading="lazy" />"#)
+    } else if mime.starts_with("video/") || msg_type == MessageType::Video {
+        format!(r#"<video src="{src}" controls preload="metadata"></video>"#)
+    } else if mime.starts_with("audio/") || msg_type == MessageType::Audio {
+        format!(r#"<audio src="{src}" controls preload="metadata"></audio>"#)
     } else {
-        "application/octet-stream"
+        let fname = att.path.rsplit('/').next().unwrap_or(&att.path);
+        format!(
+            r#"<div><a class="file-link" href="{src}" download>📎 {}</a></div>"#,
+            escape_html(fname)
+        )
     }
+}
+
+/// Percent-encode everything except unreserved characters and `/`, so names containing `#`, `%`
+/// or quotes still resolve.
+fn encode_relative_url(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 fn escape_html(s: &str) -> String {

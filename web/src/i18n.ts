@@ -26,6 +26,8 @@ const zhTW = {
   dupLabel: '自動去重略過',
   noChatsYet: '尚無備份聊天室，請先從「匯入 TXT」匯入記錄。',
   loadEarlier: '載入更早的訊息',
+  loadNewer: '載入較新的訊息',
+  backfilledLabel: '其中補回較早訊息',
   exportHtml: '匯出靜態 HTML',
   exportZip: '匯出完整 ZIP',
   cabinetBtn: '檔案櫃',
@@ -39,6 +41,7 @@ const zhTW = {
   preserveUnreadBadge:
     '保留手機未讀紅點（排程備份時暫緩點入未讀聊天室，待手機已讀後自動收錄；手動按「立即備份」時仍會強制全抓）',
   syncSkippedLabel: '無變動略過',
+  syncFailedLabel: '備份失敗',
   syncDeferredUnreadLabel: '未讀暫緩',
   syncUnsentCaughtLabel: '攔截收回',
   integrityTitle: '備份完整性健康檢查（SHA-256 校驗）',
@@ -192,6 +195,8 @@ const en: MessageDict = {
   dupLabel: 'Deduplicated',
   noChatsYet: 'No backed-up chats yet. Import a .txt export to begin.',
   loadEarlier: 'Load earlier messages',
+  loadNewer: 'Load newer messages',
+  backfilledLabel: 'older messages filled in:',
   exportHtml: 'Export HTML',
   exportZip: 'Export Full ZIP',
   cabinetBtn: 'Cabinet',
@@ -205,6 +210,7 @@ const en: MessageDict = {
   preserveUnreadBadge:
     'Preserve mobile unread red dots (defer unread chats during scheduled runs until read on mobile)',
   syncSkippedLabel: 'unchanged skipped',
+  syncFailedLabel: 'failed',
   syncDeferredUnreadLabel: 'unread deferred',
   syncUnsentCaughtLabel: 'unsent preserved',
   integrityTitle: 'Backup Integrity Scrub (SHA-256 Verification)',
@@ -382,6 +388,9 @@ const ja: MessageDict = {
   pause1hBtn: '1時間一時停止',
   pauseTomorrowBtn: '明朝 9:00 まで停止',
   pauseResumeBtn: 'スケジュール再開',
+  loadNewer: '新しいメッセージを読み込む',
+  backfilledLabel: 'うち過去分の補完',
+  syncFailedLabel: '失敗',
 };
 
 const th: MessageDict = {
@@ -420,6 +429,9 @@ const th: MessageDict = {
   themeLight: 'สว่าง',
   themeDark: 'มืด',
   syncNowBtn: 'สำรองข้อมูลทันที',
+  loadNewer: 'โหลดข้อความที่ใหม่กว่า',
+  backfilledLabel: 'รวมข้อความเก่าที่เติมกลับ',
+  syncFailedLabel: 'ล้มเหลว',
 };
 
 export const messages: Record<Locale, MessageDict> = {

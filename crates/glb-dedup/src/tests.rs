@@ -1,0 +1,244 @@
+use super::*;
+use chrono::DateTime;
+use glb_model::{FORMAT_VERSION, MessageType, Sender, TimestampPrecision};
+
+fn mk_txt_msg(seq: u64, time: &str, sender: &str, text: &str) -> MessageRecord {
+    MessageRecord {
+        format_version: FORMAT_VERSION,
+        id: format!("msg_{seq}"),
+        chat_id: "chat_1".into(),
+        seq,
+        timestamp: DateTime::parse_from_rfc3339(time).unwrap(),
+        timestamp_precision: TimestampPrecision::Minute,
+        sender: Sender {
+            id: format!("txt:{sender}"),
+            display_name: sender.into(),
+        },
+        msg_type: MessageType::Text,
+        text: Some(text.into()),
+        media: None,
+        reply_to: None,
+        unsent: false,
+        edited: false,
+        reactions: vec![],
+        source: MessageSource::TxtImport,
+        raw: None,
+    }
+}
+
+#[test]
+fn preserves_consecutive_identical_messages_after_anchor() {
+    let existing = vec![
+        mk_txt_msg(1, "2026-12-14T13:01:00+08:00", "Alice", "請問在嗎"),
+        mk_txt_msg(2, "2026-12-14T13:02:00+08:00", "Bob", "在"),
+        mk_txt_msg(3, "2026-12-14T13:03:00+08:00", "Alice", "好"),
+    ];
+
+    let incoming = vec![
+        mk_txt_msg(1, "2026-12-14T13:01:00+08:00", "Alice", "請問在嗎"),
+        mk_txt_msg(2, "2026-12-14T13:02:00+08:00", "Bob", "在"),
+        mk_txt_msg(3, "2026-12-14T13:03:00+08:00", "Alice", "好"),
+        mk_txt_msg(4, "2026-12-14T13:03:00+08:00", "Alice", "好"),
+        mk_txt_msg(5, "2026-12-14T13:04:00+08:00", "Alice", "謝謝"),
+    ];
+
+    let res = align_and_dedup(&existing, incoming);
+    assert_eq!(res.duplicate_count, 3);
+    assert_eq!(res.to_append.len(), 2);
+    assert_eq!(res.to_append[0].text.as_deref(), Some("好"));
+    assert_eq!(res.to_append[0].seq, 4);
+    assert_eq!(res.to_append[1].text.as_deref(), Some("謝謝"));
+    assert_eq!(res.to_append[1].seq, 5);
+}
+
+#[test]
+fn tolerates_unsent_message_gap_in_anchor_and_flags_unsent_seq() {
+    let existing = vec![
+        mk_txt_msg(1, "2026-12-14T10:00:00+08:00", "Alice", "m1"),
+        mk_txt_msg(2, "2026-12-14T10:01:00+08:00", "Bob", "m2_later_unsent"),
+        mk_txt_msg(3, "2026-12-14T10:02:00+08:00", "Alice", "m3"),
+        mk_txt_msg(4, "2026-12-14T10:03:00+08:00", "Bob", "m4"),
+    ];
+
+    let incoming = vec![
+        mk_txt_msg(1, "2026-12-14T10:00:00+08:00", "Alice", "m1"),
+        mk_txt_msg(2, "2026-12-14T10:02:00+08:00", "Alice", "m3"),
+        mk_txt_msg(3, "2026-12-14T10:03:00+08:00", "Bob", "m4"),
+        mk_txt_msg(4, "2026-12-14T10:05:00+08:00", "Alice", "m5_new"),
+    ];
+
+    let res = align_and_dedup(&existing, incoming);
+    assert_eq!(res.to_append.len(), 1);
+    assert_eq!(res.to_append[0].text.as_deref(), Some("m5_new"));
+    assert_eq!(res.to_append[0].seq, 5);
+    assert_eq!(res.newly_unsent_seqs, vec![2]);
+}
+
+#[test]
+fn detects_tail_unsent_message_when_line_shows_unsent_notice() {
+    let mut m1 = mk_txt_msg(1, "2026-12-16T17:00:00+08:00", "Alice", "在嗎");
+    m1.source = MessageSource::ChromeExt;
+    let mut m2 = mk_txt_msg(2, "2026-12-16T17:01:00+08:00", "Bob", "傳錯機密訊息");
+    m2.source = MessageSource::ChromeExt;
+
+    let existing = vec![m1.clone(), m2];
+
+    // Bob immediately unsends m2; next DOM sync sees m1 + System("Bob已收回訊息")
+    let mut sys = mk_txt_msg(2, "2026-12-16T17:01:00+08:00", "System", "Bob已收回訊息");
+    sys.source = MessageSource::ChromeExt;
+    sys.msg_type = MessageType::System;
+
+    let res = align_and_dedup(&existing, vec![m1, sys]);
+    assert_eq!(res.newly_unsent_seqs, vec![2]);
+    assert_eq!(res.to_append.len(), 1);
+    assert_eq!(res.to_append[0].msg_type, MessageType::System);
+}
+
+#[test]
+fn dedups_chrome_ext_dom_resync_and_fiber_server_id_upgrade() {
+    let mut m1 = mk_txt_msg(1, "2026-12-16T17:00:00+08:00", "Alice", "hello");
+    m1.source = MessageSource::ChromeExt;
+    m1.id = "msg_dom_1_1_a".into();
+    let mut m2 = mk_txt_msg(2, "2026-12-16T17:11:00+08:00", "Bob", "world");
+    m2.source = MessageSource::ChromeExt;
+    m2.id = "msg_dom_2_2_b".into();
+
+    let existing = vec![m1.clone(), m2.clone()];
+
+    // Upgraded sync now extracts authoritative React Fiber IDs (`line_*`) with millisecond precision!
+    let mut i1 = m1;
+    i1.id = "line_50001".into();
+    i1.timestamp = DateTime::parse_from_rfc3339("2026-12-16T17:00:42.123+08:00").unwrap();
+    let mut i2 = m2;
+    i2.id = "line_50002".into();
+    i2.timestamp = DateTime::parse_from_rfc3339("2026-12-16T17:11:09.800+08:00").unwrap();
+    let mut i3 = mk_txt_msg(3, "2026-12-17T15:12:05.500+08:00", "Alice", "new msg");
+    i3.source = MessageSource::ChromeExt;
+    i3.id = "line_50003".into();
+
+    let res = align_and_dedup(&existing, vec![i1, i2, i3]);
+    assert_eq!(res.duplicate_count, 2);
+    assert_eq!(res.to_append.len(), 1);
+    assert_eq!(res.to_append[0].text.as_deref(), Some("new msg"));
+    assert_eq!(res.to_append[0].seq, 3);
+    assert!(res.newly_unsent_seqs.is_empty());
+}
+
+fn texts(messages: &[MessageRecord]) -> Vec<&str> {
+    messages
+        .iter()
+        .map(|m| m.text.as_deref().unwrap())
+        .collect()
+}
+
+fn mk_dom_msg(seq: u64, time: &str, sender: &str, text: &str) -> MessageRecord {
+    let mut m = mk_txt_msg(seq, time, sender, text);
+    m.id = format!("line_{seq}00000");
+    m.source = MessageSource::ChromeExt;
+    m
+}
+
+#[test]
+fn txt_import_backfills_history_older_than_the_collector() {
+    let existing = vec![
+        mk_dom_msg(1, "2026-12-20T10:00:12+08:00", "Alice", "recent 1"),
+        mk_dom_msg(2, "2026-12-20T10:05:40+08:00", "Bob", "recent 2"),
+    ];
+    let incoming = vec![
+        mk_txt_msg(1, "2024-01-01T09:00:00+08:00", "Alice", "old 1"),
+        mk_txt_msg(2, "2025-06-01T09:00:00+08:00", "Bob", "old 2"),
+        mk_txt_msg(3, "2026-12-20T10:00:00+08:00", "Alice", "recent 1"),
+        mk_txt_msg(4, "2026-12-20T10:05:00+08:00", "Bob", "recent 2"),
+        mk_txt_msg(5, "2026-12-20T10:09:00+08:00", "Bob", "newer"),
+    ];
+    let res = align_and_dedup(&existing, incoming);
+    let backfill: Vec<_> = res
+        .to_backfill
+        .iter()
+        .map(|(p, m)| (*p, m.text.as_deref().unwrap()))
+        .collect();
+    assert_eq!(backfill, vec![(0, "old 1"), (0, "old 2")]);
+    assert_eq!(texts(&res.to_append), vec!["newer"]);
+    assert_eq!(res.duplicate_count, 2);
+}
+
+#[test]
+fn txt_import_fills_a_logout_gap_in_the_middle() {
+    let existing = vec![
+        mk_dom_msg(1, "2026-12-01T10:00:00+08:00", "Alice", "before"),
+        mk_dom_msg(2, "2026-12-20T10:00:00+08:00", "Bob", "after"),
+    ];
+    let incoming = vec![
+        mk_txt_msg(1, "2026-12-01T10:00:00+08:00", "Alice", "before"),
+        mk_txt_msg(2, "2026-12-10T10:00:00+08:00", "Alice", "during logout"),
+        mk_txt_msg(3, "2026-12-20T10:00:00+08:00", "Bob", "after"),
+    ];
+    let res = align_and_dedup(&existing, incoming);
+    assert_eq!(res.to_backfill.len(), 1);
+    assert_eq!(res.to_backfill[0].0, 1);
+    assert!(res.to_append.is_empty());
+}
+
+#[test]
+fn txt_import_with_systematic_mismatch_does_not_duplicate_the_chat() {
+    // Same conversation, but every timestamp is shifted by an hour (wrong time zone).
+    let existing: Vec<_> = (0..10)
+        .map(|i| {
+            mk_dom_msg(
+                i + 1,
+                &format!("2026-12-20T10:{:02}:00+08:00", i * 5),
+                "Alice",
+                &format!("m{i}"),
+            )
+        })
+        .collect();
+    let incoming: Vec<_> = (0..10)
+        .map(|i| {
+            mk_txt_msg(
+                i + 1,
+                &format!("2026-12-20T10:{:02}:00+08:00", i * 5 + 1),
+                "Alice",
+                &format!("m{i}"),
+            )
+        })
+        .collect();
+    let res = align_and_dedup(&existing, incoming);
+    assert!(res.to_backfill.is_empty());
+    // Only the message after the end of the stored period cannot be told apart from a new one.
+    assert_eq!(res.to_append.len(), 1);
+}
+
+#[test]
+fn formatting_and_offset_differences_are_duplicates() {
+    let mut photo = mk_dom_msg(1, "2026-12-20T10:00:30+08:00", "Alice", "圖片");
+    photo.msg_type = MessageType::Image;
+    let mut file = mk_dom_msg(2, "2026-12-20T10:01:30+08:00", "Alice", "a.pdf (12 KB)");
+    file.msg_type = MessageType::File;
+    let mut photo_txt = mk_txt_msg(1, "2026-12-20T02:00:00+00:00", "Alice", "[照片]");
+    photo_txt.msg_type = MessageType::Image;
+    let mut file_txt = mk_txt_msg(2, "2026-12-20T02:01:00+00:00", "Alice", "a.pdf");
+    file_txt.msg_type = MessageType::File;
+
+    let res = align_and_dedup(&[photo, file], vec![photo_txt, file_txt]);
+    assert_eq!(res.duplicate_count, 2);
+    assert!(res.to_append.is_empty() && res.to_backfill.is_empty());
+}
+
+#[test]
+fn capture_without_anchor_keeps_new_messages_of_the_last_minute() {
+    let existing = vec![mk_txt_msg(
+        1,
+        "2026-12-20T10:00:00+08:00",
+        "Alice",
+        "stored",
+    )];
+    let incoming = vec![
+        mk_dom_msg(1, "2026-12-20T09:59:00+08:00", "Bob", "earlier"),
+        mk_dom_msg(2, "2026-12-20T10:00:20+08:00", "Alice", "stored"),
+        mk_dom_msg(3, "2026-12-20T10:00:50+08:00", "Bob", "same minute"),
+        mk_dom_msg(4, "2026-12-20T10:07:00+08:00", "Bob", "later"),
+    ];
+    let res = align_and_dedup(&existing, incoming);
+    assert_eq!(texts(&res.to_append), vec!["same minute", "later"]);
+    assert_eq!(res.appended_from, vec![2, 3]);
+}

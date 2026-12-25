@@ -8,15 +8,20 @@ use chromiumoxide::cdp::browser_protocol::browser::{
     SetDownloadBehaviorBehavior, SetDownloadBehaviorParams,
 };
 use chromiumoxide::cdp::browser_protocol::network::CookieParam;
+use chromiumoxide::handler::{Handler, HandlerConfig};
 use chromiumoxide::page::Page;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
+
+/// Capturing a room with many images takes longer than chromiumoxide's default of 30 seconds.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowMode {
@@ -82,6 +87,7 @@ impl LineBrowserSession {
             .chrome_executable(&opts.chrome_executable)
             .user_data_dir(&opts.user_data_dir)
             .viewport(None)
+            .request_timeout(REQUEST_TIMEOUT)
             .extension(&ext_path_str)
             .arg(format!("disable-extensions-except={ext_path_str}"))
             .arg("disable-background-timer-throttling")
@@ -108,17 +114,11 @@ impl LineBrowserSession {
             opts.window_mode,
             opts.user_data_dir.display()
         );
-        let (mut browser, mut handler) = Browser::launch(config)
+        let (mut browser, handler) = Browser::launch(config)
             .await
             .context("Failed to launch Chrome for Testing via CDP")?;
 
-        let handler_task = tokio::spawn(async move {
-            while let Some(event) = handler.next().await {
-                if let Err(err) = event {
-                    warn!("CDP handler stream warning: {err}");
-                }
-            }
-        });
+        let handler_task = spawn_handler(handler);
 
         // Give Chrome a moment to register the unpacked extension service worker / targets
         tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -140,11 +140,11 @@ impl LineBrowserSession {
 
         if let Ok(pages) = self.browser.pages().await {
             for page in pages {
-                if let Ok(Some(url)) = page.url().await {
-                    if url.starts_with(&self.extension_origin) {
-                        info!("Reusing existing LINE extension tab: {url}");
-                        return Ok(page);
-                    }
+                if let Ok(Some(url)) = page.url().await
+                    && url.starts_with(&self.extension_origin)
+                {
+                    info!("Reusing existing LINE extension tab: {url}");
+                    return Ok(page);
                 }
             }
         }
@@ -338,10 +338,10 @@ impl LineBrowserSession {
         let mut has_blank = false;
         if let Ok(pages) = self.browser.pages().await {
             for page in pages {
-                if let Ok(Some(url)) = page.url().await {
-                    if url == "about:blank" || url.starts_with("chrome://newtab") {
-                        has_blank = true;
-                    }
+                if let Ok(Some(url)) = page.url().await
+                    && (url == "about:blank" || url.starts_with("chrome://newtab"))
+                {
+                    has_blank = true;
                 }
             }
         }
@@ -377,17 +377,7 @@ impl LineBrowserSession {
             })
             .collect();
         let count = params.len();
-        if let Some(parent) = cookie_file.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp = cookie_file.with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_string(&params)?)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        }
-        fs::rename(&tmp, cookie_file)?;
+        write_private(cookie_file, serde_json::to_string(&params)?.as_bytes())?;
         Ok(count)
     }
 
@@ -424,11 +414,52 @@ impl LineBrowserSession {
         Ok(())
     }
 
-    pub async fn close(mut self) -> Result<()> {
-        let _ = self.browser.close().await;
-        self.handler_task.abort();
-        Ok(())
+    /// Whether the browser still answers. It may have crashed or been closed by the user.
+    pub async fn is_alive(&self) -> bool {
+        !self.handler_task.is_finished()
+            && tokio::time::timeout(Duration::from_secs(5), self.browser.version())
+                .await
+                .is_ok_and(|version| version.is_ok())
     }
+
+    /// Close the browser, killing it if it does not exit in time.
+    pub async fn close(mut self) {
+        let graceful =
+            async { self.browser.close().await.is_ok() && self.browser.wait().await.is_ok() };
+        let closed = tokio::time::timeout(Duration::from_secs(5), graceful).await;
+        if closed != Ok(true) {
+            let _ = self.browser.kill().await;
+        }
+        self.handler_task.abort();
+    }
+}
+
+fn spawn_handler(mut handler: Handler) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(event) = handler.next().await {
+            if let Err(err) = event {
+                warn!("CDP handler stream warning: {err}");
+            }
+        }
+    })
+}
+
+/// Write a file that only the current user may read, from the very first byte.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let _ = fs::remove_file(&tmp);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 /// Discover the runtime extension ID assigned by Chromium to the unpacked LINE extension.
@@ -441,12 +472,11 @@ async fn discover_line_extension_id(browser: &mut Browser, user_data_dir: &Path)
     for _ in 0..10 {
         if let Ok(targets) = browser.fetch_targets().await {
             for target in targets {
-                if let Some(rest) = target.url.strip_prefix("chrome-extension://") {
-                    if let Some(id) = rest.split('/').next() {
-                        if id.len() == 32 {
-                            return Ok(id.to_string());
-                        }
-                    }
+                if let Some(rest) = target.url.strip_prefix("chrome-extension://")
+                    && let Some(id) = rest.split('/').next()
+                    && id.len() == 32
+                {
+                    return Ok(id.to_string());
                 }
             }
         }
@@ -456,30 +486,27 @@ async fn discover_line_extension_id(browser: &mut Browser, user_data_dir: &Path)
     // 2. Fallback: Check Default/Preferences in user-data-dir for unpacked extension registration
     let prefs_path = user_data_dir.join("Default").join("Preferences");
     for _ in 0..6 {
-        if prefs_path.exists() {
-            if let Ok(raw) = fs::read_to_string(&prefs_path) {
-                if let Ok(json) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(settings) = json
-                        .pointer("/extensions/settings")
-                        .and_then(|v| v.as_object())
-                    {
-                        for (ext_id, meta) in settings {
-                            let path_str = meta
-                                .get("path")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default();
-                            let name_str = meta
-                                .pointer("/manifest/name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default();
-                            if path_str.contains("extensions/line")
-                                || name_str.eq_ignore_ascii_case("LINE")
-                                || ext_id == crate::crx::LINE_EXTENSION_ID
-                            {
-                                return Ok(ext_id.clone());
-                            }
-                        }
-                    }
+        if prefs_path.exists()
+            && let Ok(raw) = fs::read_to_string(&prefs_path)
+            && let Ok(json) = serde_json::from_str::<Value>(&raw)
+            && let Some(settings) = json
+                .pointer("/extensions/settings")
+                .and_then(|v| v.as_object())
+        {
+            for (ext_id, meta) in settings {
+                let path_str = meta
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let name_str = meta
+                    .pointer("/manifest/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                if path_str.contains("extensions/line")
+                    || name_str.eq_ignore_ascii_case("LINE")
+                    || ext_id == crate::crx::LINE_EXTENSION_ID
+                {
+                    return Ok(ext_id.clone());
                 }
             }
         }
@@ -502,19 +529,20 @@ async fn try_reconnect_existing(user_data_dir: &Path) -> Option<LineBrowserSessi
         return None;
     }
     let ws_url = format!("ws://127.0.0.1:{port}{ws_path}");
-    let connect_fut = Browser::connect(ws_url);
-    let (mut browser, mut handler) = tokio::time::timeout(Duration::from_secs(3), connect_fut)
+    let connect_fut = Browser::connect_with_config(
+        ws_url,
+        HandlerConfig {
+            viewport: None,
+            request_timeout: REQUEST_TIMEOUT,
+            ..HandlerConfig::default()
+        },
+    );
+    let (mut browser, handler) = tokio::time::timeout(Duration::from_secs(3), connect_fut)
         .await
         .ok()?
         .ok()?;
 
-    let handler_task = tokio::spawn(async move {
-        while let Some(event) = handler.next().await {
-            if let Err(err) = event {
-                warn!("CDP handler stream warning: {err}");
-            }
-        }
-    });
+    let handler_task = spawn_handler(handler);
 
     let extension_id = discover_line_extension_id(&mut browser, user_data_dir)
         .await
@@ -536,6 +564,7 @@ async fn cleanup_orphaned_profile(user_data_dir: &Path) {
         if let Ok(target) = fs::read_link(&lock_path)
             && let Some(pid_str) = target.to_string_lossy().rsplit('-').next()
             && let Ok(pid) = pid_str.parse::<u32>()
+            && is_chrome_on_profile(pid, user_data_dir)
         {
             info!("Cleaning up orphaned Chrome process (pid={pid}) holding SingletonLock...");
             let _ = std::process::Command::new("kill")
@@ -550,5 +579,53 @@ async fn cleanup_orphaned_profile(user_data_dir: &Path) {
         if p.symlink_metadata().is_ok() {
             let _ = fs::remove_file(&p);
         }
+    }
+}
+
+/// After a reboot the recorded process ID may belong to an unrelated program, so check that it
+/// really is a browser using this profile before terminating it.
+#[cfg(unix)]
+fn is_chrome_on_profile(pid: u32, user_data_dir: &Path) -> bool {
+    std::process::Command::new("ps")
+        .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .is_ok_and(|out| {
+            String::from_utf8_lossy(&out.stdout).contains(&*user_data_dir.to_string_lossy())
+        })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn stale_lock_does_not_kill_an_unrelated_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bystander = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let lock = dir.path().join("SingletonLock");
+        std::os::unix::fs::symlink(format!("host-{}", bystander.id()), &lock).unwrap();
+
+        cleanup_orphaned_profile(dir.path()).await;
+
+        assert!(
+            bystander.try_wait().unwrap().is_none(),
+            "bystander was killed"
+        );
+        assert!(lock.symlink_metadata().is_err(), "stale lock remains");
+        bystander.kill().unwrap();
+        bystander.wait().unwrap();
+    }
+
+    #[test]
+    fn session_files_are_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cookies.json");
+        write_private(&path, b"secret").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }
