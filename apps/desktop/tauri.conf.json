@@ -26,8 +26,10 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "",
-      "endpoints": []
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI5MzkzNUJFNUNERDhEMzEKUldReGpkMWN2alU1S2NRREpiNTdpRnRKV0dLSnc2V2VYM05oRDhZYlJWVlQ3RTBRWGJ3VmxCNDkK",
+      "endpoints": [
+        "https://github.com/glacier-line-backuper/glacier-line-backuper/releases/latest/download/latest.json"
+      ]
     }
   }
 }
