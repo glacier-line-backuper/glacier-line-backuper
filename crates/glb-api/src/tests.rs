@@ -282,8 +282,17 @@ async fn txt_import_automatically_resolves_covered_history_gaps() {
         )
         .await;
 
-    let t1 = chrono::DateTime::parse_from_rfc3339("2026-12-20T10:00:35+08:00").unwrap();
-    let t2 = chrono::DateTime::parse_from_rfc3339("2026-12-24T10:30:18+08:00").unwrap();
+    // TXT imports without an explicit offset use this computer's time zone, so the gap
+    // boundaries must be expressed in it too (CI runs in UTC, not +08:00):
+    let local = |s: &str| {
+        chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .unwrap()
+            .fixed_offset()
+    };
+    let t1 = local("2026-12-20T10:00:35");
+    let t2 = local("2026-12-24T10:30:18");
     assert!(app.collector.record_history_gap(HistoryGap {
         chat_id: chat_id.clone(),
         chat_title: "專案群組".into(),
