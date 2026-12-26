@@ -565,3 +565,83 @@ async fn data_export_returns_csv_and_json_limited_to_the_date_range() {
     let resp = app.get("/api/chats/missing/export/data?format=csv").await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn state_changing_requests_from_other_origins_are_refused() {
+    let open = TestApp::new(None, None);
+    type Headers = &'static [(&'static str, &'static str)];
+    let cases: [(&str, Headers, StatusCode); 6] = [
+        // Another site, any method that changes something.
+        (
+            "DELETE",
+            &[
+                ("Sec-Fetch-Site", "cross-site"),
+                ("Origin", "https://evil.example"),
+            ],
+            StatusCode::FORBIDDEN,
+        ),
+        // A browser without `Sec-Fetch-Site`: the origin does not match the address called.
+        (
+            "POST",
+            &[("Origin", "https://evil.example")],
+            StatusCode::FORBIDDEN,
+        ),
+        // Another port of this machine counts as "same-site" but is a different origin.
+        (
+            "POST",
+            &[
+                ("Sec-Fetch-Site", "same-site"),
+                ("Origin", "http://127.0.0.1.evil.example"),
+            ],
+            StatusCode::FORBIDDEN,
+        ),
+        // The page served by this server itself, with and without `Sec-Fetch-Site`.
+        (
+            "POST",
+            &[
+                ("Sec-Fetch-Site", "same-origin"),
+                ("Origin", "http://nas.example:8080"),
+            ],
+            StatusCode::OK,
+        ),
+        (
+            "POST",
+            &[("Origin", "http://127.0.0.1:8080")],
+            StatusCode::OK,
+        ),
+        // Not a browser at all.
+        ("POST", &[], StatusCode::OK),
+    ];
+    for (method, headers, expected) in cases {
+        let uri = if method == "DELETE" {
+            "/api/accounts/nobody"
+        } else {
+            "/api/index/rebuild"
+        };
+        let status = open.send(method, uri, headers, None).await.status();
+        if expected == StatusCode::FORBIDDEN {
+            assert_eq!(status, expected, "{method} {headers:?}");
+        } else {
+            assert_ne!(status, StatusCode::FORBIDDEN, "{method} {headers:?}");
+        }
+    }
+    let resp = open.send("GET", "/api/status", &[], None).await;
+    assert_eq!(resp.headers()["referrer-policy"], "no-referrer");
+    assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+}
+
+#[tokio::test]
+async fn repeated_wrong_vault_passwords_are_throttled() {
+    let app = TestApp::new(Some(TOKEN), None);
+    let enable = json!({ "password": "correct horse" });
+    let resp = app.post("/api/encryption/enable", enable).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    for _ in 0..5 {
+        let wrong = json!({ "password": "wrong guess" });
+        let resp = app.post("/api/encryption/unlock", wrong).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+    let right = json!({ "password": "correct horse" });
+    let resp = app.post("/api/encryption/unlock", right).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+}

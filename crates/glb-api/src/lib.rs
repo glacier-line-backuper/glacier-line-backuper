@@ -124,6 +124,7 @@ struct AppState {
     auth_password: Option<String>,
     metrics_token: Option<String>,
     login_throttle: Arc<std::sync::Mutex<auth::LoginThrottle>>,
+    vault_throttle: Arc<std::sync::Mutex<auth::LoginThrottle>>,
     loopback_host_guard: bool,
 }
 
@@ -180,6 +181,7 @@ pub fn build_router(cfg: ApiConfig) -> Router {
         auth_password,
         metrics_token: cfg.metrics_token.filter(|token| !token.trim().is_empty()),
         login_throttle: Arc::default(),
+        vault_throttle: Arc::default(),
         loopback_host_guard: cfg.loopback_host_guard,
     };
 

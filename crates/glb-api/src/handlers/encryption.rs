@@ -22,12 +22,16 @@ pub(crate) async fn unlock(
 ) -> Result<Json<EncryptionStatus>, ApiError> {
     let pw = req.password;
     let status = state
-        .with_store(move |store| {
-            store.unlock_encryption(&pw)?;
-            Ok(store.encryption_status())
+        .with_vault_password_throttle(async {
+            state
+                .with_store(move |store| {
+                    store.unlock_encryption(&pw)?;
+                    Ok(store.encryption_status())
+                })
+                .await
+                .map_err(ApiError::into_bad_request)
         })
-        .await
-        .map_err(ApiError::into_bad_request)?;
+        .await?;
     state.collector().on_vault_unlocked();
     Ok(Json(status))
 }

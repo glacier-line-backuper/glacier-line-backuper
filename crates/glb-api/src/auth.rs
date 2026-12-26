@@ -41,14 +41,14 @@ pub(crate) struct LoginThrottle {
 }
 
 impl LoginThrottle {
-    /// How long logins are still refused, if they are.
-    fn locked_for(&self, now: Instant) -> Option<Duration> {
+    /// How long attempts are still refused, if they are.
+    pub(crate) fn locked_for(&self, now: Instant) -> Option<Duration> {
         self.locked_until
             .and_then(|until| until.checked_duration_since(now))
             .filter(|left| !left.is_zero())
     }
 
-    fn record_failure(&mut self, now: Instant) {
+    pub(crate) fn record_failure(&mut self, now: Instant) {
         self.failures = self.failures.saturating_add(1);
         if let Some(extra) = self.failures.checked_sub(FREE_LOGIN_ATTEMPTS) {
             let lockout = FIRST_LOCKOUT
@@ -58,7 +58,7 @@ impl LoginThrottle {
         }
     }
 
-    fn record_success(&mut self) {
+    pub(crate) fn record_success(&mut self) {
         *self = Self::default();
     }
 }
@@ -106,21 +106,61 @@ pub(crate) async fn browser_guard(
         return Err(ApiError::new(StatusCode::FORBIDDEN, "Invalid Host header"));
     }
 
-    // Without a password there is no token either, and requests without a body bypass CORS.
-    let is_cross_site = headers
-        .get("sec-fetch-site")
-        .is_some_and(|site| site == "cross-site");
-    if is_cross_site
-        && req.method() == Method::POST
-        && !headers.get(header::ORIGIN).is_some_and(is_trusted_origin)
-    {
+    // Without a password there is no token either, and requests without a body bypass CORS, so
+    // requests that change something are refused when another website's page sends them.
+    let changes_state = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+    if changes_state && is_from_foreign_page(headers) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "Cross-site request rejected",
         ));
     }
 
-    Ok(next.run(req).await)
+    let mut resp = next.run(req).await;
+    let resp_headers = resp.headers_mut();
+    // The session token can be part of media URLs; never pass those on as a referrer.
+    resp_headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp_headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp_headers.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    Ok(resp)
+}
+
+/// Whether a browser sent this request from a page of another origin that is not trusted.
+/// Programs other than browsers send neither header and are not affected.
+fn is_from_foreign_page(headers: &HeaderMap) -> bool {
+    let text = |name: header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
+    let origin = headers.get(header::ORIGIN);
+    if origin.is_some_and(is_trusted_origin) {
+        return false;
+    }
+    let site = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
+    if matches!(site, Some("same-origin" | "none")) {
+        return false;
+    }
+    match origin.and_then(|v| v.to_str().ok()) {
+        // "same-site" still covers other ports of this host, and older browsers send no
+        // `Sec-Fetch-Site` at all: compare the page's origin with the address that was called.
+        Some(origin) => {
+            let origin_host = origin.split_once("://").map_or(origin, |(_, host)| host);
+            ![
+                header::HOST,
+                header::HeaderName::from_static("x-forwarded-host"),
+            ]
+            .into_iter()
+            .filter_map(text)
+            .any(|host| host.eq_ignore_ascii_case(origin_host))
+        }
+        None => site == Some("cross-site"),
+    }
 }
 
 #[derive(Deserialize)]
@@ -226,6 +266,32 @@ impl AppState {
         self.login_throttle
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Run a check of the vault password, refusing it while too many wrong ones were given.
+    /// Each check costs a key derivation, so unlimited attempts would also keep the CPU busy.
+    pub(crate) async fn with_vault_password_throttle<T, F>(&self, check: F) -> Result<T, ApiError>
+    where
+        F: Future<Output = Result<T, ApiError>>,
+    {
+        let throttle = || {
+            self.vault_throttle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let locked_for = throttle().locked_for(Instant::now());
+        if let Some(left) = locked_for {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("密碼錯誤次數過多，請於 {} 秒後再試", left.as_secs().max(1)),
+            ));
+        }
+        let result = check.await;
+        match &result {
+            Ok(_) => throttle().record_success(),
+            Err(_) => throttle().record_failure(Instant::now()),
+        }
+        result
     }
 }
 

@@ -27,6 +27,7 @@ pub(crate) const ENCRYPTION_META_FILE: &str = "encryption.json";
 const MAGIC: &[u8; 5] = b"GLBE1";
 const VERIFIER_PLAINTEXT: &[u8] = b"GLB-VAULT-VERIFIER-V1";
 const DEFAULT_PBKDF2_ITERS: u32 = 210_000;
+const MAX_PBKDF2_ITERS: u32 = 10_000_000;
 const MIN_PASSWORD_CHARS: usize = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -249,6 +250,10 @@ fn verify_password_against_meta(password: &str, meta: &EncryptionMeta) -> Result
     let verifier = BASE64
         .decode(meta.verifier_b64.trim())
         .context("加密驗證欄位損毀")?;
+    // A tampered `encryption.json` must not be able to demand an hours-long key derivation.
+    if meta.iterations > MAX_PBKDF2_ITERS {
+        bail!("encryption.json 的金鑰衍生次數超出允許範圍");
+    }
     let key = derive_aead_key(password.trim(), &salt, meta.iterations.max(10_000))?;
     let opened = decrypt_with_key(&key, &verifier).map_err(|_| anyhow::anyhow!("密碼錯誤"))?;
     if opened != VERIFIER_PLAINTEXT {

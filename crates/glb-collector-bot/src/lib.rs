@@ -7,7 +7,7 @@
 //! - Optionally downloads original media content from `https://api-data.line.me/v2/bot/message/{id}/content`
 //!   when `channel_access_token` is configured.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{Local, TimeZone, Utc};
@@ -412,6 +412,9 @@ fn map_event_message(msg: &EventMessage) -> (MessageType, Option<String>) {
     }
 }
 
+/// Largest attachment kept in memory while it is downloaded. LINE itself limits files well below.
+const MAX_BOT_MEDIA_BYTES: usize = 512 * 1024 * 1024;
+
 async fn download_bot_content(
     client: &reqwest::Client,
     token: &str,
@@ -429,7 +432,20 @@ async fn download_bot_content(
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.split(';').next().unwrap_or(s).trim().to_string());
-    let bytes = resp.bytes().await?.to_vec();
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_BOT_MEDIA_BYTES as u64)
+    {
+        bail!("Bot media {message_id} is larger than the {MAX_BOT_MEDIA_BYTES} byte limit");
+    }
+    let mut resp = resp;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if bytes.len() + chunk.len() > MAX_BOT_MEDIA_BYTES {
+            bail!("Bot media {message_id} is larger than the {MAX_BOT_MEDIA_BYTES} byte limit");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     Ok((bytes, mime))
 }
 

@@ -240,7 +240,9 @@ impl ChromeExtRulePack {
 
     pub(crate) async fn download_with_key(url: &str, pubkey_32: &[u8; 32]) -> Result<Self> {
         let url = parse_rules_url(url)?;
+        // A redirect must not lead from HTTPS to a plain-HTTP address (for example an internal one).
         let mut resp = reqwest::Client::builder()
+            .https_only(url.scheme() == "https")
             .timeout(Duration::from_secs(15))
             .build()?
             .get(url.clone())

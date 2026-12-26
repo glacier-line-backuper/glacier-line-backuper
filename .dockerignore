@@ -1,0 +1,17 @@
+# Keep local data, secrets and build output out of the Docker build context.
+.git
+target
+**/node_modules
+web/dist
+.env
+.env.*
+!.env.example
+apps/server/backup
+apps/server/config
+backup
+.glb-index
+.glb-poc-data
+.local-handoff.md
+*.key
+*.pem
+.tauri
