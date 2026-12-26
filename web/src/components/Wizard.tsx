@@ -5,6 +5,7 @@ import { useApp } from '../AppContext';
 import { CollectorController } from '../hooks/useCollector';
 import { BackupDirEditor } from './BackupDirEditor';
 import { Tab } from './Sidebar';
+import { TermsConsent } from './TermsConsent';
 
 interface WizardProps {
   caps: Capabilities | null;
@@ -24,11 +25,12 @@ export function Wizard({
 }: WizardProps) {
   const { t } = useApp();
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
+  const agreed = Boolean(collector?.config.agreed_terms);
   return (
     <div className="lightbox-backdrop">
       <div
         className="card"
-        style={{ width: '100%', maxWidth: 540, padding: 24 }}
+        style={{ width: '100%', maxWidth: 600, padding: 28 }}
         onClick={(e) => e.stopPropagation()}
       >
         <div
@@ -45,13 +47,6 @@ export function Wizard({
               Step {step} / 4
             </span>
           </div>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => onFinish()}
-          >
-            {t.wizardSkip}
-          </button>
         </div>
 
         {step === 1 && (
@@ -75,40 +70,10 @@ export function Wizard({
         {step === 2 && (
           <>
             <h2 style={{ marginTop: 0, fontSize: 19 }}>{t.wizardStep2Title}</h2>
-            <div
-              style={{
-                padding: '10px 14px',
-                borderRadius: 10,
-                background: 'var(--bg-hover)',
-                fontSize: 13,
-                marginBottom: 12,
-              }}
-            >
-              <strong>{t.settingsLinePcDetected}：</strong>{' '}
-              {status?.line_pc_installed ? t.linePcYes : t.linePcNo}
-            </div>
-            <label
-              style={{
-                display: 'flex',
-                alignItems: 'flex-start',
-                gap: 10,
-                fontSize: 13,
-                padding: '12px 14px',
-                borderRadius: 10,
-                background: 'var(--bg-hover)',
-                cursor: 'pointer',
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={Boolean(collector?.config.agreed_terms)}
-                onChange={(e) =>
-                  void updateConfig({ agreed_terms: e.target.checked })
-                }
-                style={{ marginTop: 3 }}
-              />
-              <span>{t.termsNotice}</span>
-            </label>
+            <TermsConsent
+              agreed={agreed}
+              onChange={(next) => void updateConfig({ agreed_terms: next })}
+            />
             <div
               style={{
                 display: 'flex',
@@ -126,6 +91,8 @@ export function Wizard({
               <button
                 type="button"
                 className="btn btn-primary"
+                disabled={!agreed}
+                style={{ opacity: agreed ? 1 : 0.5 }}
                 onClick={() => setStep(3)}
               >
                 {t.wizardNext}

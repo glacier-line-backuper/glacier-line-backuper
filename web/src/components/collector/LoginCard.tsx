@@ -1,3 +1,4 @@
+import { TermsConsent } from '../TermsConsent';
 import { QrCode } from 'lucide-react';
 import { api } from '../../api';
 import { useApp } from '../../AppContext';
@@ -17,29 +18,10 @@ export function LoginCard({ collectorCtl }: { collectorCtl: CollectorController 
         collector?.phase === 'session_expired' ||
         collector?.phase === 'error') && (
         <>
-          <label
-            style={{
-              display: 'flex',
-              alignItems: 'flex-start',
-              gap: 10,
-              fontSize: 13,
-              padding: '12px 14px',
-              borderRadius: 10,
-              background: 'var(--bg-hover)',
-              marginBottom: 16,
-              cursor: 'pointer',
-            }}
-          >
-            <input
-              type="checkbox"
-              checked={collector.config.agreed_terms}
-              onChange={(e) =>
-                void updateConfig({ agreed_terms: e.target.checked })
-              }
-              style={{ marginTop: 3 }}
-            />
-            <span>{t.termsNotice}</span>
-          </label>
+          <TermsConsent
+            agreed={collector.config.agreed_terms}
+            onChange={(agreed) => void updateConfig({ agreed_terms: agreed })}
+          />
 
           <button
             className="btn btn-primary"

@@ -95,7 +95,7 @@ const zhTW = {
   settingsBackupDir: '備份正本資料夾（JSONL + 媒體正本）',
   browseFolderBtn: '選擇資料夾...',
   settingsLinePcDetected: '本機 LINE 電腦版偵測',
-  linePcYes: '已安裝（啟用擴充功能自動採集時請注意登入位置互斥）',
+  linePcYes: '已安裝（可與自動備份同時使用）',
   linePcNo: '未偵測到',
   rebuildIndexTitle: '從正本重建搜尋索引',
   rebuildIndexDesc:
@@ -132,8 +132,14 @@ const zhTW = {
   autoTitle: 'LINE 背景自動備份（採集器 A）',
   autoDesc:
     '以完全無視窗的背景模式執行官方 LINE 擴充功能，定期增量備份新訊息與圖片／檔案原檔至本機。',
-  termsNotice:
-    '我已了解：（1）自動備份以自動化方式操作官方 LINE 擴充功能，並未取得 LINE 授權，可能違反 LINE 服務條款，LINE 得不經通知限制或刪除帳號，風險由我自行承擔。（2）擴充功能與電腦版 LINE 共用同一個登入位置，登入此處會使電腦版 LINE 登出，手機版不受影響。（3）備份會保留對方之後收回的訊息，並包含其他人的訊息與個人資料，如何保管與使用由我負責。',
+  termsLead: '使用自動備份前，請先了解：',
+  termsRisk:
+    '自動備份以自動化方式操作官方 LINE 擴充功能，並未取得 LINE 授權，可能違反 LINE 服務條款；LINE 得不經通知限制或刪除帳號，風險由我自行承擔。',
+  termsLogin:
+    '自動備份會在這台電腦上保持 LINE 擴充功能的登入狀態，登入資料存放在本機。它與電腦版 LINE 是分開的登入，兩者可以同時使用；不需要時可隨時在此登出。',
+  termsPrivacy:
+    '備份會保留對方之後收回的訊息，並包含其他人的訊息與個人資料，如何保管與使用由我負責。',
+  termsAgree: '我已閱讀並了解以上事項',
   startQrBtn: '產生 LINE 登入 QR Code',
   cancelLoginBtn: '取消並關閉背景元件',
   provisioningMsg:
@@ -174,7 +180,7 @@ const zhTW = {
   wizardStep1Title: '歡迎使用 Glacier Line Backuper',
   wizardStep1Desc:
     '100% 本機優先的 LINE 對話與原圖備份工具。所有對話文字、圖片與搜尋索引皆只儲存在您的電腦，絕不經過任何第三方雲端或 AI 伺服器。',
-  wizardStep2Title: '自動備份須知與環境檢查',
+  wizardStep2Title: '自動備份須知',
   wizardStep3Title: '確認備份正本儲存資料夾',
   wizardStep3Desc:
     '備份正本採用開放的 JSONL 與原始媒體資料夾格式，任何時候皆可自由遷移或離線閱讀。',
@@ -183,7 +189,6 @@ const zhTW = {
   wizardBack: '← 上一步',
   wizardStartTxt: '先匯入現有 .txt 備份檔',
   wizardStartQr: '立即掃碼啟用背景自動備份',
-  wizardSkip: '直接進入主畫面',
   saveStickersLabel: '保存貼圖訊息（取消勾選後備份時將略過貼圖訊息）',
   autoDownloadCategoriesLabel: '自動下載媒體類型：',
   catThumbnail: '縮圖',
@@ -334,7 +339,7 @@ const en: MessageDict = {
   settingsBackupDir: 'Canonical Backup Directory (JSONL + media)',
   browseFolderBtn: 'Browse...',
   settingsLinePcDetected: 'Local LINE Desktop App',
-  linePcYes: 'Installed (note shared PC login slot when Collector A is active)',
+  linePcYes: 'Installed (can be used alongside automatic backup)',
   linePcNo: 'Not detected',
   rebuildIndexTitle: 'Rebuild Search Index from Canonical Files',
   rebuildIndexDesc:
@@ -376,8 +381,14 @@ const en: MessageDict = {
   autoTitle: 'LINE Background Auto-Backup (Collector A)',
   autoDesc:
     'Runs the official LINE extension in headless background mode to incrementally back up new messages, photos, and files.',
-  termsNotice:
-    'I understand that: (1) automatic backup operates the official LINE extension by automation without authorisation from LINE, may violate the LINE Terms of Service, and LINE may restrict or delete my account without notice, at my own risk; (2) the extension shares the single PC login slot with LINE Desktop, so logging in here logs LINE Desktop out (the phone app is not affected); (3) backups keep messages that the other person later unsends and contain other people\'s messages and personal data, which I am responsible for storing and using properly.',
+  termsLead: 'Before using automatic backup, please understand:',
+  termsRisk:
+    'Automatic backup operates the official LINE extension by automation without authorisation from LINE and may violate the LINE Terms of Service; LINE may restrict or delete my account without notice, at my own risk.',
+  termsLogin:
+    'Automatic backup keeps the LINE extension signed in on this computer, with the login stored locally. It is a separate login from LINE Desktop, so both can be used at the same time; I can sign out here whenever I no longer need it.',
+  termsPrivacy:
+    'Backups keep messages that the other person later unsends and contain other people\'s messages and personal data, which I am responsible for storing and using properly.',
+  termsAgree: 'I have read and understood the above',
   startQrBtn: 'Generate LINE Login QR Code',
   cancelLoginBtn: 'Cancel & Stop Background Browser',
   provisioningMsg:
@@ -418,7 +429,7 @@ const en: MessageDict = {
   wizardStep1Title: 'Welcome to Glacier Line Backuper',
   wizardStep1Desc:
     '100% local-first continuous LINE chat and media backup. Your messages, photos, and search index stay strictly on your machine.',
-  wizardStep2Title: 'Auto-Backup Notice & Environment Check',
+  wizardStep2Title: 'Auto-Backup Notice',
   wizardStep3Title: 'Confirm Canonical Backup Folder',
   wizardStep3Desc:
     'Backups are stored as open JSONL + media folders that remain readable forever without lock-in.',
@@ -427,7 +438,6 @@ const en: MessageDict = {
   wizardBack: '← Back',
   wizardStartTxt: 'Import Existing .txt Export First',
   wizardStartQr: 'Scan QR to Enable Background Auto-Backup',
-  wizardSkip: 'Go to Dashboard',
   saveStickersLabel: 'Save sticker messages (uncheck to skip stickers during backup)',
   autoDownloadCategoriesLabel: 'Auto-download media types:',
   catThumbnail: 'Thumbnails',
@@ -499,8 +509,14 @@ const ja: MessageDict = {
   dropzonePrompt: '.txt ファイルをここにドラッグ＆ドロップ、またはクリックして選択',
   exportHtml: 'HTML 書き出し',
   exportZip: '完全 ZIP 書き出し',
-  termsNotice:
-    '次の点を理解しました：（1）自動バックアップは公式 LINE 拡張機能を自動操作するもので、LINE の許可を得ておらず、LINE 利用規約に違反する可能性があり、LINE は予告なくアカウントを制限または削除できます。そのリスクは自分で負います。（2）拡張機能は PC 版 LINE と同じログイン枠を共有するため、ここでログインすると PC 版 LINE はログアウトされます（スマートフォン版には影響しません）。（3）バックアップには相手が後から送信取消したメッセージも残り、他の人のメッセージや個人情報が含まれます。その保管と利用は自分の責任です。',
+  termsLead: '自動バックアップを使う前にご確認ください：',
+  termsRisk:
+    '自動バックアップは公式 LINE 拡張機能を自動操作するもので、LINE の許可を得ておらず、LINE 利用規約に違反する可能性があります。LINE は予告なくアカウントを制限または削除でき、そのリスクは自分で負います。',
+  termsLogin:
+    '自動バックアップはこのパソコン上で LINE 拡張機能のログイン状態を保持し、ログイン情報はローカルに保存されます。PC 版 LINE とは別のログインのため同時に使用でき、不要になったらいつでもここでログアウトできます。',
+  termsPrivacy:
+    'バックアップには相手が後から送信取消したメッセージも残り、他の人のメッセージや個人情報が含まれます。その保管と利用は自分の責任です。',
+  termsAgree: '上記の内容を読み、理解しました',
   exportData: 'CSV／JSON 書き出し',
   exportDataFormat: '形式',
   exportDataCsv: 'CSV（Excel／表計算）',
@@ -559,8 +575,14 @@ const th: MessageDict = {
   freeSpaceLabel: 'พื้นที่ว่าง: ',
   exportHtml: 'ส่งออก HTML',
   exportZip: 'ส่งออก ZIP เต็มรูปแบบ',
-  termsNotice:
-    'ฉันเข้าใจว่า: (1) การสำรองข้อมูลอัตโนมัติเป็นการควบคุมส่วนขยาย LINE อย่างเป็นทางการด้วยระบบอัตโนมัติโดยไม่ได้รับอนุญาตจาก LINE อาจขัดต่อข้อกำหนดการใช้บริการของ LINE และ LINE อาจจำกัดหรือลบบัญชีโดยไม่แจ้งให้ทราบ ฉันยอมรับความเสี่ยงนี้เอง (2) ส่วนขยายใช้ช่องเข้าสู่ระบบเดียวกับ LINE บน PC การเข้าสู่ระบบที่นี่จะทำให้ LINE บน PC ออกจากระบบ (แอปบนมือถือไม่ได้รับผลกระทบ) (3) ข้อมูลสำรองจะเก็บข้อความที่อีกฝ่ายยกเลิกการส่งในภายหลัง และมีข้อความกับข้อมูลส่วนบุคคลของผู้อื่น ซึ่งฉันเป็นผู้รับผิดชอบในการเก็บรักษาและใช้งาน',
+  termsLead: 'ก่อนใช้การสำรองข้อมูลอัตโนมัติ โปรดทำความเข้าใจ:',
+  termsRisk:
+    'การสำรองข้อมูลอัตโนมัติเป็นการควบคุมส่วนขยาย LINE อย่างเป็นทางการด้วยระบบอัตโนมัติโดยไม่ได้รับอนุญาตจาก LINE และอาจขัดต่อข้อกำหนดการใช้บริการของ LINE โดย LINE อาจจำกัดหรือลบบัญชีโดยไม่แจ้งให้ทราบ ฉันยอมรับความเสี่ยงนี้เอง',
+  termsLogin:
+    'การสำรองข้อมูลอัตโนมัติจะคงสถานะเข้าสู่ระบบของส่วนขยาย LINE ไว้บนคอมพิวเตอร์เครื่องนี้ และเก็บข้อมูลการเข้าสู่ระบบไว้ในเครื่อง เป็นการเข้าสู่ระบบที่แยกจาก LINE บน PC จึงใช้พร้อมกันได้ และออกจากระบบที่นี่ได้ทุกเมื่อ',
+  termsPrivacy:
+    'ข้อมูลสำรองจะเก็บข้อความที่อีกฝ่ายยกเลิกการส่งในภายหลัง และมีข้อความกับข้อมูลส่วนบุคคลของผู้อื่น ซึ่งฉันเป็นผู้รับผิดชอบในการเก็บรักษาและใช้งาน',
+  termsAgree: 'ฉันได้อ่านและเข้าใจข้อความข้างต้นแล้ว',
   exportData: 'ส่งออก CSV / JSON',
   exportDataFormat: 'รูปแบบ',
   exportDataCsv: 'CSV (Excel / สเปรดชีต)',

@@ -122,9 +122,10 @@ async fn main() -> Result<()> {
             println!("   eval <js>  - Evaluate custom JS expression on the LINE page");
             println!("   quit       - Cleanly close browser (persisting login session)");
             println!("========================================================\n");
-            println!("⚠️  NOTE: Logging into LINE extension shares the PC login slot.");
-            println!("    If your macOS LINE PC app is currently logged in, logging in here");
-            println!("    will sign out your macOS LINE PC app.\n");
+            println!(
+                "NOTE: The LINE extension login is separate from LINE Desktop; both can stay signed in."
+            );
+            println!();
 
             let stdin = io::stdin();
             let mut counter = 2u32;
