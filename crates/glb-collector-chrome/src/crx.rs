@@ -401,6 +401,36 @@ pub fn parse_crx<'a>(
     }
 }
 
+/// The `manifest.json` to install for a verified package: the packaged one, with `"key"` added
+/// when it is missing so that Chromium gives the unpacked extension its official ID. Returns the
+/// file content and the extension version.
+fn installed_manifest(
+    packaged: &[u8],
+    verified_pubkey: Option<&[u8]>,
+) -> Result<(Vec<u8>, String)> {
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(packaged).context("Invalid JSON in extension manifest.json")?;
+    let version = manifest
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    if let Some(pk) = verified_pubkey
+        && let Some(obj) = manifest.as_object_mut()
+        && !obj.contains_key("key")
+    {
+        obj.insert(
+            "key".to_string(),
+            serde_json::Value::String(BASE64.encode(pk)),
+        );
+        return Ok((
+            serde_json::to_string_pretty(&manifest)?.into_bytes(),
+            version,
+        ));
+    }
+    Ok((packaged.to_vec(), version))
+}
+
 /// Extract a CRX3 byte buffer into `dest_dir`, cryptographically verifying `expected_id` and
 /// injecting `"key"` into `manifest.json` so unpacked loading preserves `chrome-extension://<expected_id>`.
 pub fn extract_crx_bytes(buf: &[u8], dest_dir: &Path, expected_id: Option<&str>) -> Result<String> {
@@ -418,33 +448,74 @@ pub fn extract_crx_bytes(buf: &[u8], dest_dir: &Path, expected_id: Option<&str>)
         .with_context(|| format!("Failed to extract CRX ZIP to {}", staging.display()))?;
 
     let manifest_path = staging.join("manifest.json");
-    let manifest_raw =
-        fs::read_to_string(&manifest_path).context("manifest.json missing in extension")?;
-    let mut manifest: serde_json::Value =
-        serde_json::from_str(&manifest_raw).context("Invalid JSON in extension manifest.json")?;
-
-    if let Some(pk) = verified_pubkey
-        && let Some(obj) = manifest.as_object_mut()
-        && !obj.contains_key("key")
-    {
-        obj.insert(
-            "key".to_string(),
-            serde_json::Value::String(BASE64.encode(pk)),
-        );
-        fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)
+    let packaged = fs::read(&manifest_path).context("manifest.json missing in extension")?;
+    let (manifest, version) = installed_manifest(&packaged, verified_pubkey)?;
+    if manifest != packaged {
+        fs::write(&manifest_path, manifest)
             .context("Failed to write manifest.json with injected public key")?;
     }
     remove_dir_if_exists(dest_dir)?;
     fs::rename(&staging, dest_dir)
         .with_context(|| format!("Failed to install extension to {}", dest_dir.display()))?;
 
-    let version = manifest
-        .get("version")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
-
     Ok(version)
+}
+
+/// Check that the unpacked extension in `dir` is exactly what the signed package `buf` contains:
+/// every packaged file is present and unchanged, and there is no other file. Returns the version.
+///
+/// The signature is checked first, so this ties the code Chrome is about to load to the
+/// publisher's key. Only `_metadata/`, where Chromium keeps its own generated files, may differ.
+pub fn verify_unpacked_extension(buf: &[u8], dir: &Path, expected_id: &str) -> Result<String> {
+    let (offset, verified_pubkey) = parse_crx(buf, Some(expected_id))?;
+    let mut archive = zip::ZipArchive::new(Cursor::new(&buf[offset..]))
+        .context("Failed to open embedded CRX ZIP")?;
+
+    let mut expected_files = std::collections::HashSet::new();
+    let mut version = None;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let rel = entry
+            .enclosed_name()
+            .with_context(|| format!("Unsafe path in extension package: {}", entry.name()))?;
+        let mut packaged = Vec::with_capacity(usize::try_from(entry.size()).unwrap_or(0));
+        std::io::Read::read_to_end(&mut entry, &mut packaged)?;
+        if rel == Path::new("manifest.json") {
+            let (manifest, manifest_version) = installed_manifest(&packaged, verified_pubkey)?;
+            packaged = manifest;
+            version = Some(manifest_version);
+        }
+        let installed = dir.join(&rel);
+        let is_regular_file = fs::symlink_metadata(&installed).is_ok_and(|meta| meta.is_file());
+        if !is_regular_file || fs::read(&installed)? != packaged {
+            bail!(
+                "Extension file was changed or is missing: {}",
+                rel.display()
+            );
+        }
+        expected_files.insert(rel);
+    }
+
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        for entry in fs::read_dir(&current)? {
+            let entry = entry?;
+            let path = entry.path();
+            let rel = path.strip_prefix(dir).unwrap_or(&path).to_path_buf();
+            if rel.starts_with("_metadata") {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                pending.push(path);
+            } else if !expected_files.contains(&rel) {
+                bail!("Unexpected file in the extension folder: {}", rel.display());
+            }
+        }
+    }
+    version.context("manifest.json missing in extension package")
 }
 
 fn remove_dir_if_exists(dir: &Path) -> Result<()> {
@@ -635,5 +706,45 @@ mod tests {
         crx2.extend_from_slice(&[1, 2, 3, 4]);
         crx2.extend_from_slice(&zip_bytes);
         assert!(parse_crx(&crx2, Some(&expected_id)).is_err());
+    }
+
+    #[test]
+    fn unpacked_extension_must_match_its_signed_package_exactly() {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let keypair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+                .unwrap();
+        let spki = wrap_p256_point_in_spki(keypair.public_key().as_ref());
+        let id = extension_id_from_pubkey(&spki);
+        let crx = build_signed_crx3(3, &spki, &make_extension_zip("2.5.0"), |msg| {
+            keypair.sign(&rng, msg).unwrap().as_ref().to_vec()
+        });
+
+        let dir = tempdir().unwrap();
+        let ext = dir.path().join("line");
+        // Nothing installed yet, then a clean install.
+        assert!(verify_unpacked_extension(&crx, &ext, &id).is_err());
+        extract_crx_bytes(&crx, &ext, Some(&id)).unwrap();
+        assert_eq!(verify_unpacked_extension(&crx, &ext, &id).unwrap(), "2.5.0");
+
+        // Chromium's own generated files are tolerated; an added script is not.
+        fs::create_dir_all(ext.join("_metadata")).unwrap();
+        fs::write(ext.join("_metadata/generated"), b"x").unwrap();
+        assert!(verify_unpacked_extension(&crx, &ext, &id).is_ok());
+        fs::write(ext.join("injected.js"), b"steal()").unwrap();
+        assert!(verify_unpacked_extension(&crx, &ext, &id).is_err());
+        fs::remove_file(ext.join("injected.js")).unwrap();
+
+        // A changed file is noticed, and so is a package signed for another extension.
+        let manifest = fs::read_to_string(ext.join("manifest.json")).unwrap();
+        fs::write(
+            ext.join("manifest.json"),
+            manifest.replace("Test Ext", "Evil"),
+        )
+        .unwrap();
+        assert!(verify_unpacked_extension(&crx, &ext, &id).is_err());
+        extract_crx_bytes(&crx, &ext, Some(&id)).unwrap();
+        assert!(verify_unpacked_extension(&crx, &ext, LINE_EXTENSION_ID).is_err());
     }
 }

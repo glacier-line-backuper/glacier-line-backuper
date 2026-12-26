@@ -3,7 +3,7 @@
 //! Neither binary nor extension is bundled inside GLB installers or repository, avoiding
 //! redistribution issues while ensuring deterministic automation against a tested browser build.
 
-use crate::crx::{LINE_EXTENSION_ID, extract_crx_bytes};
+use crate::crx::{LINE_EXTENSION_ID, extract_crx_bytes, verify_unpacked_extension};
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use serde::Deserialize;
@@ -11,10 +11,16 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tracing::info;
+use tracing::{info, warn};
 
 const CFT_GOOD_VERSIONS_URL: &str = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
 const MAX_CRX_DOWNLOAD_BYTES: usize = 80 * 1024 * 1024;
+/// The only place Chrome for Testing is downloaded from.
+const CFT_DOWNLOAD_BASE: &str = "https://storage.googleapis.com/chrome-for-testing-public";
+/// A Chrome for Testing archive is a few hundred megabytes; anything far beyond is not one.
+const MAX_CFT_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+/// How long an installed LINE extension is used before a newer version is looked for.
+const EXTENSION_REFRESH_AFTER: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 
 #[derive(Debug, Deserialize)]
 struct CftResponse {
@@ -30,18 +36,23 @@ struct CftChannels {
 #[derive(Debug, Deserialize)]
 struct CftChannel {
     version: String,
-    downloads: CftDownloads,
 }
 
-#[derive(Debug, Deserialize)]
-struct CftDownloads {
-    chrome: Vec<CftArtifact>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CftArtifact {
-    platform: String,
-    url: String,
+/// Build the download address from the version alone. The address in the metadata is not used:
+/// whoever can alter the metadata must not be able to point the download at another server.
+fn cft_download_url(version: &str, platform: &str) -> Result<String> {
+    let is_version = !version.is_empty()
+        && version.len() <= 32
+        && version.split('.').count() == 4
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    if !is_version {
+        bail!("Unexpected Chrome for Testing version: {version:?}");
+    }
+    Ok(format!(
+        "{CFT_DOWNLOAD_BASE}/{version}/{platform}/chrome-{platform}.zip"
+    ))
 }
 
 /// Detect the Chrome for Testing platform key for the current host OS and CPU architecture.
@@ -101,21 +112,19 @@ pub async fn ensure_chrome_for_testing(runtime_dir: &Path) -> Result<PathBuf> {
         .context("Failed to parse Chrome for Testing JSON metadata")?;
 
     let version = &meta.channels.stable.version;
-    let artifact = meta
-        .channels
-        .stable
-        .downloads
-        .chrome
-        .iter()
-        .find(|a| a.platform == platform)
-        .with_context(|| format!("No CfT download found for platform '{platform}'"))?;
+    let url = cft_download_url(version, platform)?;
 
     let zip_path = cft_dir.join(format!("chrome-{platform}-{version}.zip"));
-    info!(
-        "Downloading Chrome for Testing {version} from {} ...",
-        artifact.url
-    );
-    download_to_file(&client, &artifact.url, &zip_path).await?;
+    info!("Downloading Chrome for Testing {version} from {url} ...");
+    // No redirects: the archive must come from the address above and nowhere else.
+    let download_client = http_client()
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
+        .build()?;
+    if let Err(err) = download_to_file(&download_client, &url, &zip_path).await {
+        let _ = fs::remove_file(&zip_path);
+        return Err(err);
+    }
 
     info!("Extracting Chrome for Testing archive...");
     extract_zip_preserving_unix_perms(&zip_path, &cft_dir)?;
@@ -150,23 +159,88 @@ pub async fn ensure_chrome_for_testing(runtime_dir: &Path) -> Result<PathBuf> {
     Ok(exe_path)
 }
 
-/// Ensure the official LINE Chrome extension is downloaded from Chrome Web Store and unpacked
-/// under `runtime_dir/extensions/line/`. Returns the unpacked extension directory path.
+/// Ensure the official LINE Chrome extension is unpacked under `runtime_dir/extensions/line/`
+/// and return that folder.
+///
+/// The signed package from the Chrome Web Store is kept next to it. Before every use the
+/// signature is checked again and the folder is compared with the package file by file, so a
+/// change made to the unpacked files after installation is noticed and undone. A package older
+/// than two weeks is replaced by the current one; if that fails, the verified one stays in use.
 pub async fn ensure_line_extension(runtime_dir: &Path, force_refresh: bool) -> Result<PathBuf> {
     let ext_dir = runtime_dir.join("extensions").join("line");
-    let manifest_path = ext_dir.join("manifest.json");
+    let package_path = runtime_dir.join("extensions").join("line.crx");
 
-    if manifest_path.exists() && !force_refresh {
-        info!("LINE extension already unpacked at {}", ext_dir.display());
-        return Ok(ext_dir);
+    let stored = fs::read(&package_path).ok().filter(|bytes| {
+        crate::crx::parse_crx(bytes, Some(LINE_EXTENSION_ID))
+            .inspect_err(|err| warn!("Stored LINE extension package is not valid: {err:#}"))
+            .is_ok()
+    });
+    let is_due = fs::metadata(&package_path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_none_or(|age| age >= EXTENSION_REFRESH_AFTER);
+
+    let package = match stored {
+        Some(bytes) if !force_refresh && !is_due => bytes,
+        stored => match download_line_extension_package().await {
+            Ok(bytes) => {
+                write_package(&package_path, &bytes)?;
+                bytes
+            }
+            Err(err) => {
+                // Without any verified package there is nothing safe to load.
+                let Some(bytes) = stored.filter(|_| !force_refresh) else {
+                    return Err(err);
+                };
+                warn!("Could not update the LINE extension, keeping the installed one: {err:#}");
+                bytes
+            }
+        },
+    };
+
+    match verify_unpacked_extension(&package, &ext_dir, LINE_EXTENSION_ID) {
+        Ok(version) => info!(
+            "LINE extension v{version} verified at {}",
+            ext_dir.display()
+        ),
+        Err(reason) => {
+            if ext_dir.exists() {
+                warn!("Reinstalling the LINE extension from its signed package: {reason:#}");
+            }
+            let version = extract_crx_bytes(&package, &ext_dir, Some(LINE_EXTENSION_ID))?;
+            info!(
+                "Unpacked LINE extension v{version} to {}",
+                ext_dir.display()
+            );
+        }
     }
+    Ok(ext_dir)
+}
 
+fn write_package(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("crx.partial");
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path).with_context(|| {
+        format!(
+            "Failed to store the extension package at {}",
+            path.display()
+        )
+    })
+}
+
+/// Download the LINE extension package from the Chrome Web Store and check its signature.
+async fn download_line_extension_package() -> Result<Vec<u8>> {
     let url = format!(
         "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=131.0.0.0&acceptformat=crx2,crx3&x=id%3D{LINE_EXTENSION_ID}%26installsource%3Dondemand%26uc"
     );
 
     info!("Downloading LINE extension ({LINE_EXTENSION_ID}) from Chrome Web Store...");
     let client = http_client()
+        .https_only(true)
         .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .build()?;
 
@@ -195,17 +269,11 @@ pub async fn ensure_line_extension(runtime_dir: &Path, force_refresh: bool) -> R
         bytes.extend_from_slice(&chunk);
     }
     info!(
-        "Downloaded CRX payload ({} bytes), verifying signature & unpacking...",
+        "Downloaded CRX payload ({} bytes), verifying signature...",
         bytes.len()
     );
-
-    let version = extract_crx_bytes(&bytes, &ext_dir, Some(LINE_EXTENSION_ID))?;
-    info!(
-        "Unpacked LINE extension v{version} to {}",
-        ext_dir.display()
-    );
-
-    Ok(ext_dir)
+    crate::crx::parse_crx(&bytes, Some(LINE_EXTENSION_ID))?;
+    Ok(bytes)
 }
 
 /// Large downloads may take long in total, but must keep making progress.
@@ -224,6 +292,9 @@ async fn download_to_file(client: &reqwest::Client, url: &str, dest: &Path) -> R
         .error_for_status()?;
 
     let total = resp.content_length();
+    if total.is_some_and(|len| len > MAX_CFT_DOWNLOAD_BYTES) {
+        bail!("Download of {url} is larger than expected");
+    }
     let mut file = fs::File::create(dest)?;
     let mut stream = resp.bytes_stream();
     let mut downloaded: u64 = 0;
@@ -233,6 +304,9 @@ async fn download_to_file(client: &reqwest::Client, url: &str, dest: &Path) -> R
         let chunk = chunk?;
         file.write_all(&chunk)?;
         downloaded += chunk.len() as u64;
+        if downloaded > MAX_CFT_DOWNLOAD_BYTES {
+            bail!("Download of {url} is larger than expected");
+        }
         let mb = downloaded / (1024 * 1024);
         if mb >= last_logged_mb + 25 {
             last_logged_mb = mb;
@@ -273,4 +347,27 @@ fn extract_zip_preserving_unix_perms(zip_path: &Path, dest_dir: &Path) -> Result
     let mut archive = zip::ZipArchive::new(file)?;
     archive.extract(dest_dir)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chrome_download_address_comes_from_a_plain_version_only() {
+        assert_eq!(
+            cft_download_url("159.0.8154.112", "mac-arm64").unwrap(),
+            "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/mac-arm64/chrome-mac-arm64.zip"
+        );
+        for version in [
+            "",
+            "159.0.8154",
+            "159.0.8154.x",
+            "1.2.3.4/../../evil",
+            "1.2.3.4?x=1",
+            "1..3.4",
+        ] {
+            assert!(cft_download_url(version, "linux64").is_err(), "{version}");
+        }
+    }
 }

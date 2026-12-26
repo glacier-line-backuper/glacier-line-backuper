@@ -475,58 +475,26 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Discover the runtime extension ID assigned by Chromium to the unpacked LINE extension.
-/// If `manifest.json` contains a `key` field (which CRX packages from Chrome Web Store normally do),
-/// Chromium deterministically assigns `ophjlpahpchlmihnnnihgmmeilfjmjjc`. Otherwise, we inspect
-/// Chrome's `Preferences` file in `user_data_dir/Default/Preferences` or open targets.
-async fn discover_line_extension_id(browser: &mut Browser, user_data_dir: &Path) -> Result<String> {
-    // 1. Poll CDP targets (`Target.getTargets`) for the extension's MV3 service_worker
-    //    (`chrome-extension://<id>/background.js`) or any `chrome-extension://` page.
+/// Wait for the LINE extension to be running and return its ID.
+///
+/// The installed `manifest.json` always carries the publisher's `key`, so Chromium gives the
+/// extension its official ID. Only that ID is accepted: the browser is never pointed at another
+/// extension that happens to be loaded in the profile.
+async fn discover_line_extension_id(
+    browser: &mut Browser,
+    _user_data_dir: &Path,
+) -> Result<String> {
+    let official = format!("chrome-extension://{}/", crate::crx::LINE_EXTENSION_ID);
     for _ in 0..10 {
-        if let Ok(targets) = browser.fetch_targets().await {
-            for target in targets {
-                if let Some(rest) = target.url.strip_prefix("chrome-extension://")
-                    && let Some(id) = rest.split('/').next()
-                    && id.len() == 32
-                {
-                    return Ok(id.to_string());
-                }
-            }
+        if let Ok(targets) = browser.fetch_targets().await
+            && targets
+                .iter()
+                .any(|target| target.url.starts_with(&official))
+        {
+            break;
         }
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
-
-    // 2. Fallback: Check Default/Preferences in user-data-dir for unpacked extension registration
-    let prefs_path = user_data_dir.join("Default").join("Preferences");
-    for _ in 0..6 {
-        if prefs_path.exists()
-            && let Ok(raw) = fs::read_to_string(&prefs_path)
-            && let Ok(json) = serde_json::from_str::<Value>(&raw)
-            && let Some(settings) = json
-                .pointer("/extensions/settings")
-                .and_then(|v| v.as_object())
-        {
-            for (ext_id, meta) in settings {
-                let path_str = meta
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let name_str = meta
-                    .pointer("/manifest/name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                if path_str.contains("extensions/line")
-                    || name_str.eq_ignore_ascii_case("LINE")
-                    || ext_id == crate::crx::LINE_EXTENSION_ID
-                {
-                    return Ok(ext_id.clone());
-                }
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-
-    // 3. Default to official Web Store ID (valid whenever manifest.json preserves `key`)
     Ok(crate::crx::LINE_EXTENSION_ID.to_string())
 }
 
