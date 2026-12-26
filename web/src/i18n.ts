@@ -133,7 +133,7 @@ const zhTW = {
   autoDesc:
     '以完全無視窗的背景模式執行官方 LINE 擴充功能，定期增量備份新訊息與圖片／檔案原檔至本機。',
   termsNotice:
-    '我已了解：自動化操作客戶端可能違反 LINE 服務條款；且擴充功能與電腦版 LINE 共用同一個登入位置（登入此處會使電腦版 LINE 登出，手機版不受影響）。',
+    '我已了解：（1）自動備份以自動化方式操作官方 LINE 擴充功能，並未取得 LINE 授權，可能違反 LINE 服務條款，LINE 得不經通知限制或刪除帳號，風險由我自行承擔。（2）擴充功能與電腦版 LINE 共用同一個登入位置，登入此處會使電腦版 LINE 登出，手機版不受影響。（3）備份會保留對方之後收回的訊息，並包含其他人的訊息與個人資料，如何保管與使用由我負責。',
   startQrBtn: '產生 LINE 登入 QR Code',
   cancelLoginBtn: '取消並關閉背景元件',
   provisioningMsg:
@@ -377,7 +377,7 @@ const en: MessageDict = {
   autoDesc:
     'Runs the official LINE extension in headless background mode to incrementally back up new messages, photos, and files.',
   termsNotice:
-    'I understand automated client operation may violate LINE Terms of Service, and that this shares the single PC login slot with LINE Desktop.',
+    'I understand that: (1) automatic backup operates the official LINE extension by automation without authorisation from LINE, may violate the LINE Terms of Service, and LINE may restrict or delete my account without notice, at my own risk; (2) the extension shares the single PC login slot with LINE Desktop, so logging in here logs LINE Desktop out (the phone app is not affected); (3) backups keep messages that the other person later unsends and contain other people\'s messages and personal data, which I am responsible for storing and using properly.',
   startQrBtn: 'Generate LINE Login QR Code',
   cancelLoginBtn: 'Cancel & Stop Background Browser',
   provisioningMsg:
@@ -499,6 +499,8 @@ const ja: MessageDict = {
   dropzonePrompt: '.txt ファイルをここにドラッグ＆ドロップ、またはクリックして選択',
   exportHtml: 'HTML 書き出し',
   exportZip: '完全 ZIP 書き出し',
+  termsNotice:
+    '次の点を理解しました：（1）自動バックアップは公式 LINE 拡張機能を自動操作するもので、LINE の許可を得ておらず、LINE 利用規約に違反する可能性があり、LINE は予告なくアカウントを制限または削除できます。そのリスクは自分で負います。（2）拡張機能は PC 版 LINE と同じログイン枠を共有するため、ここでログインすると PC 版 LINE はログアウトされます（スマートフォン版には影響しません）。（3）バックアップには相手が後から送信取消したメッセージも残り、他の人のメッセージや個人情報が含まれます。その保管と利用は自分の責任です。',
   exportData: 'CSV／JSON 書き出し',
   exportDataFormat: '形式',
   exportDataCsv: 'CSV（Excel／表計算）',
@@ -557,6 +559,8 @@ const th: MessageDict = {
   freeSpaceLabel: 'พื้นที่ว่าง: ',
   exportHtml: 'ส่งออก HTML',
   exportZip: 'ส่งออก ZIP เต็มรูปแบบ',
+  termsNotice:
+    'ฉันเข้าใจว่า: (1) การสำรองข้อมูลอัตโนมัติเป็นการควบคุมส่วนขยาย LINE อย่างเป็นทางการด้วยระบบอัตโนมัติโดยไม่ได้รับอนุญาตจาก LINE อาจขัดต่อข้อกำหนดการใช้บริการของ LINE และ LINE อาจจำกัดหรือลบบัญชีโดยไม่แจ้งให้ทราบ ฉันยอมรับความเสี่ยงนี้เอง (2) ส่วนขยายใช้ช่องเข้าสู่ระบบเดียวกับ LINE บน PC การเข้าสู่ระบบที่นี่จะทำให้ LINE บน PC ออกจากระบบ (แอปบนมือถือไม่ได้รับผลกระทบ) (3) ข้อมูลสำรองจะเก็บข้อความที่อีกฝ่ายยกเลิกการส่งในภายหลัง และมีข้อความกับข้อมูลส่วนบุคคลของผู้อื่น ซึ่งฉันเป็นผู้รับผิดชอบในการเก็บรักษาและใช้งาน',
   exportData: 'ส่งออก CSV / JSON',
   exportDataFormat: 'รูปแบบ',
   exportDataCsv: 'CSV (Excel / สเปรดชีต)',
