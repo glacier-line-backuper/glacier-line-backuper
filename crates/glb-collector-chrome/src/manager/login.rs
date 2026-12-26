@@ -23,6 +23,7 @@ impl CollectorManager {
         &self,
         slot: &'a mut Option<LineBrowserSession>,
     ) -> Result<&'a LineBrowserSession> {
+        self.touch_session();
         if let Some(sess) = slot.take() {
             if sess.is_alive().await {
                 return Ok(slot.insert(sess));

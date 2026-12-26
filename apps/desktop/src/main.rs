@@ -17,7 +17,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
-use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tracing::{error, info};
@@ -69,11 +69,22 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while building Glacier Line Backuper desktop application");
 
-    app.run(|_app, event| {
-        if let RunEvent::Exit = event
-            && let Some(accounts) = ACCOUNTS.get()
-        {
-            tauri::async_runtime::block_on(accounts.shutdown_all());
+    app.run(|app, event| match event {
+        RunEvent::Exit => {
+            if let Some(accounts) = ACCOUNTS.get() {
+                tauri::async_runtime::block_on(accounts.shutdown_all());
+            }
+        }
+        // The last window closing is not the end: the app lives on in the tray. Quitting from
+        // the tray menu asks with an exit code and goes through.
+        RunEvent::ExitRequested {
+            code: None, api, ..
+        } => api.prevent_exit(),
+        // A click on the Dock icon while no window is open.
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => focus_main_window(app),
+        _ => {
+            let _ = app;
         }
     });
 }
@@ -81,6 +92,9 @@ fn main() {
 /// How long the backup folder may take to answer before the user is told what is being waited for.
 const FOLDER_ACCESS_GRACE: Duration = Duration::from_millis(1500);
 const WAITING_WINDOW: &str = "waiting";
+const MAIN_WINDOW: &str = "main";
+/// Where the API listens and the token for it: what every new main window is told.
+static BOOTSTRAP: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
 
 /// Start the app once the backup folder can be read.
 ///
@@ -227,35 +241,40 @@ fn start(app: &AppHandle, startup: Startup) -> Result<()> {
         "apiBaseUrl": format!("http://{api_addr}"),
         "token": token,
     });
-    create_main_window(app, &bootstrap)?;
+    let _ = BOOTSTRAP.set(bootstrap);
+    create_main_window(app)?;
     tray::create(app, &accounts)?;
     Ok(())
 }
 
-fn create_main_window(app: &AppHandle, bootstrap: &serde_json::Value) -> tauri::Result<()> {
-    let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+/// Closing the window really closes it: the web view and its processes, more than a hundred
+/// megabytes, are given back while the app goes on backing up from the tray. Opening it again
+/// builds a new one.
+fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
+    let Some(bootstrap) = BOOTSTRAP.get() else {
+        return Ok(());
+    };
+    WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App("index.html".into()))
         .title("Glacier Line Backuper")
         .inner_size(1120.0, 760.0)
         .min_inner_size(860.0, 560.0)
         .initialization_script(format!("window.__GLB_BOOTSTRAP__ = {bootstrap};"))
         .build()?;
-
-    // Closing the window keeps the app running in the tray.
-    let window_for_close = window.clone();
-    window.on_window_event(move |event| {
-        if let WindowEvent::CloseRequested { api, .. } = event {
-            api.prevent_close();
-            let _ = window_for_close.hide();
-        }
-    });
     Ok(())
 }
 
 pub(crate) fn focus_main_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+    match app.get_webview_window(MAIN_WINDOW) {
+        Some(window) => {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        None => {
+            if let Err(err) = create_main_window(app) {
+                error!("Could not open the main window: {err}");
+            }
+        }
     }
 }
 

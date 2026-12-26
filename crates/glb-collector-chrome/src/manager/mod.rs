@@ -100,6 +100,8 @@ pub struct CollectorManager {
     store: Arc<BackupStore>,
     state: RwLock<SharedState>,
     session: AsyncMutex<Option<LineBrowserSession>>,
+    /// When the browser was last asked for. It is closed after sitting unused for a while.
+    session_used_at: std::sync::Mutex<std::time::Instant>,
     /// Held for the whole of a login, sync or refresh, so that they never overlap.
     op_lock: AsyncMutex<()>,
 }
@@ -165,6 +167,7 @@ impl CollectorManager {
             }),
             paths,
             session: AsyncMutex::new(None),
+            session_used_at: std::sync::Mutex::new(std::time::Instant::now()),
             op_lock: AsyncMutex::new(()),
         });
 
@@ -236,8 +239,73 @@ impl CollectorManager {
                 }
                 jitter_percent = random_jitter_percent();
             }
+            self.release_idle_browser().await;
             // Measured after the backup: its own duration must not look like a sleep.
             idle_since = Utc::now();
+        }
+    }
+
+    pub(super) fn touch_session(&self) {
+        *self
+            .session_used_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = std::time::Instant::now();
+    }
+
+    /// Close the background browser once nothing has used it for a while. It takes some
+    /// hundreds of megabytes that are of no use between two backups; the next backup, or
+    /// anything else that needs it, starts it again with the saved login.
+    async fn release_idle_browser(&self) {
+        // A login, sync or refresh is under way: it is in use.
+        let (Ok(_op), Ok(mut slot)) = (self.op_lock.try_lock(), self.session.try_lock()) else {
+            self.touch_session();
+            return;
+        };
+        if slot.is_none() {
+            return;
+        }
+        let (phase, short_interval) = {
+            let st = self.read_state();
+            (
+                st.phase,
+                st.config.schedule_enabled
+                    && st.config.interval_minutes < BROWSER_RELEASE_MIN_INTERVAL_MINUTES,
+            )
+        };
+        let unused = self
+            .session_used_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .elapsed();
+        if !browser_may_be_released(phase, short_interval, unused) {
+            return;
+        }
+        if phase == CollectorPhase::LoggedIn {
+            // The login lives in the browser: without a saved copy of it, closing would mean
+            // scanning a QR code again, so then the browser stays.
+            let saved = match slot.as_ref() {
+                Some(sess) => sess.save_cookies(&self.paths.cookies).await,
+                None => return,
+            };
+            match saved {
+                Ok(count) if count > 0 => {}
+                Ok(_) => {
+                    warn!("No LINE login to save; the idle browser is kept running");
+                    self.touch_session();
+                    return;
+                }
+                Err(err) => {
+                    warn!(
+                        "Could not save the LINE login; the idle browser is kept running: {err:#}"
+                    );
+                    self.touch_session();
+                    return;
+                }
+            }
+        }
+        if let Some(sess) = slot.take() {
+            sess.close().await;
+            info!("Closed the idle background browser; it starts again when it is needed");
         }
     }
 
@@ -528,7 +596,20 @@ impl CollectorManager {
             st.error_message = None;
         }
         // A running sync notices the phase change and releases the session.
-        let sess = self.session.lock().await.take();
+        let sess = {
+            let mut slot = self.session.lock().await;
+            // The idle browser was closed: it is needed once more, to tell LINE.
+            if slot.is_none() && self.paths.cookies.exists() {
+                match tokio::time::timeout(REMOTE_SIGN_OUT_TIMEOUT, self.ensure_session(&mut slot))
+                    .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => warn!("Could not start the browser to sign out: {err:#}"),
+                    Err(_) => warn!("Starting the browser to sign out timed out"),
+                }
+            }
+            slot.take()
+        };
         // Tell LINE first: deleting the local login alone would leave the session valid on
         // LINE's side and this computer listed among the signed-in devices.
         match &sess {
@@ -611,6 +692,28 @@ impl CollectorManager {
             });
             persist(&self.paths.gaps, &st.gaps);
         }
+    }
+}
+
+/// How long the background browser may sit unused before it is closed.
+const BROWSER_IDLE_BEFORE_RELEASE: Duration = Duration::from_secs(180);
+/// With backups closer together than this, starting the browser every time costs more than
+/// keeping it.
+const BROWSER_RELEASE_MIN_INTERVAL_MINUTES: u32 = 10;
+
+fn browser_may_be_released(phase: CollectorPhase, short_interval: bool, unused: Duration) -> bool {
+    if unused < BROWSER_IDLE_BEFORE_RELEASE {
+        return false;
+    }
+    match phase {
+        // Somebody is looking at a QR code or a PIN, or a backup runs.
+        CollectorPhase::Provisioning
+        | CollectorPhase::WaitingForQr
+        | CollectorPhase::WaitingForPin
+        | CollectorPhase::Syncing => false,
+        CollectorPhase::LoggedIn => !short_interval,
+        // Nobody is signed in: the browser has nothing to do.
+        CollectorPhase::Stopped | CollectorPhase::SessionExpired | CollectorPhase::Error => true,
     }
 }
 
@@ -719,6 +822,49 @@ mod tests {
         mgr.set_paused_until(Some(past)).unwrap();
         assert!(mgr.is_backup_due(0, false));
         assert_eq!(mgr.status().config.paused_until, None);
+    }
+
+    #[test]
+    fn the_idle_browser_is_released_only_when_nothing_needs_it() {
+        let long = BROWSER_IDLE_BEFORE_RELEASE + Duration::from_secs(1);
+        let short = Duration::from_secs(30);
+        // Just used: never.
+        assert!(!browser_may_be_released(
+            CollectorPhase::LoggedIn,
+            false,
+            short
+        ));
+        assert!(!browser_may_be_released(
+            CollectorPhase::SessionExpired,
+            false,
+            short
+        ));
+        // Unused for a while: between backups, and whenever nobody is signed in.
+        assert!(browser_may_be_released(
+            CollectorPhase::LoggedIn,
+            false,
+            long
+        ));
+        assert!(browser_may_be_released(
+            CollectorPhase::SessionExpired,
+            false,
+            long
+        ));
+        assert!(browser_may_be_released(CollectorPhase::Stopped, true, long));
+        // Backups in quick succession keep it, and so does anything under way.
+        assert!(!browser_may_be_released(
+            CollectorPhase::LoggedIn,
+            true,
+            long
+        ));
+        for busy in [
+            CollectorPhase::Provisioning,
+            CollectorPhase::WaitingForQr,
+            CollectorPhase::WaitingForPin,
+            CollectorPhase::Syncing,
+        ] {
+            assert!(!browser_may_be_released(busy, false, long));
+        }
     }
 
     #[tokio::test]

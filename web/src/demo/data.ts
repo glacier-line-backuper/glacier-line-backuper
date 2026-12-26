@@ -41,7 +41,7 @@ function photo(seed: number): string {
   const sunX = 120 + ((seed * 97) % 400);
   const ridge = 250 + ((seed * 53) % 60);
   return svgUrl(
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 420">` +
+    `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="420" viewBox="0 0 640 420">` +
       `<defs><linearGradient id="s" x1="0" y1="0" x2="0" y2="1">` +
       `<stop offset="0" stop-color="${top}"/><stop offset="1" stop-color="${mid}"/>` +
       `</linearGradient></defs>` +
@@ -62,7 +62,7 @@ const STICKER_FACES: [string, string][] = [
 function sticker(seed: number): string {
   const [color, mouth] = STICKER_FACES[seed % STICKER_FACES.length];
   return svgUrl(
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">` +
+    `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 200 200">` +
       `<circle cx="100" cy="100" r="82" fill="${color}" stroke="#78350f" stroke-width="6"/>` +
       `<circle cx="72" cy="84" r="9" fill="#78350f"/><circle cx="128" cy="84" r="9" fill="#78350f"/>` +
       `<path d="${mouth}" fill="none" stroke="#78350f" stroke-width="7" stroke-linecap="round"/>` +

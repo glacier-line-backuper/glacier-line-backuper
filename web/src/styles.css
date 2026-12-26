@@ -1371,3 +1371,23 @@ mark.hl {
 .msg-row.self .msg-select-box {
   margin-right: auto;
 }
+
+/* On a phone the chat's tools stay on one line that scrolls sideways, so that they do not
+   take half the screen from the messages. */
+@media (max-width: 768px) {
+  .chat-toolbar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .chat-toolbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .chat-toolbar > * {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+}
