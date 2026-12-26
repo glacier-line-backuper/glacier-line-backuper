@@ -117,6 +117,9 @@ impl CollectorManager {
         store: Arc<BackupStore>,
     ) -> Arc<Self> {
         let _ = fs::create_dir_all(&collector_dir);
+        // Holds the browser profile with the LINE login; other accounts on this computer have no
+        // business reading it.
+        restrict_to_owner(&collector_dir);
         let paths = CollectorPaths::new(&collector_dir, shared_runtime_dir);
         let chat_snapshots: BTreeMap<String, ChatListSnapshot> =
             read_json(&paths.snapshots).unwrap_or_default();
@@ -509,7 +512,8 @@ impl CollectorManager {
         }
     }
 
-    /// Explicit user sign-out: deletes persisted session cookies and closes headless Chrome.
+    /// Explicit user sign-out: deletes persisted session cookies, closes headless Chrome and
+    /// removes its profile.
     pub async fn logout_and_stop(&self) -> Result<()> {
         {
             let mut st = self.write_state();
@@ -526,6 +530,13 @@ impl CollectorManager {
         remove_if_exists(&self.paths.cookies).context("無法刪除已儲存的 LINE 登入資訊")?;
         if let Some(sess) = sess {
             sess.close().await;
+        }
+        // The browser profile holds the rest of the login: the extension's local database with
+        // its encryption keys and cached messages. Signing out must not leave that behind.
+        if self.paths.profile.exists()
+            && let Err(err) = fs::remove_dir_all(&self.paths.profile)
+        {
+            warn!("Could not remove the browser profile after sign-out: {err}");
         }
         Ok(())
     }
@@ -623,6 +634,20 @@ fn persist(path: &Path, value: &impl Serialize) {
     if let Err(err) = write_json(path, value) {
         warn!("Failed to save {}: {err:#}", path.display());
     }
+}
+
+/// Make a directory readable by its owner only. Does nothing on Windows, where the profile
+/// folder is already private to the user.
+fn restrict_to_owner(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)) {
+            warn!("Could not make {} private: {err}", dir.display());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 fn remove_if_exists(path: &Path) -> std::io::Result<()> {

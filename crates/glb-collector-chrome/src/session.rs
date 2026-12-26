@@ -83,6 +83,10 @@ impl LineBrowserSession {
             .to_string_lossy()
             .to_string();
 
+        // The browser is driven through its debugging port, which Chromium opens on the loopback
+        // address only and which refuses web pages (it checks the Origin and Host of a request).
+        // Never add `remote-debugging-address` or `remote-allow-origins` here: either would let
+        // other computers or any web page take over the logged-in LINE session.
         let mut builder = BrowserConfig::builder()
             .chrome_executable(&opts.chrome_executable)
             .user_data_dir(&opts.user_data_dir)
@@ -373,24 +377,34 @@ impl LineBrowserSession {
         Ok(())
     }
 
-    /// Persist all current browser cookies (including session cookies such as LINE's `lct`)
-    /// to `cookie_file` (owner-only `0600` on Unix) so login survives app & OS restarts.
+    /// Persist LINE's own cookies (including session cookies such as `lct`) to `cookie_file`
+    /// (owner-only `0600` on Unix) so login survives app and OS restarts.
+    ///
+    /// Cookies of other sites, which the browser picks up from link previews, are left out:
+    /// they are not needed and are nobody's business to keep. A cookie's expiry time is kept, so
+    /// that a saved copy does not outlive the cookie itself.
     pub async fn save_cookies(&self, cookie_file: &Path) -> Result<usize> {
         let cookies = self.browser.get_cookies().await?;
-        let params: Vec<CookieParam> = cookies
+        let saved: Vec<Value> = cookies
             .into_iter()
+            .filter(|c| is_line_cookie_domain(&c.domain))
             .map(|c| {
+                let expires = c.expires;
                 let mut p = CookieParam::new(c.name, c.value);
                 p.domain = Some(c.domain);
                 p.path = Some(c.path);
                 p.secure = Some(c.secure);
                 p.http_only = Some(c.http_only);
                 p.same_site = c.same_site;
-                p
+                let mut value = serde_json::to_value(&p)?;
+                if expires > 0.0 {
+                    value["expires"] = serde_json::json!(expires);
+                }
+                Ok(value)
             })
-            .collect();
-        let count = params.len();
-        write_private(cookie_file, serde_json::to_string(&params)?.as_bytes())?;
+            .collect::<Result<_>>()?;
+        let count = saved.len();
+        write_private(cookie_file, serde_json::to_string(&saved)?.as_bytes())?;
         Ok(count)
     }
 
@@ -400,7 +414,13 @@ impl LineBrowserSession {
             return Ok(0);
         }
         let raw = fs::read_to_string(cookie_file)?;
-        let params: Vec<CookieParam> = serde_json::from_str(&raw)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+        let params: Vec<CookieParam> = restorable_cookies(serde_json::from_str(&raw)?, now)
+            .into_iter()
+            .map(serde_json::from_value)
+            .collect::<Result<_, _>>()?;
         let count = params.len();
         if count > 0 {
             self.browser.set_cookies(params).await?;
@@ -455,6 +475,35 @@ fn spawn_handler(mut handler: Handler) -> JoinHandle<()> {
             }
         }
     })
+}
+
+/// Sites whose cookies make up the LINE login.
+const LINE_COOKIE_DOMAINS: [&str; 4] =
+    ["line.me", "line-apps.com", "line.naver.jp", "linecorp.com"];
+
+fn is_line_cookie_domain(domain: &str) -> bool {
+    let domain = domain.trim_start_matches('.').to_ascii_lowercase();
+    LINE_COOKIE_DOMAINS.iter().any(|line| {
+        domain == *line
+            || domain
+                .strip_suffix(line)
+                .is_some_and(|rest| rest.ends_with('.'))
+    })
+}
+
+/// The saved cookies worth restoring: LINE's own (files written by older versions also hold
+/// those of other sites) that have not expired at `now` (seconds since the Unix epoch).
+fn restorable_cookies(saved: Vec<Value>, now: f64) -> Vec<Value> {
+    saved
+        .into_iter()
+        .filter(|cookie| {
+            let is_line = cookie["domain"].as_str().is_some_and(is_line_cookie_domain);
+            let is_expired = cookie["expires"]
+                .as_f64()
+                .is_some_and(|at| at > 0.0 && at <= now);
+            is_line && !is_expired
+        })
+        .collect()
 }
 
 /// Write a file that only the current user may read, from the very first byte.
@@ -599,6 +648,43 @@ mod tests {
         assert!(lock.symlink_metadata().is_err(), "stale lock remains");
         bystander.kill().unwrap();
         bystander.wait().unwrap();
+    }
+
+    #[test]
+    fn only_unexpired_line_cookies_are_restored() {
+        for domain in [
+            "line-chrome-gw.line-apps.com",
+            ".line.me",
+            "access.line.me",
+            "LINE.me",
+        ] {
+            assert!(is_line_cookie_domain(domain), "{domain}");
+        }
+        for domain in [
+            ".example.com",
+            "notline.me",
+            "line.me.evil.example",
+            "evilline-apps.com",
+            "",
+        ] {
+            assert!(!is_line_cookie_domain(domain), "{domain}");
+        }
+
+        let saved = serde_json::json!([
+            { "name": "lct", "value": "a", "domain": "line-chrome-gw.line-apps.com" },
+            { "name": "tracker", "value": "b", "domain": ".example.com" },
+            { "name": "old", "value": "c", "domain": ".line.me", "expires": 1000.0 },
+            { "name": "fresh", "value": "d", "domain": ".line.me", "expires": 3000.0 },
+        ]);
+        let kept = restorable_cookies(serde_json::from_value(saved).unwrap(), 2000.0);
+        let names: Vec<_> = kept.iter().map(|c| c["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["lct", "fresh"]);
+        // What is kept still reads back as cookies the browser accepts.
+        let params: Vec<CookieParam> = kept
+            .into_iter()
+            .map(|c| serde_json::from_value(c).unwrap())
+            .collect();
+        assert_eq!(params.len(), 2);
     }
 
     #[test]
