@@ -4,7 +4,9 @@ set -euo pipefail
 # Package Glacier Line Backuper into a standard macOS .app bundle (`Glacier Line Backuper.app`)
 # with Info.plist (`app.glacier.linebackuper`), .icns icon, and ad-hoc code signature.
 
+# Usage: ./scripts/bundle-macos-app.sh [debug|release] [--install]
 PROFILE="${1:-debug}"
+INSTALL_FLAG="${2:-}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
@@ -74,3 +76,11 @@ PLIST
 
 codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
 echo "Packaged macOS app bundle: $APP_DIR"
+
+if [[ "$INSTALL_FLAG" == "--install" ]]; then
+  DEST="/Applications/$APP_NAME.app"
+  rm -rf "$DEST"
+  cp -R "$APP_DIR" "$DEST"
+  codesign --force --deep --sign - "$DEST" >/dev/null 2>&1 || true
+  echo "Installed to macOS Applications: $DEST"
+fi

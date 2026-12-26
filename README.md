@@ -1,4 +1,4 @@
-# Glacier LINE Backuper（GLB）
+# Glacier Line Backuper（GLB）
 
 開源、免費、100% 本機優先的 **LINE 聊天記錄與原始媒體持續備份系統**（Rust 核心 + Tauri v2 桌面外殼 + 雙版本共享 React 網頁介面）。
 

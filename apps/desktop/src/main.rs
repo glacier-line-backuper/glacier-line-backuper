@@ -22,7 +22,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tracing::{error, info};
 
 /// Needed by the exit handler, which runs outside of `setup`.
-static ACCOUNTS: OnceLock<Arc<AccountManager>> = OnceLock::new();
+pub(crate) static ACCOUNTS: OnceLock<Arc<AccountManager>> = OnceLock::new();
 
 fn main() {
     let log_buffer = RingLogBuffer::new();

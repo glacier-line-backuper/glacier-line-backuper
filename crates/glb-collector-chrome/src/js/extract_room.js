@@ -2,6 +2,7 @@ async (S, fallbackTitle, mediaBudget, rawOpts) => {
     const opts = Object.assign(
         {
             saveStickers: true,
+            downloadThumbnails: true,
             downloadImages: true,
             downloadVideos: true,
             downloadStickers: true,
@@ -277,7 +278,7 @@ async (S, fallbackTitle, mediaBudget, rawOpts) => {
                         ? `${baseMeta.server_id}_${k}`
                         : baseMeta.server_id);
                 let dataUrl = null;
-                if (opts.downloadImages && i >= imgStartIdx && imgBudget > 0) {
+                if (opts.downloadThumbnails && i >= imgStartIdx && imgBudget > 0) {
                     dataUrl = await imgToDataUrl(img);
                     if (dataUrl) imgBudget--;
                 }
@@ -349,15 +350,15 @@ async (S, fallbackTitle, mediaBudget, rawOpts) => {
         const videoWrap = el.querySelector(S.video_wrap);
         if (videoWrap) {
             let dataUrl = null;
-            if (opts.downloadVideos && i >= imgStartIdx && imgBudget > 0) {
+            if ((opts.downloadVideos || opts.downloadThumbnails) && i >= imgStartIdx && imgBudget > 0) {
                 const vidEl = videoWrap.querySelector('video');
                 const thumbImg = videoWrap.querySelector('img');
-                if (vidEl && vidEl.src && vidEl.src.startsWith('blob:')) {
+                if (opts.downloadVideos && vidEl && vidEl.src && vidEl.src.startsWith('blob:')) {
                     try {
                         dataUrl = await fetchBlobWithTimeout(vidEl.src, 25 * 1024 * 1024);
                     } catch (_) {}
                 }
-                if (!dataUrl && thumbImg) {
+                if (!dataUrl && opts.downloadThumbnails && thumbImg) {
                     dataUrl = await imgToDataUrl(thumbImg);
                 }
                 if (dataUrl) imgBudget--;

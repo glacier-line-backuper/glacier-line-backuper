@@ -343,6 +343,8 @@ pub struct CollectorConfig {
     #[serde(default = "default_true")]
     pub auto_download_media: bool,
     #[serde(default = "default_true")]
+    pub auto_download_thumbnails: bool,
+    #[serde(default = "default_true")]
     pub auto_download_images: bool,
     #[serde(default = "default_true")]
     pub auto_download_videos: bool,
@@ -368,6 +370,7 @@ impl Default for CollectorConfig {
             self_display_name: None,
             save_stickers: true,
             auto_download_media: true,
+            auto_download_thumbnails: true,
             auto_download_images: true,
             auto_download_videos: true,
             auto_download_files: true,

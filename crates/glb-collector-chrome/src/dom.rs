@@ -20,6 +20,7 @@ const MEDIA_BUDGET: u32 = 40;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RoomMediaOpts {
     pub save_stickers: bool,
+    pub download_thumbnails: bool,
     pub download_images: bool,
     pub download_videos: bool,
     pub download_files: bool,
@@ -31,6 +32,7 @@ impl RoomMediaOpts {
     pub(crate) fn all(enabled: bool) -> Self {
         Self {
             save_stickers: true,
+            download_thumbnails: enabled,
             download_images: enabled,
             download_videos: enabled,
             download_files: enabled,
@@ -39,7 +41,8 @@ impl RoomMediaOpts {
     }
 
     pub(crate) fn any_media_enabled(self) -> bool {
-        self.download_images
+        self.download_thumbnails
+            || self.download_images
             || self.download_videos
             || self.download_files
             || (self.save_stickers && self.download_stickers)

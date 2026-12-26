@@ -66,6 +66,7 @@ impl Drop for SyncPhaseGuard<'_> {
 fn room_media_opts(cfg: &CollectorConfig) -> RoomMediaOpts {
     RoomMediaOpts {
         save_stickers: cfg.save_stickers,
+        download_thumbnails: cfg.auto_download_media && cfg.auto_download_thumbnails,
         download_images: cfg.auto_download_media && cfg.auto_download_images,
         download_videos: cfg.auto_download_media && cfg.auto_download_videos,
         download_files: cfg.auto_download_media && cfg.auto_download_files,
@@ -701,8 +702,8 @@ impl CollectorManager {
                 continue;
             }
 
-            // Try full-resolution original download for images & videos with an authoritative ID:
-            let wants_original = matches!(target.msg_type, MessageType::Image | MessageType::Video);
+            // Try full-resolution original download when the original category is enabled:
+            let wants_original = wants_original_download(target.msg_type, opts);
             if wants_original
                 && let Some(server_id) = target.id.strip_prefix("line_")
                 && attempted_server_ids.insert(server_id.to_string())
@@ -746,12 +747,11 @@ impl CollectorManager {
         }
 
         // Also attempt original downloads for any newly appended or recent Image/Video messages
-        // that did not even yield a DOM thumbnail `data_url` (e.g. unrendered video poster):
+        // that did not yield a DOM thumbnail `data_url` (e.g. `download_thumbnails=false` or unrendered poster):
         for target in outcome.appended.iter().map(|(_, m)| m).chain(recent.iter()) {
             if taken.contains(&target.seq)
                 || target.media.is_some()
-                || !matches!(target.msg_type, MessageType::Image | MessageType::Video)
-                || !wants_category(target.msg_type, opts)
+                || !wants_original_download(target.msg_type, opts)
             {
                 continue;
             }
@@ -855,11 +855,19 @@ async fn pause_between(min_ms: u64, max_ms: u64) {
     sleep(Duration::from_millis(min_ms + spread)).await;
 }
 
-fn wants_category(msg_type: MessageType, opts: RoomMediaOpts) -> bool {
+fn wants_original_download(msg_type: MessageType, opts: RoomMediaOpts) -> bool {
     match msg_type {
         MessageType::Image | MessageType::Gif => opts.download_images,
-        MessageType::Video | MessageType::Audio => opts.download_videos,
-        MessageType::File => opts.download_files,
+        MessageType::Video => opts.download_videos,
+        _ => false,
+    }
+}
+
+fn wants_category(msg_type: MessageType, opts: RoomMediaOpts) -> bool {
+    match msg_type {
+        MessageType::Image | MessageType::Gif => opts.download_images || opts.download_thumbnails,
+        MessageType::Video => opts.download_videos || opts.download_thumbnails,
+        MessageType::Audio | MessageType::File => opts.download_files,
         MessageType::Sticker => opts.save_stickers && opts.download_stickers,
         _ => false,
     }

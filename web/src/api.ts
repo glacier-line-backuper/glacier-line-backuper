@@ -176,6 +176,7 @@ export interface CollectorConfig {
   self_display_name: string | null;
   save_stickers?: boolean;
   auto_download_media: boolean;
+  auto_download_thumbnails?: boolean;
   auto_download_images?: boolean;
   auto_download_videos?: boolean;
   auto_download_files?: boolean;
@@ -551,6 +552,10 @@ export const api = {
     ),
   checkAppUpdate: () =>
     apiFetch<AppUpdateCheckResult>('/api/system/update-check', {
+      method: 'POST',
+    }),
+  installAppUpdate: () =>
+    apiFetch<{ installed: boolean }>('/api/system/update-install', {
       method: 'POST',
     }),
   pauseCollector: (mode: '1h' | 'tomorrow' | 'indefinite' | 'resume') =>

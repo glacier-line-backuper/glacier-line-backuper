@@ -1,4 +1,4 @@
-name: Release Desktop Installers
+name: Release Desktop Installers & Auto-Updater
 
 on:
   push:
@@ -33,7 +33,7 @@ jobs:
           cache: "npm"
           cache-dependency-path: web/package-lock.json
 
-      - name: Build React frontend
+      - name: Build shared React frontend
         working-directory: web
         run: |
           npm ci
@@ -47,11 +47,26 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2
 
-      - name: Build and bundle Glacier for LINE (Tauri v2)
+      - name: Enable signed updater artifacts when TAURI_SIGNING_PRIVATE_KEY is present
+        id: updater_cfg
+        shell: bash
+        env:
+          HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if [[ "$HAS_KEY" == "true" ]]; then
+            echo 'extra_args=--config {"bundle":{"createUpdaterArtifacts":true}}' >> "$GITHUB_OUTPUT"
+          else
+            echo 'extra_args=' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and bundle Glacier Line Backuper (Tauri v2 + latest.json)
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # macOS Developer ID signing & Apple notarization (configure in GitHub Secrets when ready)
+          # Tauri v2 Ed25519 in-app updater signing key (`npx @tauri-apps/cli signer generate -w ~/.tauri/glb.key`)
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Optional macOS Developer ID signing & Apple notarization
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -61,8 +76,9 @@ jobs:
         with:
           projectPath: apps/desktop
           tagName: ${{ github.ref_name }}
-          releaseName: "Glacier for LINE ${{ github.ref_name }}"
-          releaseBody: "Glacier for LINE Desktop installers (macOS Universal DMG & Windows installer)."
-          releaseDraft: true
-          prerelease: true
-          args: ${{ matrix.args }}
+          releaseName: "Glacier Line Backuper ${{ github.ref_name }}"
+          releaseBody: "Glacier Line Backuper Desktop installers (macOS Universal .dmg & Windows x64 .exe / .msi) and signed auto-update manifest (`latest.json`)."
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: true
+          args: ${{ matrix.args }} ${{ steps.updater_cfg.outputs.extra_args }}

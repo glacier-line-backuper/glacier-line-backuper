@@ -54,6 +54,9 @@ pub trait HostControls: Send + Sync {
     fn save_to_downloads(&self, filename: &str, content: &mut dyn Read) -> Result<PathBuf>;
     fn pick_folder(&self) -> Result<Option<PathBuf>>;
     fn check_app_update(&self) -> Result<AppUpdateCheckResult>;
+    fn install_app_update(&self) -> Result<bool> {
+        Ok(false)
+    }
     fn set_persisted_backup_dir(&self, path: &Path) -> Result<()>;
     fn recent_logs(&self) -> Vec<String>;
     fn open_external_url(&self, url: &str) -> Result<()> {
@@ -229,6 +232,7 @@ fn protected_routes(state: &AppState) -> Router<AppState> {
         .route("/system/pick-folder", post(system::pick_folder))
         .route("/system/open-url", post(system::open_url))
         .route("/system/update-check", post(system::check_update))
+        .route("/system/update-install", post(system::install_update))
         .route("/system/backup-dir", post(system::set_backup_dir))
         .route(
             "/system/autostart",

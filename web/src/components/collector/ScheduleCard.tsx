@@ -16,6 +16,7 @@ export function ScheduleCard({
   const { t } = useApp();
   const cfg = collector.config;
   const saveStickers = cfg.save_stickers ?? true;
+  const dlThumbs = cfg.auto_download_thumbnails ?? true;
   const dlImages = cfg.auto_download_images ?? true;
   const dlVideos = cfg.auto_download_videos ?? true;
   const dlFiles = cfg.auto_download_files ?? true;
@@ -133,10 +134,18 @@ export function ScheduleCard({
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
               <input
                 type="checkbox"
+                checked={dlThumbs}
+                onChange={(e) => void updateConfig({ auto_download_thumbnails: e.target.checked })}
+              />
+              <span>{t.catThumbnail}</span>
+            </label>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
                 checked={dlImages}
                 onChange={(e) => void updateConfig({ auto_download_images: e.target.checked })}
               />
-              <span>{t.catImage}</span>
+              <span>{t.catImageOrig}</span>
             </label>
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
               <input
@@ -144,7 +153,7 @@ export function ScheduleCard({
                 checked={dlVideos}
                 onChange={(e) => void updateConfig({ auto_download_videos: e.target.checked })}
               />
-              <span>{t.catVideo}</span>
+              <span>{t.catVideoOrig}</span>
             </label>
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
               <input

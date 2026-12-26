@@ -1,6 +1,12 @@
-import { FolderArchive, RefreshCw, ShieldCheck } from 'lucide-react';
+import { Download, FolderArchive, RefreshCw, ShieldCheck } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { api, AutostartStatus, IntegrityReport, RulePackMeta } from '../../api';
+import {
+  api,
+  AppUpdateCheckResult,
+  AutostartStatus,
+  IntegrityReport,
+  RulePackMeta,
+} from '../../api';
 import { useApp } from '../../AppContext';
 import { saveText } from '../../lib/download';
 
@@ -43,6 +49,8 @@ export function AutostartCard() {
 export function UpdaterCard() {
   const { t, run } = useApp();
   const [checking, setChecking] = useState(false);
+  const [installing, setInstalling] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
   const [result, setResult] = useState<string | null>(null);
 
   const check = async () => {
@@ -50,6 +58,7 @@ export function UpdaterCard() {
     setResult(null);
     await run(async () => {
       const res = await api.checkAppUpdate();
+      setUpdateInfo(res);
       if (!res.configured) {
         setResult(t.updaterNotConfigured);
       } else if (res.update_available) {
@@ -61,6 +70,15 @@ export function UpdaterCard() {
     setChecking(false);
   };
 
+  const install = async () => {
+    setInstalling(true);
+    setResult(t.updaterInstallingMsg);
+    await run(async () => {
+      await api.installAppUpdate();
+    });
+    setInstalling(false);
+  };
+
   return (
     <div className="card" style={{ marginBottom: 16 }}>
       <h3 style={{ marginTop: 0, marginBottom: 6 }}>{t.updaterTitle}</h3>
@@ -68,18 +86,45 @@ export function UpdaterCard() {
         <button
           type="button"
           className="btn"
-          disabled={checking}
+          disabled={checking || installing}
           onClick={() => void check()}
         >
           <RefreshCw size={14} />
           {t.updaterCheckBtn}
         </button>
+        {updateInfo?.update_available && (
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={installing}
+            onClick={() => void install()}
+          >
+            <Download size={14} />
+            {t.updaterInstallBtn}
+          </button>
+        )}
         {result && (
           <span style={{ fontSize: 13, color: 'var(--text-muted)' }}>
             {result}
           </span>
         )}
       </div>
+      {updateInfo?.update_available && updateInfo.release_notes && (
+        <pre
+          style={{
+            marginTop: 10,
+            marginBottom: 0,
+            padding: '10px 12px',
+            borderRadius: 8,
+            background: 'var(--bg-hover)',
+            fontSize: 12,
+            whiteSpace: 'pre-wrap',
+            color: 'var(--text-muted)',
+          }}
+        >
+          {updateInfo.release_notes}
+        </pre>
+      )}
     </div>
   );
 }

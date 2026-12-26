@@ -95,6 +95,35 @@ impl HostControls for DesktopHostControls {
         }
     }
 
+    fn install_app_update(&self) -> Result<bool> {
+        let updater = self
+            .app
+            .updater()
+            .context("尚未設定自動更新公鑰與端點（tauri.conf.json plugins.updater）")?;
+        let installed = tauri::async_runtime::block_on(async {
+            let Some(update) = updater.check().await.context("檢查遠端更新版本失敗")?
+            else {
+                return Ok::<bool, anyhow::Error>(false);
+            };
+            update
+                .download_and_install(|_, _| {}, || {})
+                .await
+                .context("下載或驗證更新簽章失敗")?;
+            Ok(true)
+        })?;
+        if installed {
+            let app = self.app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                if let Some(accounts) = crate::ACCOUNTS.get() {
+                    accounts.shutdown_all().await;
+                }
+                app.restart();
+            });
+        }
+        Ok(installed)
+    }
+
     fn set_persisted_backup_dir(&self, path: &Path) -> Result<()> {
         let settings = AppSettings {
             backup_dir: Some(path.display().to_string()),

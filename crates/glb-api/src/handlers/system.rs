@@ -180,6 +180,22 @@ pub(crate) async fn check_update(
     Ok(Json(result.unwrap_or_default()))
 }
 
+#[derive(Serialize)]
+pub(crate) struct InstallUpdateResponse {
+    installed: bool,
+}
+
+pub(crate) async fn install_update(
+    State(state): State<AppState>,
+) -> Result<Json<InstallUpdateResponse>, ApiError> {
+    let installed = state
+        .with_host(|host| host.install_app_update())
+        .await
+        .map_err(ApiError::into_bad_request)?
+        .unwrap_or(false);
+    Ok(Json(InstallUpdateResponse { installed }))
+}
+
 #[derive(Deserialize)]
 pub(crate) struct SetBackupDirRequest {
     backup_dir: String,
