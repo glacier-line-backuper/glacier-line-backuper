@@ -46,6 +46,8 @@ interface ChatsPageProps {
   /** Changes when a backup has finished. */
   refreshKey: string | null;
   selfNames: SelfNames;
+  /** Called after the open chat was moved to the trash. */
+  onChatDeleted: () => Promise<void>;
 }
 
 export function ChatsPage({
@@ -60,6 +62,7 @@ export function ChatsPage({
   onOpenImport,
   refreshKey,
   selfNames,
+  onChatDeleted,
 }: ChatsPageProps) {
   const { t, run, load, openChat } = useApp();
   const [conversation, setConversation] = useState<Conversation | null>(null);
@@ -278,6 +281,26 @@ export function ChatsPage({
       if (failures.length > 0) throw new Error(failures.join('\n'));
     });
 
+  const deleteChat = (stopBackup: boolean) =>
+    run(async () => {
+      if (!conversation) return;
+      await api.deleteChat(conversation.info.chat_id, stopBackup);
+      await onChatDeleted();
+    });
+
+  /** To the trash at once: it can be brought back from there, so no question is asked. */
+  const deleteMessage = (messageId: string) =>
+    run(async () => {
+      if (!conversation) return;
+      const chatId = conversation.info.chat_id;
+      await api.deleteMessages(chatId, [messageId]);
+      setConversation((prev) =>
+        prev?.info.chat_id === chatId
+          ? { ...prev, messages: prev.messages.filter((m) => m.id !== messageId) }
+          : prev
+      );
+    });
+
   const latestGap = gaps.at(-1);
   const chatHistoryGaps = conversation
     ? historyGaps.filter((g) => g.chat_id === conversation.info.chat_id)
@@ -303,6 +326,7 @@ export function ChatsPage({
               cabinetOpen={showCabinet}
               onToggleCabinet={() => setShowCabinet((open) => !open)}
               onAttach={() => pickAttachments()}
+              onDelete={deleteChat}
               onMobileBack={() => setMobilePane('list')}
               onJumpToSeq={(seq) => {
                 setLocalHighlightSeq(seq);
@@ -385,6 +409,7 @@ export function ChatsPage({
                   selfName={selfNames.selfFor(conversation.info.chat_id)}
                   avatarIds={avatarIdSet}
                   onAttach={pickAttachments}
+                  onDelete={deleteMessage}
                   onJumpToReply={handleJumpToReply}
                 />
                 {conversation.hasNewer && (

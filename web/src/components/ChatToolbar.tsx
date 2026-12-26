@@ -1,8 +1,9 @@
-import { Archive, Download, PanelRight, Paperclip, UserCheck } from 'lucide-react';
-import { useMemo } from 'react';
+import { Archive, Download, PanelRight, Paperclip, Trash2, UserCheck } from 'lucide-react';
+import { useMemo, useState } from 'react';
 import { api, ChatInfo, MessageRecord } from '../api';
 import { useApp } from '../AppContext';
 import { SelfNames } from '../hooks/useSelfNames';
+import { ConfirmDialog } from './ConfirmDialog';
 import { DataExportMenu } from './DataExportMenu';
 import { saveChatZip, saveText } from '../lib/download';
 
@@ -15,6 +16,8 @@ interface ChatToolbarProps {
   onAttach: () => void;
   onJumpToSeq: (seq: number) => void;
   onMobileBack?: () => void;
+  /** Move the chat to the trash; `stopBackup` also takes it out of the automatic backup. */
+  onDelete: (stopBackup: boolean) => void;
 }
 
 export function ChatToolbar({
@@ -26,8 +29,11 @@ export function ChatToolbar({
   onAttach,
   onJumpToSeq,
   onMobileBack,
+  onDelete,
 }: ChatToolbarProps) {
   const { t, download } = useApp();
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [stopBackup, setStopBackup] = useState(true);
   const selfName = selfNames.selfFor(info.chat_id);
   const selfSender = selfName || undefined;
 
@@ -132,7 +138,37 @@ export function ChatToolbar({
           <PanelRight size={14} />
           {t.cabinetBtn}
         </button>
+        <button
+          type="button"
+          className="btn btn-danger"
+          title={t.deleteChat}
+          aria-label={t.deleteChat}
+          onClick={() => setConfirmingDelete(true)}
+        >
+          <Trash2 size={14} />
+        </button>
       </div>
+      {confirmingDelete && (
+        <ConfirmDialog
+          title={t.deleteChatTitle.replace('{title}', info.title)}
+          confirmLabel={t.deleteChatConfirm}
+          onCancel={() => setConfirmingDelete(false)}
+          onConfirm={() => {
+            setConfirmingDelete(false);
+            onDelete(stopBackup);
+          }}
+        >
+          {t.deleteChatBody.replace('{days}', '30')}
+          <label>
+            <input
+              type="checkbox"
+              checked={stopBackup}
+              onChange={(e) => setStopBackup(e.target.checked)}
+            />
+            <span>{t.deleteChatStopBackup}</span>
+          </label>
+        </ConfirmDialog>
+      )}
     </div>
   );
 }

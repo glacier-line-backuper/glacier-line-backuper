@@ -1,4 +1,4 @@
-import { FileText } from 'lucide-react';
+import { FileText, Trash2 } from 'lucide-react';
 import { memo, ReactNode, useState } from 'react';
 import { buildAvatarUrl, buildMediaUrl, MediaAttachment, MessageRecord } from '../api';
 import { useApp } from '../AppContext';
@@ -21,6 +21,7 @@ interface MessageListProps {
   selfName: string;
   avatarIds: ReadonlySet<string>;
   onAttach: (messageId: string) => void;
+  onDelete: (messageId: string) => void;
   onJumpToReply: (target: ReplyJumpTarget) => void;
 }
 
@@ -30,6 +31,7 @@ export const MessageList = memo(function MessageList({
   selfName,
   avatarIds,
   onAttach,
+  onDelete,
   onJumpToReply,
 }: MessageListProps) {
   const self = selfName.trim();
@@ -76,6 +78,7 @@ export const MessageList = memo(function MessageList({
           isGrouped={isGrouped}
           isHighlighted={m.seq === highlightSeq}
           onAttach={onAttach}
+          onDelete={onDelete}
           onJumpToReply={onJumpToReply}
         />
       )
@@ -162,6 +165,7 @@ interface MessageRowProps {
   isGrouped: boolean;
   isHighlighted: boolean;
   onAttach: (messageId: string) => void;
+  onDelete: (messageId: string) => void;
   onJumpToReply: (target: ReplyJumpTarget) => void;
 }
 
@@ -173,6 +177,7 @@ function MessageRow({
   isGrouped,
   isHighlighted,
   onAttach,
+  onDelete,
   onJumpToReply,
 }: MessageRowProps) {
   const { t } = useApp();
@@ -239,6 +244,15 @@ function MessageRow({
             <div>{formatTimeOnly(m.timestamp)}</div>
             <div style={{ opacity: 0.65 }}>#{m.seq}</div>
           </div>
+          <button
+            type="button"
+            className="msg-delete-btn"
+            title={t.deleteMessage}
+            aria-label={t.deleteMessage}
+            onClick={() => onDelete(m.id)}
+          >
+            <Trash2 size={13} />
+          </button>
         </div>
         {m.unsent && <div className="unsent-pill">{t.unsentBadge}</div>}
       </div>

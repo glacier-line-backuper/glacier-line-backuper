@@ -79,6 +79,30 @@ export interface ChatInfo {
   previous_titles?: string[];
 }
 
+export interface TrashedChat {
+  trash_id: string;
+  chat_id: string;
+  title: string;
+  is_group: boolean;
+  message_count: number;
+  deleted_at: string;
+  purge_at?: string | null;
+}
+
+export interface TrashedMessage {
+  chat_id: string;
+  chat_title: string;
+  message: MessageRecord;
+  deleted_at: string;
+  purge_at: string;
+}
+
+export interface TrashListing {
+  retention_days: number;
+  chats: TrashedChat[];
+  messages: TrashedMessage[];
+}
+
 export interface ChatSummary {
   chat_id: string;
   title: string;
@@ -455,6 +479,35 @@ export const api = {
       `/api/chats/${encodeURIComponent(chatId)}/messages${qs ? `?${qs}` : ''}`
     );
   },
+  deleteChat: (chatId: string, stopBackup: boolean) =>
+    apiFetch<TrashedChat>(`/api/chats/${encodeURIComponent(chatId)}`, {
+      method: 'DELETE',
+      body: JSON.stringify({ stop_backup: stopBackup }),
+    }),
+  deleteMessages: (chatId: string, ids: string[]) =>
+    apiFetch<{ messages: number }>(`/api/chats/${encodeURIComponent(chatId)}/messages/delete`, {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+  listTrash: () => apiFetch<TrashListing>('/api/trash'),
+  emptyTrash: () => apiFetch<unknown>('/api/trash', { method: 'DELETE' }),
+  restoreTrashedChat: (trashId: string) =>
+    apiFetch<{ chat_id: string }>(`/api/trash/chats/${encodeURIComponent(trashId)}/restore`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  purgeTrashedChat: (trashId: string) =>
+    apiFetch<unknown>(`/api/trash/chats/${encodeURIComponent(trashId)}`, { method: 'DELETE' }),
+  restoreTrashedMessages: (chatId: string, ids: string[]) =>
+    apiFetch<unknown>(`/api/trash/messages/${encodeURIComponent(chatId)}/restore`, {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+  purgeTrashedMessages: (chatId: string, ids: string[]) =>
+    apiFetch<unknown>(`/api/trash/messages/${encodeURIComponent(chatId)}/purge`, {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
   importTxt: (content: string, filename?: string, chatTitle?: string) =>
     apiFetch<ImportResult>('/api/import/txt', {
       method: 'POST',

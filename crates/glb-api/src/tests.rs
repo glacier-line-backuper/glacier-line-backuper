@@ -645,3 +645,69 @@ async fn repeated_wrong_vault_passwords_are_throttled() {
     let resp = app.post("/api/encryption/unlock", right).await;
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
 }
+
+#[tokio::test]
+async fn deleting_goes_through_the_trash_and_can_stop_the_backup_of_a_chat() {
+    let app = TestApp::new(Some(TOKEN), None);
+    let token = [("X-GLB-Token", TOKEN)];
+    let chat_id = app
+        .import("2026.12.24 星期四\n10:30 王小明 留著\n10:31 小華 要刪掉的\n")
+        .await;
+    let messages_uri = format!("/api/chats/{chat_id}/messages");
+    let page: Vec<MessageRecord> = parse(app.get(&messages_uri).await).await;
+    let doomed = page[1].id.clone();
+
+    // One message: to the trash, back, and then away for good.
+    let delete_uri = format!("/api/chats/{chat_id}/messages/delete");
+    let resp = app.post(&delete_uri, json!({ "ids": [doomed] })).await;
+    assert_eq!(parse::<Value>(resp).await["messages"], 1);
+    let page: Vec<MessageRecord> = parse(app.get(&messages_uri).await).await;
+    assert_eq!(page.len(), 1);
+    let trash: Value = parse(app.get("/api/trash").await).await;
+    assert_eq!(trash["retention_days"], 30);
+    assert_eq!(trash["messages"][0]["message"]["text"], "要刪掉的");
+    assert_eq!(trash["messages"][0]["chat_title"], "專案群組");
+
+    let restore_uri = format!("/api/trash/messages/{chat_id}/restore");
+    app.post(&restore_uri, json!({ "ids": [doomed] })).await;
+    let page: Vec<MessageRecord> = parse(app.get(&messages_uri).await).await;
+    assert_eq!(page.len(), 2);
+
+    app.post(&delete_uri, json!({ "ids": [doomed] })).await;
+    let purge_uri = format!("/api/trash/messages/{chat_id}/purge");
+    let resp = app.post(&purge_uri, json!({ "ids": [doomed] })).await;
+    assert_eq!(parse::<Value>(resp).await["messages"], 1);
+    let trash: Value = parse(app.get("/api/trash").await).await;
+    assert_eq!(trash["messages"].as_array().unwrap().len(), 0);
+
+    // The whole chat, also taking it out of the automatic backup.
+    let chat_uri = format!("/api/chats/{chat_id}");
+    let body = Some(json!({ "stop_backup": true }));
+    let resp = app.send("DELETE", &chat_uri, &token, body).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let trashed: Value = parse(resp).await;
+    assert_eq!(trashed["message_count"], 1);
+    assert_eq!(
+        app.collector.status().config.excluded_chat_titles,
+        ["專案群組"]
+    );
+    let chats: Vec<Value> = parse(app.get("/api/chats").await).await;
+    assert!(chats.is_empty());
+
+    let trash_id = trashed["trash_id"].as_str().unwrap();
+    let restore = format!("/api/trash/chats/{trash_id}/restore");
+    let restored: Value = parse(app.post(&restore, json!({})).await).await;
+    assert_eq!(restored["chat_id"], chat_id.as_str());
+    let chats: Vec<Value> = parse(app.get("/api/chats").await).await;
+    assert_eq!(chats.len(), 1);
+
+    // Without a body the chat is deleted and the backup settings stay as they are.
+    let resp = app.send("DELETE", &chat_uri, &token, None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = app.send("DELETE", "/api/trash", &token, None).await;
+    assert_eq!(parse::<Value>(resp).await["chats"], 1);
+    let trash: Value = parse(app.get("/api/trash").await).await;
+    assert_eq!(trash["chats"].as_array().unwrap().len(), 0);
+    let resp = app.send("DELETE", &chat_uri, &token, None).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}

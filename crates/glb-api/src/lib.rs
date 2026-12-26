@@ -21,7 +21,7 @@ use axum::{Router, middleware};
 use glb_collector_chrome::CollectorManager;
 use glb_store::BackupStore;
 use handlers::{
-    accounts as account_handlers, chats, collector, encryption, mcp, media, public, system,
+    accounts as account_handlers, chats, collector, encryption, mcp, media, public, system, trash,
 };
 use serde::Serialize;
 use std::io::Read;
@@ -258,7 +258,25 @@ fn protected_routes(state: &AppState) -> Router<AppState> {
             get(system::get_autostart).post(system::set_autostart),
         )
         .route("/chats", get(chats::list))
-        .route("/chats/{chat_id}", get(chats::get))
+        .route(
+            "/chats/{chat_id}",
+            get(chats::get).delete(trash::delete_chat),
+        )
+        .route(
+            "/chats/{chat_id}/messages/delete",
+            post(trash::delete_messages),
+        )
+        .route("/trash", get(trash::list).delete(trash::empty))
+        .route("/trash/chats/{trash_id}", delete(trash::purge_chat))
+        .route("/trash/chats/{trash_id}/restore", post(trash::restore_chat))
+        .route(
+            "/trash/messages/{chat_id}/restore",
+            post(trash::restore_messages),
+        )
+        .route(
+            "/trash/messages/{chat_id}/purge",
+            post(trash::purge_messages),
+        )
         .route("/chats/{chat_id}/messages", get(chats::messages))
         .route("/chats/{chat_id}/links", get(chats::links))
         .route("/chats/{chat_id}/export/html", get(chats::export_html))

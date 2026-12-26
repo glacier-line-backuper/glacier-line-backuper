@@ -31,6 +31,7 @@ import { MediaPage } from './pages/MediaPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { SearchPage } from './pages/SearchPage';
 import { SettingsPage, ThemeMode } from './pages/SettingsPage';
+import { TrashPage } from './pages/TrashPage';
 
 const INFO_BANNER_MS = 4500;
 
@@ -297,8 +298,13 @@ export function App() {
               onOpenImport={() => setTab('import')}
               refreshKey={refreshKey}
               selfNames={selfNames}
+              onChatDeleted={async () => {
+                setChatTarget(null);
+                await refreshCoreData();
+              }}
             />
           )}
+          {tab === 'trash' && <TrashPage refreshKey={refreshKey} onChanged={refreshCoreData} />}
           {tab === 'media' && <MediaPage chats={chatList} refreshKey={refreshKey} />}
           {/* Stays mounted to keep the results while the user looks at a hit. */}
           <div style={{ display: tab === 'search' ? 'contents' : 'none' }}>

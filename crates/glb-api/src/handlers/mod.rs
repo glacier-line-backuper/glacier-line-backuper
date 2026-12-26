@@ -6,6 +6,7 @@ pub(crate) mod mcp;
 pub(crate) mod media;
 pub(crate) mod public;
 pub(crate) mod system;
+pub(crate) mod trash;
 
 use axum::http::HeaderValue;
 use serde::Serialize;

@@ -1148,3 +1148,110 @@ mark.hl {
   height: 16px;
   flex-shrink: 0;
 }
+
+/* Deleting and the trash */
+.btn-danger {
+  color: #f87171;
+  border-color: rgba(248, 113, 113, 0.45);
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: rgba(248, 113, 113, 0.14);
+}
+
+.confirm-dialog {
+  width: min(440px, calc(100vw - 32px));
+  cursor: default;
+}
+
+.confirm-dialog-body {
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--text-muted);
+}
+
+.confirm-dialog-body label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 12px;
+  color: var(--text-main);
+  cursor: pointer;
+}
+
+.confirm-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 18px;
+}
+
+.msg-delete-btn {
+  border: 0;
+  background: none;
+  padding: 2px;
+  color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0;
+  border-radius: 4px;
+  align-self: center;
+}
+
+.msg-row:hover .msg-delete-btn,
+.msg-delete-btn:focus-visible {
+  opacity: 1;
+}
+
+.msg-delete-btn:hover {
+  color: #f87171;
+}
+
+.trash-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.trash-hint {
+  color: var(--text-muted);
+  font-size: 13px;
+  margin: 8px 0 16px;
+}
+
+.trash-empty {
+  text-align: center;
+  color: var(--text-muted);
+  padding: 40px 16px;
+}
+
+.trash-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+
+.trash-row-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.trash-row-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trash-row-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.trash-row-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}

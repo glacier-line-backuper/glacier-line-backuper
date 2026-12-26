@@ -19,7 +19,15 @@ import { accountLabel } from '../i18n';
 import { isCollectorBusy } from '../hooks/useCollector';
 import { MessageDict } from '../i18n';
 
-export type Tab = 'overview' | 'auto' | 'chats' | 'media' | 'search' | 'import' | 'settings';
+export type Tab =
+  | 'overview'
+  | 'auto'
+  | 'chats'
+  | 'media'
+  | 'search'
+  | 'import'
+  | 'trash'
+  | 'settings';
 
 const TABS: { id: Tab; icon: LucideIcon; label: keyof MessageDict }[] = [
   { id: 'overview', icon: LayoutDashboard, label: 'navOverview' },
@@ -28,6 +36,7 @@ const TABS: { id: Tab; icon: LucideIcon; label: keyof MessageDict }[] = [
   { id: 'media', icon: ImageIcon, label: 'navMedia' },
   { id: 'search', icon: Search, label: 'navSearch' },
   { id: 'import', icon: FileUp, label: 'navImport' },
+  { id: 'trash', icon: Trash2, label: 'navTrash' },
   { id: 'settings', icon: Settings, label: 'navSettings' },
 ];
 
