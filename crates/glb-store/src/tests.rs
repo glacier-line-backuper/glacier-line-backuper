@@ -1190,7 +1190,12 @@ fn deleted_messages_wait_in_the_trash_and_never_come_back_once_purged() {
     let secret = id_of(&store, "c", "secret");
 
     // In the trash: hidden everywhere, still on disk, and a re-import does not add it again.
-    assert_eq!(store.delete_messages("c", &[secret.clone()]).unwrap(), 1);
+    assert_eq!(
+        store
+            .delete_messages("c", std::slice::from_ref(&secret))
+            .unwrap(),
+        1
+    );
     assert_eq!(shown_texts(&store, "c"), ["keep", "tail"]);
     assert_eq!(store.stats().unwrap(), (1, 2));
     assert!(store.list_media(None, 10).unwrap().is_empty());
@@ -1223,13 +1228,20 @@ fn deleted_messages_wait_in_the_trash_and_never_come_back_once_purged() {
     assert!(!html.contains("secret"));
 
     // Restored: back where it was.
-    assert_eq!(store.restore_messages("c", &[secret.clone()]).unwrap(), 1);
+    assert_eq!(
+        store
+            .restore_messages("c", std::slice::from_ref(&secret))
+            .unwrap(),
+        1
+    );
     assert_eq!(shown_texts(&store, "c"), ["keep", "secret", "tail"]);
     assert!(store.list_trash().unwrap().messages.is_empty());
 
     // Removed for good: record and file are gone, and neither a re-import nor a rebuild
     // brings the message back.
-    store.delete_messages("c", &[secret.clone()]).unwrap();
+    store
+        .delete_messages("c", std::slice::from_ref(&secret))
+        .unwrap();
     assert_eq!(store.empty_trash().unwrap(), (0, 1));
     assert!(!media_file.exists());
     let on_disk = fs::read_to_string(dir.path().join("backup/chats/c/messages.jsonl")).unwrap();
