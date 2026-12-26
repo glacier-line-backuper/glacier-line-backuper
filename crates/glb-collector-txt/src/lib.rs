@@ -268,6 +268,7 @@ pub fn parse_line_txt(
             reactions: Vec::new(),
             source: MessageSource::TxtImport,
             raw: None,
+            deleted_at: None,
         });
     }
 

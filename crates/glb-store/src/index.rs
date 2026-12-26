@@ -39,6 +39,7 @@ pub(crate) fn clear_all(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "INSERT INTO messages_fts(messages_fts) VALUES('delete-all');
          DELETE FROM messages;
+         DELETE FROM trashed_messages;
          DELETE FROM chats;",
     )?;
     Ok(())
@@ -51,6 +52,26 @@ pub(crate) fn clear_chat_messages(conn: &Connection, chat_id: &str) -> Result<()
         [chat_id],
     )?;
     conn.execute("DELETE FROM messages WHERE chat_id = ?1", [chat_id])?;
+    conn.execute("DELETE FROM trashed_messages WHERE chat_id = ?1", [chat_id])?;
+    Ok(())
+}
+
+/// Take one message out of the index, whether it is shown or in the trash.
+pub(crate) fn delete_message_row(conn: &Connection, chat_id: &str, id: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO messages_fts(messages_fts, rowid, text, sender_name)
+         SELECT 'delete', rowid, COALESCE(text, ''), sender_name FROM messages
+         WHERE chat_id = ?1 AND id = ?2",
+        [chat_id, id],
+    )?;
+    conn.execute(
+        "DELETE FROM messages WHERE chat_id = ?1 AND id = ?2",
+        [chat_id, id],
+    )?;
+    conn.execute(
+        "DELETE FROM trashed_messages WHERE chat_id = ?1 AND id = ?2",
+        [chat_id, id],
+    )?;
     Ok(())
 }
 
@@ -96,6 +117,17 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<()> {
              source TEXT NOT NULL,
              UNIQUE(chat_id, seq),
              UNIQUE(chat_id, id)
+         );
+
+         -- Messages the user moved to the trash. They are kept apart from `messages`, so that
+         -- no query that lists, counts or searches messages can show one by mistake.
+         CREATE TABLE IF NOT EXISTS trashed_messages (
+             chat_id TEXT NOT NULL,
+             id TEXT NOT NULL,
+             seq INTEGER NOT NULL,
+             deleted_epoch_ms INTEGER NOT NULL,
+             record_json TEXT NOT NULL,
+             PRIMARY KEY (chat_id, id)
          );
 
          CREATE INDEX IF NOT EXISTS idx_messages_chat_seq ON messages(chat_id, seq);
@@ -149,6 +181,21 @@ pub(crate) fn upsert_chat_row(conn: &Connection, chat: &ChatInfo) -> Result<()> 
 }
 
 pub(crate) fn insert_message_row(conn: &Connection, msg: &MessageRecord) -> Result<()> {
+    if let Some(deleted_at) = msg.deleted_at {
+        conn.execute(
+            "INSERT OR REPLACE INTO trashed_messages
+                 (chat_id, id, seq, deleted_epoch_ms, record_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                msg.chat_id,
+                msg.id,
+                msg.seq as i64,
+                deleted_at.timestamp_millis(),
+                serde_json::to_string(msg)?,
+            ],
+        )?;
+        return Ok(());
+    }
     let ts_rfc = msg.timestamp.to_rfc3339();
     let ts_ms = msg.timestamp.timestamp_millis();
     let media_json = msg.media.as_ref().map(serde_json::to_string).transpose()?;
@@ -246,5 +293,6 @@ pub(crate) fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Messa
         reactions,
         source: MessageSource::from_db_str(&source_str),
         raw: None,
+        deleted_at: None,
     })
 }

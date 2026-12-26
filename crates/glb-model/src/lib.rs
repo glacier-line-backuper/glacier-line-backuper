@@ -179,6 +179,11 @@ pub struct MessageRecord {
     pub source: MessageSource,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw: Option<Value>,
+    /// When the user moved this message to the trash. It stays in `messages.jsonl` until the
+    /// trash is emptied, so that a later import or sync still recognises it and does not add it
+    /// again; everything that shows or exports messages leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<DateTime<FixedOffset>>,
 }
 
 /// Capabilities reported by `/api/capabilities` so the shared React frontend automatically

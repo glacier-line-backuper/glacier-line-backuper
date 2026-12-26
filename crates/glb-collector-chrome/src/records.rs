@@ -345,6 +345,7 @@ fn message_record(
         text: item.text,
         reply_to,
         raw,
+        deleted_at: None,
         ..blank_record(seq, timestamp)
     }
 }
@@ -370,6 +371,7 @@ fn blank_record(seq: u64, timestamp: DateTime<FixedOffset>) -> MessageRecord {
         reactions: Vec::new(),
         source: MessageSource::ChromeExt,
         raw: None,
+        deleted_at: None,
     }
 }
 

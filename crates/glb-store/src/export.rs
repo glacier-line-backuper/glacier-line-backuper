@@ -21,7 +21,7 @@ impl BackupStore {
         let Some(chat) = read_chat_info(&chat_dir, &self.cipher)? else {
             return Ok(None);
         };
-        let messages = MessageLog::load(&chat_dir, &self.cipher)?.records;
+        let messages = MessageLog::load(&chat_dir, &self.cipher)?.into_visible();
         let reader = |rel: &str| self.read_media_bytes(chat_id, rel).ok().flatten();
         let html = render_chat_html(
             &chat,
@@ -48,7 +48,7 @@ impl BackupStore {
         let Some(chat) = read_chat_info(&chat_dir, &self.cipher)? else {
             return Ok(None);
         };
-        let messages = MessageLog::load(&chat_dir, &self.cipher)?.records;
+        let messages = MessageLog::load(&chat_dir, &self.cipher)?.into_visible();
         let html = render_chat_html(&chat, &messages, self_sender, HtmlMediaMode::RelativePaths);
 
         let text_opts =

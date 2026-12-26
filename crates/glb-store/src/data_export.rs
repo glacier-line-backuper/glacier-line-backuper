@@ -82,7 +82,7 @@ impl BackupStore {
         let Some(chat) = read_chat_info(&chat_dir, &self.cipher)? else {
             return Ok(None);
         };
-        let records = MessageLog::load(&chat_dir, &self.cipher)?.records;
+        let records = MessageLog::load(&chat_dir, &self.cipher)?.into_visible();
         let messages: Vec<&MessageRecord> = records.iter().filter(|m| range.contains(m)).collect();
 
         let content = match format {

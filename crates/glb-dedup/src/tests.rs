@@ -23,6 +23,7 @@ fn mk_txt_msg(seq: u64, time: &str, sender: &str, text: &str) -> MessageRecord {
         reactions: vec![],
         source: MessageSource::TxtImport,
         raw: None,
+        deleted_at: None,
     }
 }
 

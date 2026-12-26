@@ -10,11 +10,13 @@ mod index;
 mod integrity;
 mod media;
 mod query;
+mod trash;
 
 pub use canonical::{atomic_write, sanitize_filename, sanitize_path_segment};
 pub use data_export::{DataExportFormat, DateRange};
 pub use media::MediaUpload;
 pub use query::{MessageWindow, SearchFilter};
+pub use trash::{TRASH_RETENTION_DAYS, TrashListing, TrashedChat, TrashedMessage};
 
 use anyhow::{Context, Result, bail};
 use canonical::{MessageLog, read_chat_info, write_chat_info};
@@ -120,6 +122,11 @@ impl BackupStore {
         {
             info!("Rebuilding SQLite index: {reason}");
             store.rebuild_index_from_disk()?;
+        }
+        if !store.is_locked()
+            && let Err(err) = store.purge_expired_trash()
+        {
+            warn!("Could not clear expired items from the trash: {err:#}");
         }
         Ok(store)
     }
@@ -600,7 +607,8 @@ impl BackupStore {
         };
         let mut log = MessageLog::load(&chat_dir, &self.cipher)?;
         let parsed_count = incoming_messages.len();
-        let outcome = dedup_fn(&log.records, incoming_messages);
+        let mut outcome = dedup_fn(&log.records, incoming_messages);
+        trash::drop_purged(&chat_dir, &self.cipher, &mut outcome);
         let unsent_seqs = outcome.newly_unsent_seqs;
         let appended = outcome.to_append;
 
@@ -832,35 +840,7 @@ impl BackupStore {
         clear_all(&tx)?;
         let mut msg_cnt = 0usize;
         for dir in &dirs {
-            let mut log = MessageLog::load(dir, cipher)?;
-            if repair_legacy_chat_records(backup_dir, dir, &mut log.records, cipher) {
-                let _ = log.rewrite(cipher);
-            }
-            let chat = match read_chat_info(dir, cipher)? {
-                Some(chat) => chat,
-                None => {
-                    let recovered = recover_chat_info(dir, &log.records);
-                    if !log.records.is_empty() {
-                        let _ = write_chat_info(dir, &recovered, cipher);
-                    }
-                    recovered
-                }
-            };
-            upsert_chat_row(&tx, &chat)?;
-            let mut seen_ids = HashSet::with_capacity(log.records.len());
-            for msg in &log.records {
-                if !seen_ids.insert(msg.id.clone()) {
-                    let mut disambiguated = msg.clone();
-                    disambiguated.id = format!("{}_s{}", msg.id, msg.seq);
-                    seen_ids.insert(disambiguated.id.clone());
-                    insert_message_row(&tx, &disambiguated)?;
-                    msg_cnt += 1;
-                    continue;
-                }
-                insert_message_row(&tx, msg)?;
-                msg_cnt += 1;
-            }
-            refresh_chat_aggregates(&tx, &chat.chat_id)?;
+            msg_cnt += index_chat_dir(&tx, backup_dir, dir, cipher)?;
         }
         set_meta(&tx, META_BACKUP_DIR, &backup_dir.to_string_lossy())?;
         set_meta(&tx, META_NORMALIZE_VER, CURRENT_NORMALIZE_VER)?;
@@ -872,6 +852,48 @@ impl BackupStore {
         );
         Ok((dirs.len(), msg_cnt))
     }
+}
+
+/// Put one chat folder into the index, replacing nothing: the caller clears its rows first if
+/// the chat may already be there. Returns the number of messages read.
+fn index_chat_dir(
+    tx: &Connection,
+    backup_dir: &Path,
+    dir: &Path,
+    cipher: &VaultCipher,
+) -> Result<usize> {
+    let mut log = MessageLog::load(dir, cipher)?;
+    if repair_legacy_chat_records(backup_dir, dir, &mut log.records, cipher) {
+        let _ = log.rewrite(cipher);
+    }
+    let chat = match read_chat_info(dir, cipher)? {
+        Some(chat) => chat,
+        None => {
+            let recovered = recover_chat_info(dir, &log.records);
+            if !log.records.is_empty() {
+                let _ = write_chat_info(dir, &recovered, cipher);
+            }
+            recovered
+        }
+    };
+    upsert_chat_row(tx, &chat)?;
+    let mut seen_ids = HashSet::with_capacity(log.records.len());
+    for msg in &log.records {
+        if !seen_ids.insert(msg.id.clone()) {
+            let mut disambiguated = msg.clone();
+            disambiguated.id = format!("{}_s{}", msg.id, msg.seq);
+            seen_ids.insert(disambiguated.id.clone());
+            insert_message_row(tx, &disambiguated)?;
+            continue;
+        }
+        insert_message_row(tx, msg)?;
+    }
+    refresh_chat_aggregates(tx, &chat.chat_id)?;
+    Ok(log
+        .records
+        .iter()
+        .filter(|m| m.deleted_at.is_none())
+        .count())
 }
 
 impl VaultCipher {

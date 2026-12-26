@@ -172,6 +172,14 @@ impl MessageLog {
         Ok(log)
     }
 
+    /// The records that are not in the trash: what a reader or an export may show.
+    pub(crate) fn into_visible(self) -> Vec<MessageRecord> {
+        self.records
+            .into_iter()
+            .filter(|m| m.deleted_at.is_none())
+            .collect()
+    }
+
     /// Append `new` records on disk and in memory.
     pub(crate) fn append(&mut self, new: &[MessageRecord], cipher: &VaultCipher) -> Result<()> {
         if new.is_empty() {

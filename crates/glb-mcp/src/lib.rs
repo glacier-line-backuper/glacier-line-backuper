@@ -818,6 +818,7 @@ mod tests {
                     reactions: Vec::new(),
                     source: MessageSource::ChromeExt,
                     raw: None,
+                    deleted_at: None,
                 }],
             )
             .unwrap();

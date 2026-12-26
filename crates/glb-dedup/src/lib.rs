@@ -21,6 +21,16 @@ use fingerprint::{Fingerprint, OccurrenceMatch, fingerprint, minute_key};
 use glb_model::{MessageRecord, MessageSource, MessageType};
 use std::collections::HashSet;
 
+/// What identifies a message whatever collector recorded it (its minute, sender and content),
+/// as hexadecimal text. A store keeps it for a message that was deleted for good, to recognise
+/// that message without keeping its content.
+pub fn message_fingerprint_hex(msg: &MessageRecord) -> String {
+    fingerprint(msg)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DedupOutcome {
     /// Messages to add at the end of the history, with `seq` already assigned.

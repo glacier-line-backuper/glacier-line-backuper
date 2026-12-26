@@ -756,6 +756,7 @@ mod tests {
             reactions: vec![],
             source,
             raw: None,
+            deleted_at: None,
         };
 
         let dir = tempfile::tempdir().unwrap();

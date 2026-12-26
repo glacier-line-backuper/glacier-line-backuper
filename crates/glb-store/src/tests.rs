@@ -54,6 +54,7 @@ fn stores_dedups_searches_cjk_and_rebuilds_index() {
         reactions: vec![],
         source: MessageSource::TxtImport,
         raw: None,
+        deleted_at: None,
     };
 
     let batch1 = vec![
@@ -267,6 +268,7 @@ fn msg(chat_id: &str, minute: u32, text: &str) -> MessageRecord {
         reactions: vec![],
         source: MessageSource::TxtImport,
         raw: None,
+        deleted_at: None,
     }
 }
 
@@ -1141,4 +1143,208 @@ fn rooms_with_the_same_title_are_never_taken_for_one_another() {
         Some("family_b")
     );
     assert_eq!(store.chat_id_for_room_mid("c999").unwrap(), None);
+}
+
+fn id_of(store: &BackupStore, chat_id: &str, text: &str) -> String {
+    store
+        .read_messages_jsonl_on_disk(chat_id)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.text.as_deref() == Some(text))
+        .unwrap()
+        .id
+}
+
+fn shown_texts(store: &BackupStore, chat_id: &str) -> Vec<String> {
+    store
+        .query_messages(chat_id, MessageWindow::Latest, 100)
+        .unwrap()
+        .into_iter()
+        .filter_map(|m| m.text)
+        .collect()
+}
+
+#[test]
+fn deleted_messages_wait_in_the_trash_and_never_come_back_once_purged() {
+    let dir = tempdir().unwrap();
+    let store = open_temp(dir.path());
+    let history = || {
+        vec![
+            msg("c", 1, "keep"),
+            msg("c", 2, "secret"),
+            msg("c", 3, "tail"),
+        ]
+    };
+    store.ingest_chat_messages(chat("c"), history()).unwrap();
+    store
+        .attach_media_file("c", png_upload(2, "p.png", b"photo"))
+        .unwrap();
+    let media_file = dir.path().join("backup/chats/c").join(
+        store.read_messages_jsonl_on_disk("c").unwrap()[1]
+            .media
+            .clone()
+            .unwrap()
+            .path,
+    );
+    assert!(media_file.is_file());
+    let secret = id_of(&store, "c", "secret");
+
+    // In the trash: hidden everywhere, still on disk, and a re-import does not add it again.
+    assert_eq!(store.delete_messages("c", &[secret.clone()]).unwrap(), 1);
+    assert_eq!(shown_texts(&store, "c"), ["keep", "tail"]);
+    assert_eq!(store.stats().unwrap(), (1, 2));
+    assert!(store.list_media(None, 10).unwrap().is_empty());
+    assert!(
+        store
+            .search_messages(
+                SearchFilter {
+                    query: "secret",
+                    ..Default::default()
+                },
+                20
+            )
+            .unwrap()
+            .is_empty()
+    );
+    let listing = store.list_trash().unwrap();
+    assert_eq!(listing.messages.len(), 1);
+    assert_eq!(listing.messages[0].message.text.as_deref(), Some("secret"));
+    assert_eq!(
+        store
+            .ingest_chat_messages(chat("c"), history())
+            .unwrap()
+            .appended_count,
+        0
+    );
+    store.rebuild_index_from_disk().unwrap();
+    assert_eq!(shown_texts(&store, "c"), ["keep", "tail"]);
+    assert_eq!(store.list_trash().unwrap().messages.len(), 1);
+    let (_, html) = store.export_chat_html("c", None).unwrap().unwrap();
+    assert!(!html.contains("secret"));
+
+    // Restored: back where it was.
+    assert_eq!(store.restore_messages("c", &[secret.clone()]).unwrap(), 1);
+    assert_eq!(shown_texts(&store, "c"), ["keep", "secret", "tail"]);
+    assert!(store.list_trash().unwrap().messages.is_empty());
+
+    // Removed for good: record and file are gone, and neither a re-import nor a rebuild
+    // brings the message back.
+    store.delete_messages("c", &[secret.clone()]).unwrap();
+    assert_eq!(store.empty_trash().unwrap(), (0, 1));
+    assert!(!media_file.exists());
+    let on_disk = fs::read_to_string(dir.path().join("backup/chats/c/messages.jsonl")).unwrap();
+    assert!(!on_disk.contains("secret"));
+    let again = store.ingest_chat_messages(chat("c"), history()).unwrap();
+    assert_eq!(again.appended_count + again.backfilled_count, 0);
+    store.rebuild_index_from_disk().unwrap();
+    assert_eq!(shown_texts(&store, "c"), ["keep", "tail"]);
+
+    // New messages are still stored.
+    let mut longer = history();
+    longer.push(msg("c", 4, "newer"));
+    assert_eq!(
+        store
+            .ingest_chat_messages(chat("c"), longer)
+            .unwrap()
+            .appended_count,
+        1
+    );
+    assert_eq!(shown_texts(&store, "c"), ["keep", "tail", "newer"]);
+}
+
+#[test]
+fn deleted_chats_can_be_restored_merged_or_removed_for_good() {
+    let dir = tempdir().unwrap();
+    let store = open_temp(dir.path());
+    store
+        .ingest_chat_messages(chat("c"), vec![msg("c", 1, "one"), msg("c", 2, "two")])
+        .unwrap();
+    store
+        .ingest_chat_messages(chat("other"), vec![msg("other", 1, "untouched")])
+        .unwrap();
+
+    let trashed = store.delete_chat("c").unwrap();
+    assert_eq!(trashed.message_count, 2);
+    assert_eq!(store.stats().unwrap(), (1, 1));
+    assert!(!dir.path().join("backup/chats/c").exists());
+    assert_eq!(store.list_trash().unwrap().chats.len(), 1);
+    // Reopening must not see the trash as a chat, nor lose it.
+    drop(store);
+    let store = open_temp(dir.path());
+    assert_eq!(store.stats().unwrap(), (1, 1));
+    assert_eq!(store.list_trash().unwrap().chats[0].title, trashed.title);
+
+    assert_eq!(store.restore_chat(&trashed.trash_id).unwrap(), "c");
+    assert_eq!(shown_texts(&store, "c"), ["one", "two"]);
+    assert!(store.list_trash().unwrap().chats.is_empty());
+    assert!(!dir.path().join("backup/chats/c/trashed.json").exists());
+
+    // Deleted, then backed up again before being restored: both parts end up in one chat.
+    let trashed = store.delete_chat("c").unwrap();
+    store
+        .ingest_chat_messages(chat("c"), vec![msg("c", 2, "two"), msg("c", 3, "three")])
+        .unwrap();
+    store.restore_chat(&trashed.trash_id).unwrap();
+    assert_eq!(shown_texts(&store, "c"), ["one", "two", "three"]);
+    assert!(store.list_trash().unwrap().chats.is_empty());
+
+    // Removed for good, and ids that are not plain folder names are refused.
+    let trashed = store.delete_chat("c").unwrap();
+    assert!(store.purge_chat("../chats/other").is_err());
+    assert!(store.restore_chat("..").is_err());
+    assert_eq!(store.empty_trash().unwrap(), (1, 0));
+    assert!(store.restore_chat(&trashed.trash_id).is_err());
+    assert_eq!(shown_texts(&store, "other"), ["untouched"]);
+    assert!(
+        !dir.path()
+            .join("backup/trash")
+            .join(&trashed.trash_id)
+            .exists()
+    );
+}
+
+#[test]
+fn only_what_has_been_in_the_trash_long_enough_is_cleared() {
+    let dir = tempdir().unwrap();
+    let store = open_temp(dir.path());
+    store
+        .ingest_chat_messages(chat("c"), vec![msg("c", 1, "old"), msg("c", 2, "recent")])
+        .unwrap();
+    store
+        .ingest_chat_messages(chat("gone"), vec![msg("gone", 1, "x")])
+        .unwrap();
+    let ids = [id_of(&store, "c", "old"), id_of(&store, "c", "recent")];
+    store.delete_messages("c", &ids).unwrap();
+    let trashed = store.delete_chat("gone").unwrap();
+
+    // Age one message and the chat past the retention time, as if deleted long ago.
+    let long_ago = Local::now().fixed_offset() - chrono::Duration::days(TRASH_RETENTION_DAYS + 1);
+    let jsonl = dir.path().join("backup/chats/c/messages.jsonl");
+    let aged: String = fs::read_to_string(&jsonl)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut m: MessageRecord = serde_json::from_str(line).unwrap();
+            if m.text.as_deref() == Some("old") {
+                m.deleted_at = Some(long_ago);
+            }
+            serde_json::to_string(&m).unwrap() + "\n"
+        })
+        .collect();
+    fs::write(&jsonl, aged).unwrap();
+    let meta = dir
+        .path()
+        .join("backup/trash")
+        .join(&trashed.trash_id)
+        .join("trashed.json");
+    let mut aged_chat: TrashedChat = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+    aged_chat.deleted_at = long_ago;
+    fs::write(&meta, serde_json::to_string(&aged_chat).unwrap()).unwrap();
+    store.rebuild_index_from_disk().unwrap();
+
+    assert_eq!(store.purge_expired_trash().unwrap(), (1, 1));
+    let left = store.list_trash().unwrap();
+    assert!(left.chats.is_empty());
+    assert_eq!(left.messages.len(), 1);
+    assert_eq!(left.messages[0].message.text.as_deref(), Some("recent"));
 }
