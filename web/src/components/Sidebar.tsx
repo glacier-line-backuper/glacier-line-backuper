@@ -13,7 +13,7 @@ import {
   UserCircle2,
 } from 'lucide-react';
 import { FormEvent, useState } from 'react';
-import { AccountProfile, Capabilities, CollectorStatus } from '../api';
+import { AccountProfile, Capabilities, CollectorStatus, IS_DEMO } from '../api';
 import { useApp } from '../AppContext';
 import { accountLabel } from '../i18n';
 import { isCollectorBusy } from '../hooks/useCollector';
@@ -81,7 +81,7 @@ export function Sidebar({
   return (
     <aside className="sidebar">
       <div className="brand">
-        <img src="/logo.png" alt="Glacier Line Backuper" className="brand-logo" />
+        <img src={`${import.meta.env.BASE_URL}logo.png`} alt="Glacier Line Backuper" className="brand-logo" />
         <span>Glacier Line Backuper</span>
       </div>
 
@@ -249,6 +249,7 @@ export function Sidebar({
         <div className="sidebar-edition-meta">
           <div>{caps?.edition === 'server' ? t.editionServer : t.editionDesktop}</div>
           {caps && <div>v{caps.version}</div>}
+          {IS_DEMO && <div className="demo-badge">{t.demoBadge}</div>}
         </div>
       </div>
     </aside>

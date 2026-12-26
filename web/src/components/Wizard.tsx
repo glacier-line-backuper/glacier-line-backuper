@@ -42,7 +42,7 @@ export function Wizard({
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <img src="/logo.png" alt="Glacier Line Backuper" className="brand-logo" />
+            <img src={`${import.meta.env.BASE_URL}logo.png`} alt="Glacier Line Backuper" className="brand-logo" />
             <span style={{ fontWeight: 700, fontSize: 14, color: 'var(--text-muted)' }}>
               Step {step} / 4
             </span>

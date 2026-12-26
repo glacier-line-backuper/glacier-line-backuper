@@ -55,7 +55,7 @@ export function VaultUnlockScreen({
         onSubmit={(e) => void submit(e)}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 12 }}>
-          <img src="/logo.png" alt="Glacier Line Backuper" className="brand-logo" />
+          <img src={`${import.meta.env.BASE_URL}logo.png`} alt="Glacier Line Backuper" className="brand-logo" />
           <div>
             <div style={{ fontSize: 12, color: 'var(--text-muted)', fontWeight: 600 }}>
               Glacier Line Backuper

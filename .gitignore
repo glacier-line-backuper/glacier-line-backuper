@@ -4,6 +4,7 @@
 /backup
 /web/node_modules
 /web/dist
+/web/dist-demo
 /apps/desktop/gen
 *.tsbuildinfo
 .DS_Store

@@ -39,7 +39,7 @@ export function LoginScreen({ t, onLogin }: LoginScreenProps) {
         onSubmit={(e) => void submit(e)}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 12 }}>
-          <img src="/logo.png" alt="Glacier Line Backuper" className="brand-logo" />
+          <img src={`${import.meta.env.BASE_URL}logo.png`} alt="Glacier Line Backuper" className="brand-logo" />
           <h2 style={{ margin: 0, fontSize: 18 }}>{t.serverLoginTitle}</h2>
         </div>
         <p style={{ fontSize: 13, color: 'var(--text-muted)', marginTop: 0 }}>

@@ -1,3 +1,17 @@
+/**
+ * Set when building the demo: the interface then runs on made-up chats kept in the page, with
+ * no backend. The check is a constant at build time, so no other build contains the demo.
+ */
+export const IS_DEMO = import.meta.env.VITE_DEMO === '1';
+
+let demo: typeof import('./demo/server') | null = null;
+
+/** Load the demo's stand-in backend; the demo build does this before it shows anything. */
+export async function loadDemo(): Promise<void> {
+  demo = await import('./demo/server');
+  demo.seedDemoPreferences();
+}
+
 export interface GlbBootstrap {
   apiBaseUrl: string;
   token?: string;
@@ -345,6 +359,7 @@ export function hasInjectedDesktopToken(): boolean {
 }
 
 export function buildMediaUrl(chatId: string, relMediaPath: string): string {
+  if (IS_DEMO) return demo?.demoMediaUrl(relMediaPath) ?? '';
   const { apiBaseUrl, token } = getConfig();
   const stripped = relMediaPath.startsWith('media/')
     ? relMediaPath.slice('media/'.length)
@@ -358,6 +373,7 @@ export function buildMediaUrl(chatId: string, relMediaPath: string): string {
 }
 
 export function buildAvatarUrl(senderId: string): string {
+  if (IS_DEMO) return '';
   const { apiBaseUrl, token } = getConfig();
   const qs = token ? `?token=${encodeURIComponent(token)}` : '';
   return `${apiBaseUrl}/api/avatars/${encodeURIComponent(senderId)}${qs}`;
@@ -384,6 +400,11 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
 }
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  if (IS_DEMO) {
+    if (!demo) throw new Error('The demo has not been loaded');
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+    return demo.demoRequest(path, init?.method ?? 'GET', body) as T;
+  }
   const { apiBaseUrl, token } = getConfig();
   const headers = new Headers(init?.headers);
   if (token) {

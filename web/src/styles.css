@@ -1255,3 +1255,13 @@ mark.hl {
   gap: 6px;
   flex-shrink: 0;
 }
+
+.demo-badge {
+  display: inline-block;
+  margin-top: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: #fbbf24;
+  border: 1px solid rgba(251, 191, 36, 0.5);
+}

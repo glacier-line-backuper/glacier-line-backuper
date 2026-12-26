@@ -237,6 +237,7 @@ const zhTW = {
   mcpCopiedMsg: '已複製 MCP 設定 JSON！可貼入 Claude Desktop (claude_desktop_config.json) 或 Cursor MCP 設定。',
   mcpHintPaths: '• Claude Desktop 設定檔位置：macOS 為 ~/Library/Application Support/Claude/claude_desktop_config.json；Windows 為 %APPDATA%\\Claude\\claude_desktop_config.json',
   mobileBackToList: '← 聊天室',  accountDefaultLabel: '主要 LINE 帳號',
+  demoBadge: "展示版 · 模擬資料",
   navTrash: "垃圾桶",
   cancelBtn: "取消",
   deleteChat: "刪除聊天室",
@@ -507,6 +508,7 @@ const en: MessageDict = {
   mcpCopiedMsg: 'Copied MCP configuration JSON to clipboard!',
   mcpHintPaths: '• Paste into Claude Desktop (claude_desktop_config.json) or Cursor / Claude Code MCP settings.',
   mobileBackToList: '← Chats',  accountDefaultLabel: 'Main LINE account',
+  demoBadge: "Demo · made-up data",
   navTrash: "Trash",
   cancelBtn: "Cancel",
   deleteChat: "Delete chat",
@@ -766,6 +768,7 @@ const ja: MessageDict = {
   mcpHintPaths:
     '• Claude Desktop の設定ファイルの場所：macOS は ~/Library/Application Support/Claude/claude_desktop_config.json、Windows は %APPDATA%\\Claude\\claude_desktop_config.json',
   mobileBackToList: '← トーク一覧',  accountDefaultLabel: 'メイン LINE',
+  demoBadge: "デモ版 · 架空のデータ",
   navTrash: "ゴミ箱",
   cancelBtn: "キャンセル",
   deleteChat: "トークを削除",
@@ -1044,6 +1047,7 @@ const th: MessageDict = {
   mcpHintPaths:
     '• ตำแหน่งไฟล์การตั้งค่าของ Claude Desktop: macOS คือ ~/Library/Application Support/Claude/claude_desktop_config.json ส่วน Windows คือ %APPDATA%\\Claude\\claude_desktop_config.json',
   mobileBackToList: '← แชท',  accountDefaultLabel: 'บัญชี LINE หลัก',
+  demoBadge: "เดโม · ข้อมูลสมมติ",
   navTrash: "ถังขยะ",
   cancelBtn: "ยกเลิก",
   deleteChat: "ลบแชท",
