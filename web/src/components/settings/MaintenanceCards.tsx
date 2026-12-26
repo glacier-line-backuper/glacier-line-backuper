@@ -165,6 +165,7 @@ export function UpdaterCard() {
 
   const check = async () => {
     setChecking(true);
+    setUpdateInfo(null);
     setResult(null);
     await run(async () => {
       const res = await api.checkAppUpdate();
@@ -184,7 +185,16 @@ export function UpdaterCard() {
     setInstalling(true);
     setResult(t.updaterInstallingMsg);
     await run(async () => {
-      await api.installAppUpdate();
+      try {
+        const { installed } = await api.installAppUpdate();
+        if (!installed) {
+          setUpdateInfo(null);
+          setResult(t.updaterUpToDate);
+        }
+      } catch (err) {
+        setResult(null);
+        throw err;
+      }
     });
     setInstalling(false);
   };
@@ -206,7 +216,7 @@ export function UpdaterCard() {
           <button
             type="button"
             className="btn btn-primary"
-            disabled={installing}
+            disabled={installing || checking}
             onClick={() => void install()}
           >
             <Download size={14} />

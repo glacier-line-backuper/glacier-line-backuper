@@ -73,26 +73,16 @@ impl HostControls for DesktopHostControls {
     }
 
     fn check_app_update(&self) -> Result<AppUpdateCheckResult> {
-        let not_configured = AppUpdateCheckResult {
+        let updater = self.app.updater().context("無法初始化桌面更新器")?;
+        let update = tauri::async_runtime::block_on(updater.check())
+            .context("無法取得更新資訊，請檢查連線與發布的 latest.json")?;
+        Ok(AppUpdateCheckResult {
             supported: true,
-            ..Default::default()
-        };
-        let Ok(updater) = self.app.updater() else {
-            return Ok(not_configured);
-        };
-        match tauri::async_runtime::block_on(updater.check()) {
-            Ok(update) => Ok(AppUpdateCheckResult {
-                configured: true,
-                update_available: update.is_some(),
-                latest_version: update.as_ref().map(|u| u.version.clone()),
-                release_notes: update.and_then(|u| u.body),
-                ..not_configured
-            }),
-            Err(err) => {
-                warn!("Update check failed: {err}");
-                Ok(not_configured)
-            }
-        }
+            configured: true,
+            update_available: update.is_some(),
+            latest_version: update.as_ref().map(|u| u.version.clone()),
+            release_notes: update.and_then(|u| u.body),
+        })
     }
 
     fn install_app_update(&self) -> Result<bool> {
