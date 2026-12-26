@@ -465,7 +465,8 @@ pub fn extract_crx_bytes(buf: &[u8], dest_dir: &Path, expected_id: Option<&str>)
 /// every packaged file is present and unchanged, and there is no other file. Returns the version.
 ///
 /// The signature is checked first, so this ties the code Chrome is about to load to the
-/// publisher's key. Only `_metadata/`, where Chromium keeps its own generated files, may differ.
+/// publisher's key. Only `_metadata/` may differ: Chromium removes the packaged one when it loads
+/// the unpacked extension and keeps generated files of its own there. It holds no code.
 pub fn verify_unpacked_extension(buf: &[u8], dir: &Path, expected_id: &str) -> Result<String> {
     let (offset, verified_pubkey) = parse_crx(buf, Some(expected_id))?;
     let mut archive = zip::ZipArchive::new(Cursor::new(&buf[offset..]))
@@ -481,6 +482,10 @@ pub fn verify_unpacked_extension(buf: &[u8], dir: &Path, expected_id: &str) -> R
         let rel = entry
             .enclosed_name()
             .with_context(|| format!("Unsafe path in extension package: {}", entry.name()))?;
+        // Chromium deletes the packaged `_metadata/` when it loads an unpacked extension.
+        if rel.starts_with("_metadata") {
+            continue;
+        }
         let mut packaged = Vec::with_capacity(usize::try_from(entry.size()).unwrap_or(0));
         std::io::Read::read_to_end(&mut entry, &mut packaged)?;
         if rel == Path::new("manifest.json") {
@@ -570,6 +575,12 @@ mod tests {
                 r#"{{"manifest_version":3,"name":"Test Ext","version":"{version}"}}"#
             )
             .unwrap();
+            zw.start_file(
+                "_metadata/verified_contents.json",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zw.write_all(b"[]").unwrap();
             zw.finish().unwrap();
         }
         cursor.into_inner()
@@ -727,6 +738,10 @@ mod tests {
         assert!(verify_unpacked_extension(&crx, &ext, &id).is_err());
         extract_crx_bytes(&crx, &ext, Some(&id)).unwrap();
         assert_eq!(verify_unpacked_extension(&crx, &ext, &id).unwrap(), "2.5.0");
+
+        // Chromium removes the packaged `_metadata/` on load; that is not a change to the code.
+        fs::remove_dir_all(ext.join("_metadata")).unwrap();
+        assert!(verify_unpacked_extension(&crx, &ext, &id).is_ok());
 
         // Chromium's own generated files are tolerated; an added script is not.
         fs::create_dir_all(ext.join("_metadata")).unwrap();
