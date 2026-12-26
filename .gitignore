@@ -13,3 +13,11 @@
 .env.*
 !.env.example
 .local-handoff.md
+
+# Local data and secrets that must never be committed
+/apps/server/backup
+/apps/server/config
+*.key
+*.pem
+.tauri/
+/.claude/launch.json
