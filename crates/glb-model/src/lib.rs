@@ -4,7 +4,9 @@ use serde_json::Value;
 
 mod media;
 
-pub use media::{ext_for_mime, guess_mime_from_filename, strip_file_size_suffix};
+pub use media::{
+    ext_for_mime, guess_mime_from_filename, sniff_mime_from_bytes, strip_file_size_suffix,
+};
 
 pub const FORMAT_VERSION: u32 = 1;
 
@@ -29,6 +31,13 @@ pub struct ChatInfo {
     pub title: String,
     pub is_group: bool,
     pub members: Vec<Sender>,
+    /// Permanent LINE room MID (`c...` / `u...` / `r...`) when known, preserving continuity when a
+    /// group or contact changes display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_room_mid: Option<String>,
+    /// Historical chat titles recorded before a group or contact rename.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_titles: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +193,17 @@ pub struct Capabilities {
     pub ai_enabled: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StorageBreakdown {
+    pub total_bytes: u64,
+    pub backup_bytes: u64,
+    pub jsonl_bytes: u64,
+    pub media_bytes: u64,
+    pub sticker_bytes: u64,
+    pub avatar_bytes: u64,
+    pub index_db_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemStatus {
     pub backup_dir: String,
@@ -194,6 +214,35 @@ pub struct SystemStatus {
     pub chat_count: usize,
     pub message_count: usize,
     pub line_pc_installed: bool,
+    #[serde(default)]
+    pub process_memory_bytes: u64,
+    #[serde(default)]
+    pub image_count: u64,
+    #[serde(default)]
+    pub video_count: u64,
+    #[serde(default)]
+    pub file_count: u64,
+    #[serde(default)]
+    pub sticker_count: u64,
+    #[serde(default)]
+    pub storage: StorageBreakdown,
+    #[serde(default)]
+    pub avatar_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountProfile {
+    pub id: String,
+    pub label: String,
+    pub account_name: Option<String>,
+    pub backup_dir: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncryptionStatus {
+    pub encrypted: bool,
+    pub locked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,7 +339,17 @@ pub struct CollectorConfig {
     pub excluded_chat_titles: Vec<String>,
     pub self_display_name: Option<String>,
     #[serde(default = "default_true")]
+    pub save_stickers: bool,
+    #[serde(default = "default_true")]
     pub auto_download_media: bool,
+    #[serde(default = "default_true")]
+    pub auto_download_images: bool,
+    #[serde(default = "default_true")]
+    pub auto_download_videos: bool,
+    #[serde(default = "default_true")]
+    pub auto_download_files: bool,
+    #[serde(default)]
+    pub auto_download_stickers: bool,
     #[serde(default)]
     pub preserve_unread_badge: bool,
     #[serde(default)]
@@ -307,7 +366,12 @@ impl Default for CollectorConfig {
             selected_chat_titles: Vec::new(),
             excluded_chat_titles: Vec::new(),
             self_display_name: None,
+            save_stickers: true,
             auto_download_media: true,
+            auto_download_images: true,
+            auto_download_videos: true,
+            auto_download_files: true,
+            auto_download_stickers: false,
             preserve_unread_badge: false,
             paused_until: None,
         }

@@ -76,7 +76,7 @@ struct CollectorPaths {
 }
 
 impl CollectorPaths {
-    fn new(dir: &Path) -> Self {
+    fn new(dir: &Path, shared_runtime: Option<PathBuf>) -> Self {
         Self {
             config: dir.join("collector_config.json"),
             cookies: dir.join("session_cookies.json"),
@@ -85,7 +85,7 @@ impl CollectorPaths {
             snapshots: dir.join("chat_snapshots.json"),
             last_sync: dir.join("last_sync.json"),
             rules: dir.join("chrome-ext.json"),
-            runtime: dir.join("runtime"),
+            runtime: shared_runtime.unwrap_or_else(|| dir.join("runtime")),
             profile: dir.join("profile"),
             downloads: dir.join("tmp_downloads"),
         }
@@ -105,24 +105,41 @@ pub struct CollectorManager {
 impl CollectorManager {
     /// Load persisted state and start the background tasks. Must be called within a Tokio runtime.
     pub fn new(collector_dir: PathBuf, store: Arc<BackupStore>) -> Arc<Self> {
+        Self::new_with_runtime(collector_dir, None, store)
+    }
+
+    /// Create a collector manager optionally sharing `shared_runtime_dir` (`cft` + unpacked LINE
+    /// extension) across multiple LINE account profiles so adding accounts requires zero extra
+    /// runtime downloads.
+    pub fn new_with_runtime(
+        collector_dir: PathBuf,
+        shared_runtime_dir: Option<PathBuf>,
+        store: Arc<BackupStore>,
+    ) -> Arc<Self> {
         let _ = fs::create_dir_all(&collector_dir);
-        let paths = CollectorPaths::new(&collector_dir);
+        let paths = CollectorPaths::new(&collector_dir, shared_runtime_dir);
         let chat_snapshots: BTreeMap<String, ChatListSnapshot> =
             read_json(&paths.snapshots).unwrap_or_default();
         let last_sync = read_json(&paths.last_sync)
             .or_else(|| last_sync_from_snapshots(&paths.snapshots, chat_snapshots.len()));
         let has_saved_session =
             paths.cookies.exists() || paths.profile.join("DevToolsActivePort").exists();
-        let folder_gaps_path = store.backup_dir().join("history_gaps.json");
-        let initial_history_gaps: Vec<HistoryGap> = read_json(&folder_gaps_path)
-            .or_else(|| read_json(&paths.history_gaps))
+        let vault_locked = store.is_locked();
+        let initial_history_gaps: Vec<HistoryGap> = store
+            .read_sidecar_file("history_gaps.json")
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .or_else(|| {
+                (!vault_locked)
+                    .then(|| read_json(&paths.history_gaps))
+                    .flatten()
+            })
             .unwrap_or_default();
 
         let mgr = Arc::new(Self {
             rules: RwLock::new(ChromeExtRulePack::load_or_builtin(&paths.rules)),
             store,
             state: RwLock::new(SharedState {
-                phase: if has_saved_session {
+                phase: if has_saved_session && !vault_locked {
                     CollectorPhase::Provisioning
                 } else {
                     CollectorPhase::Stopped
@@ -146,11 +163,36 @@ impl CollectorManager {
             op_lock: AsyncMutex::new(()),
         });
 
-        if has_saved_session {
+        if has_saved_session && !vault_locked {
             tokio::spawn(Arc::clone(&mgr).auto_resume());
         }
         tokio::spawn(Arc::clone(&mgr).run_scheduler());
         mgr
+    }
+
+    /// Resume a saved LINE session and load encrypted sidecar state right after the user unlocks
+    /// an encrypted backup vault.
+    pub fn on_vault_unlocked(self: &Arc<Self>) {
+        let next_gaps: Vec<HistoryGap> = self
+            .store
+            .read_sidecar_file("history_gaps.json")
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default();
+        let should_resume = {
+            let mut st = self.write_state();
+            st.history_gaps = next_gaps;
+            let has_saved = self.paths.cookies.exists()
+                || self.paths.profile.join("DevToolsActivePort").exists();
+            if has_saved && st.phase == CollectorPhase::Stopped {
+                st.phase = CollectorPhase::Provisioning;
+                true
+            } else {
+                false
+            }
+        };
+        if should_resume {
+            tokio::spawn(Arc::clone(self).auto_resume());
+        }
     }
 
     fn read_state(&self) -> RwLockReadGuard<'_, SharedState> {
@@ -195,6 +237,9 @@ impl CollectorManager {
     }
 
     fn is_backup_due(&self, jitter_percent: i64, woke_from_sleep: bool) -> bool {
+        if self.store.is_locked() {
+            return false;
+        }
         let now = Local::now().fixed_offset();
         let pause_expired = self
             .read_state()
@@ -256,15 +301,23 @@ impl CollectorManager {
         self.edit_config(|cfg| *cfg = next)
     }
 
-    fn history_gaps_path(&self) -> PathBuf {
-        self.store.backup_dir().join("history_gaps.json")
+    fn persist_history_gaps(&self, gaps: &[HistoryGap]) {
+        if let Ok(bytes) = serde_json::to_vec_pretty(gaps)
+            && let Err(err) = self.store.write_sidecar_file("history_gaps.json", &bytes)
+        {
+            warn!("Failed to save history_gaps.json: {err:#}");
+        }
     }
 
     /// Forget cached chat-list snapshots after switching to a different canonical backup directory,
     /// and reload `history_gaps.json` from the newly active backup directory without deleting any
     /// previous folder's gap records.
     pub fn on_backup_dir_changed(&self) {
-        let next_gaps: Vec<HistoryGap> = read_json(&self.history_gaps_path()).unwrap_or_default();
+        let next_gaps: Vec<HistoryGap> = self
+            .store
+            .read_sidecar_file("history_gaps.json")
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default();
         {
             let mut st = self.write_state();
             st.chat_snapshots.clear();
@@ -276,18 +329,20 @@ impl CollectorManager {
     /// Record an unanchored history interval for a chat inside the active backup folder if not
     /// already tracked.
     pub fn record_history_gap(&self, gap: HistoryGap) -> bool {
-        let gaps_path = self.history_gaps_path();
-        let mut st = self.write_state();
-        let exists = st.history_gaps.iter().any(|g| {
-            g.chat_id == gap.chat_id
-                && g.after_timestamp.timestamp().div_euclid(60)
-                    == gap.after_timestamp.timestamp().div_euclid(60)
-        });
-        if exists {
-            return false;
-        }
-        st.history_gaps.push(gap);
-        persist(&gaps_path, &st.history_gaps);
+        let snapshot = {
+            let mut st = self.write_state();
+            let exists = st.history_gaps.iter().any(|g| {
+                g.chat_id == gap.chat_id
+                    && g.after_timestamp.timestamp().div_euclid(60)
+                        == gap.after_timestamp.timestamp().div_euclid(60)
+            });
+            if exists {
+                return false;
+            }
+            st.history_gaps.push(gap);
+            st.history_gaps.clone()
+        };
+        self.persist_history_gaps(&snapshot);
         true
     }
 
@@ -328,14 +383,15 @@ impl CollectorManager {
             return 0;
         }
 
-        let gaps_path = self.history_gaps_path();
-        let mut st = self.write_state();
-        let before = st.history_gaps.len();
-        st.history_gaps
-            .retain(|g| !(g.chat_id == chat_id && bridged.contains(&g.after_timestamp)));
-        let removed = before - st.history_gaps.len();
+        let (removed, snapshot) = {
+            let mut st = self.write_state();
+            let before = st.history_gaps.len();
+            st.history_gaps
+                .retain(|g| !(g.chat_id == chat_id && bridged.contains(&g.after_timestamp)));
+            (before - st.history_gaps.len(), st.history_gaps.clone())
+        };
         if removed > 0 {
-            persist(&gaps_path, &st.history_gaps);
+            self.persist_history_gaps(&snapshot);
         }
         removed
     }
@@ -346,18 +402,19 @@ impl CollectorManager {
         chat_id: &str,
         after_timestamp: Option<DateTime<FixedOffset>>,
     ) -> usize {
-        let gaps_path = self.history_gaps_path();
-        let mut st = self.write_state();
-        let before = st.history_gaps.len();
-        st.history_gaps.retain(|g| {
-            if g.chat_id != chat_id {
-                return true;
-            }
-            after_timestamp.is_some_and(|ts| g.after_timestamp != ts)
-        });
-        let removed = before - st.history_gaps.len();
+        let (removed, snapshot) = {
+            let mut st = self.write_state();
+            let before = st.history_gaps.len();
+            st.history_gaps.retain(|g| {
+                if g.chat_id != chat_id {
+                    return true;
+                }
+                after_timestamp.is_some_and(|ts| g.after_timestamp != ts)
+            });
+            (before - st.history_gaps.len(), st.history_gaps.clone())
+        };
         if removed > 0 {
-            persist(&gaps_path, &st.history_gaps);
+            self.persist_history_gaps(&snapshot);
         }
         removed
     }

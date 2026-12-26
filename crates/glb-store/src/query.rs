@@ -63,7 +63,7 @@ impl BackupStore {
     }
 
     pub fn get_chat(&self, chat_id: &str) -> Result<Option<ChatInfo>> {
-        let chat = self
+        let mut chat = self
             .conn()
             .query_row(
                 "SELECT chat_id, title, is_group, members_json FROM chats WHERE chat_id = ?1",
@@ -74,11 +74,43 @@ impl BackupStore {
                         title: row.get(1)?,
                         is_group: row.get(2)?,
                         members: members_from_row(row, 3)?,
+                        line_room_mid: None,
+                        previous_titles: Vec::new(),
                     })
                 },
             )
             .optional()?;
+        if let Some(ref mut info) = chat
+            && !self.is_locked()
+            && let Ok(Some(on_disk)) =
+                crate::canonical::read_chat_info(&self.chat_dir(chat_id), &self.cipher)
+        {
+            info.line_room_mid = on_disk.line_room_mid;
+            info.previous_titles = on_disk.previous_titles;
+        }
         Ok(chat)
+    }
+
+    /// Return counts of stored media attachments grouped into `(images, videos, files, stickers)`.
+    pub fn media_type_counts(&self) -> Result<(u64, u64, u64, u64)> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT msg_type, COUNT(*) FROM messages WHERE media_json IS NOT NULL GROUP BY msg_type",
+        )?;
+        let (mut images, mut videos, mut files, mut stickers) = (0u64, 0u64, 0u64, 0u64);
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+        })?;
+        for row in rows {
+            let (kind, cnt) = row?;
+            match kind.as_str() {
+                "image" | "gif" => images += cnt,
+                "video" => videos += cnt,
+                "sticker" => stickers += cnt,
+                _ => files += cnt,
+            }
+        }
+        Ok((images, videos, files, stickers))
     }
 
     /// Resolve a permanent `message_id` to its current `seq` inside `chat_id` (used when paging

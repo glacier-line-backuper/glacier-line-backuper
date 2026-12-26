@@ -1,17 +1,17 @@
 //! One incremental backup pass over the selected chats.
 
 use super::{ChatListSnapshot, CollectorManager, is_chat_selected, persist};
-use crate::dom::{LinePage, RemoteChat};
-use crate::records::{ExtractedRoom, RoomRecords, build_records};
+use crate::dom::{LinePage, RemoteChat, RoomMediaOpts};
+use crate::records::{ExtractedAvatar, ExtractedRoom, RoomRecords, build_records_with_meta};
 use crate::session::LineBrowserSession;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{Local, Utc};
-use glb_collector_txt::derive_txt_chat_id;
+use glb_collector_txt::{derive_txt_chat_id, derive_txt_sender_id};
 use glb_model::{
-    ChatSummary, CollectorConfig, CollectorPhase, HistoryGap, MessageRecord, MessageType,
-    SyncSummary, ext_for_mime, strip_file_size_suffix,
+    ChatSummary, CollectorConfig, CollectorPhase, HistoryGap, MessageRecord, MessageType, Sender,
+    SyncSummary, ext_for_mime, sniff_mime_from_bytes, strip_file_size_suffix,
 };
 use glb_store::{BackupStore, IngestOutcome, MediaUpload, MessageWindow};
 use std::collections::{HashMap, HashSet};
@@ -32,6 +32,7 @@ const MAX_MEDIA_ATTEMPTS: u8 = 3;
 /// Settings that stay fixed for the duration of one pass.
 struct SyncContext {
     config: CollectorConfig,
+    media_opts: RoomMediaOpts,
     self_name: String,
     is_scheduled: bool,
     stored_chats: Vec<ChatSummary>,
@@ -62,6 +63,18 @@ impl Drop for SyncPhaseGuard<'_> {
     }
 }
 
+fn room_media_opts(cfg: &CollectorConfig) -> RoomMediaOpts {
+    RoomMediaOpts {
+        save_stickers: cfg.save_stickers,
+        download_images: cfg.auto_download_media && cfg.auto_download_images,
+        download_videos: cfg.auto_download_media && cfg.auto_download_videos,
+        download_files: cfg.auto_download_media && cfg.auto_download_files,
+        download_stickers: cfg.save_stickers
+            && cfg.auto_download_media
+            && cfg.auto_download_stickers,
+    }
+}
+
 impl CollectorManager {
     /// Execute a manual incremental backup pass across selected chat rooms right now
     /// (unread chats are also backed up immediately).
@@ -70,6 +83,9 @@ impl CollectorManager {
     }
 
     pub(super) async fn run_sync_with_mode(&self, is_scheduled: bool) -> Result<SyncSummary> {
+        if self.store.is_locked() {
+            bail!("備份資料庫已加密鎖定，請先輸入密碼解鎖");
+        }
         let _op = self.op_lock.lock().await;
         {
             let mut st = self.write_state();
@@ -142,18 +158,23 @@ impl CollectorManager {
                 .clone()
                 .or_else(|| st.account_name.clone())
                 .unwrap_or_else(|| "本人".to_string());
+            let config = st.config.clone();
+            let media_opts = room_media_opts(&config);
             let ctx = SyncContext {
-                config: st.config.clone(),
+                config,
+                media_opts,
                 self_name,
                 is_scheduled,
                 stored_chats: self.store.list_chats()?,
             };
             (ctx, st.chat_snapshots.clone())
         };
-        if ctx.config.auto_download_media
+        if (ctx.media_opts.download_images
+            || ctx.media_opts.download_videos
+            || ctx.media_opts.download_files)
             && let Err(err) = sess.configure_download_dir(&self.paths.downloads).await
         {
-            warn!("File attachments cannot be downloaded: {err:#}");
+            warn!("Original media / file attachments cannot be downloaded: {err:#}");
         }
 
         let mut summary = SyncSummary {
@@ -242,14 +263,14 @@ impl CollectorManager {
         });
         let media_attempts = unchanged.map_or(0, |s| s.media_attempts);
         let known_id = ctx.chat_id_for(&remote.title);
-        let wants_media = ctx.config.auto_download_media
+        let wants_media = ctx.media_opts.any_media_enabled()
             && media_attempts < MAX_MEDIA_ATTEMPTS
             && match &known_id {
                 Some(id) => self
                     .store
                     .query_messages(id, MessageWindow::Latest, MEDIA_BACKFILL_WINDOW)?
                     .iter()
-                    .any(lacks_media),
+                    .any(|m| lacks_media_for_opts(m, ctx.media_opts)),
                 None => false,
             };
         if known_id.is_some() && unchanged.is_some() && !wants_media {
@@ -263,7 +284,7 @@ impl CollectorManager {
         // Let messages and images finish rendering.
         pause_between(1150, 1500).await;
 
-        let (records, history, gap) = self
+        let (records, avatars, history, gap) = self
             .capture_room(ctx, page, remote, MAX_SCROLL_PAGES)
             .await?;
         let chat_id = records.chat.chat_id.clone();
@@ -282,18 +303,23 @@ impl CollectorManager {
             messages,
             media,
         } = records;
+        let members = chat.members.clone();
         let captured = messages.clone();
         let outcome = self
             .with_store(move |store| store.ingest_with_mapping(chat, messages))
             .await?;
         let (appended, unsent) = (outcome.result.appended_count, outcome.result.unsent_count);
 
+        self.save_extracted_avatars(&members, avatars).await;
+
         let mut media_saved = 0;
-        if ctx.config.auto_download_media && (appended > 0 || wants_media) {
+        if ctx.media_opts.any_media_enabled() && (appended > 0 || wants_media) {
             media_saved += self
-                .attach_captured_media(&chat_id, &captured, media, &outcome)
+                .attach_captured_media(page, &chat_id, &captured, media, &outcome, ctx.media_opts)
                 .await?;
-            media_saved += self.download_files(page, &chat_id, appended).await?;
+            if ctx.media_opts.download_files {
+                media_saved += self.download_files(page, &chat_id, appended).await?;
+            }
         }
 
         let snapshot = ChatListSnapshot {
@@ -318,8 +344,11 @@ impl CollectorManager {
     /// Chrome and scrolling up to `DEEP_RETRY_SCROLL_PAGES` (24 pages), backfilling middle holes
     /// together with captured images and file attachments. Returns `(bridged, backfilled_count)`.
     pub async fn retry_history_gap(&self, chat_id: &str) -> Result<(bool, usize)> {
+        if self.store.is_locked() {
+            bail!("備份資料庫已加密鎖定，請先輸入密碼解鎖");
+        }
         let _op = self.op_lock.lock().await;
-        let (target_title, target_gaps, self_name, auto_media) = {
+        let (target_title, target_gaps, self_name, media_opts) = {
             let mut st = self.write_state();
             if st.phase != CollectorPhase::LoggedIn {
                 bail!("請先掃碼登入 LINE 才能執行歷史缺口深度回溯");
@@ -340,11 +369,11 @@ impl CollectorManager {
                 .clone()
                 .or_else(|| st.account_name.clone())
                 .unwrap_or_else(|| "本人".to_string());
-            let auto_media = st.config.auto_download_media;
+            let media_opts = room_media_opts(&st.config);
             st.phase = CollectorPhase::Syncing;
             st.error_message = None;
             st.current_sync_chat = Some(title.clone());
-            (title, matching, self_name, auto_media)
+            (title, matching, self_name, media_opts)
         };
         let phase_guard = SyncPhaseGuard(self);
 
@@ -364,7 +393,7 @@ impl CollectorManager {
                     &target_gaps,
                     &existing_before,
                     &self_name,
-                    auto_media,
+                    media_opts,
                 )
                 .await;
             // Always navigate away from the open chat room so incoming messages are never marked read.
@@ -392,9 +421,11 @@ impl CollectorManager {
         target_gaps: &[HistoryGap],
         existing_before: &[MessageRecord],
         self_name: &str,
-        auto_media: bool,
+        media_opts: RoomMediaOpts,
     ) -> Result<(bool, usize)> {
-        if auto_media && let Err(err) = sess.configure_download_dir(&self.paths.downloads).await {
+        if (media_opts.download_images || media_opts.download_videos || media_opts.download_files)
+            && let Err(err) = sess.configure_download_dir(&self.paths.downloads).await
+        {
             warn!("File attachments cannot be downloaded during gap retry: {err:#}");
         }
         let page = self.open_logged_in_page(sess).await?;
@@ -411,7 +442,11 @@ impl CollectorManager {
                 "" => target_title.trim(),
                 t => t,
             };
-            build_records(&cid, title, self_name, room.items)
+            let avatars = room.avatars;
+            (
+                build_records_with_meta(&cid, title, self_name, room.room_mid, room.items),
+                avatars,
+            )
         };
 
         let all_bridged = |records: &RoomRecords| {
@@ -426,7 +461,10 @@ impl CollectorManager {
                 })
         };
 
-        let mut records = to_records(page.extract_room(target_title, auto_media).await?);
+        let (mut records, mut avatars) = to_records(
+            page.extract_room_with_opts(target_title, media_opts)
+                .await?,
+        );
         for _ in 0..DEEP_RETRY_SCROLL_PAGES {
             if self.phase() != CollectorPhase::Syncing {
                 bail!("備份已中止");
@@ -435,11 +473,17 @@ impl CollectorManager {
                 break;
             }
             sleep(Duration::from_millis(950)).await;
-            let next = to_records(page.extract_room(target_title, auto_media).await?);
+            let (next, next_avatars) = to_records(
+                page.extract_room_with_opts(target_title, media_opts)
+                    .await?,
+            );
             if next.messages.len() <= records.messages.len() {
                 break;
             }
             records = next;
+            if !next_avatars.is_empty() {
+                avatars = next_avatars;
+            }
         }
 
         if records.messages.is_empty() {
@@ -450,16 +494,21 @@ impl CollectorManager {
             messages,
             media,
         } = records;
+        let members = chat.members.clone();
         let captured = messages.clone();
         let outcome = self
             .with_store(move |store| store.ingest_history_backfill(chat, messages))
             .await?;
 
-        if auto_media && outcome.result.appended_count > 0 {
+        self.save_extracted_avatars(&members, avatars).await;
+
+        if media_opts.any_media_enabled() && outcome.result.appended_count > 0 {
             let _ = self
-                .attach_captured_media(chat_id, &captured, media, &outcome)
+                .attach_captured_media(&page, chat_id, &captured, media, &outcome, media_opts)
                 .await?;
-            let _ = self.download_files(&page, chat_id, captured.len()).await?;
+            if media_opts.download_files {
+                let _ = self.download_files(&page, chat_id, captured.len()).await?;
+            }
         }
 
         let _ = self.resolve_history_gaps_verified(chat_id, existing_before, &captured);
@@ -473,33 +522,56 @@ impl CollectorManager {
     }
 
     /// Capture the open room, scrolling up until it connects with the stored history. Returns the
-    /// captured records and that history.
+    /// captured records, sender avatars, and stored history.
     async fn capture_room(
         &self,
         ctx: &SyncContext,
         page: &LinePage,
         remote: &RemoteChat,
         max_scroll_pages: usize,
-    ) -> Result<(RoomRecords, Vec<MessageRecord>, Option<HistoryGap>)> {
-        let with_media = ctx.config.auto_download_media;
+    ) -> Result<(
+        RoomRecords,
+        Vec<ExtractedAvatar>,
+        Vec<MessageRecord>,
+        Option<HistoryGap>,
+    )> {
+        let initial_room = page
+            .extract_room_with_opts(&remote.title, ctx.media_opts)
+            .await?;
+        let resolved_title = match initial_room.title.trim() {
+            "" => remote.title.trim().to_string(),
+            t => t.to_string(),
+        };
+        let room_mid_lookup = initial_room.room_mid.clone();
+        let title_lookup = resolved_title.clone();
+        let found_id = self
+            .with_store(move |store| {
+                store.find_chat_by_room_mid_or_title(room_mid_lookup.as_deref(), &title_lookup)
+            })
+            .await?;
+        let chat_id = found_id
+            .or_else(|| ctx.chat_id_for(&resolved_title))
+            .unwrap_or_else(|| derive_txt_chat_id(&resolved_title));
+
         let to_records = |room: ExtractedRoom| {
             let title = match room.title.trim() {
                 "" => remote.title.trim(),
                 title => title,
             };
-            let chat_id = ctx
-                .chat_id_for(title)
-                .unwrap_or_else(|| derive_txt_chat_id(title));
-            build_records(&chat_id, title, &ctx.self_name, room.items)
+            let avatars = room.avatars;
+            (
+                build_records_with_meta(&chat_id, title, &ctx.self_name, room.room_mid, room.items),
+                avatars,
+            )
         };
 
-        let mut records = to_records(page.extract_room(&remote.title, with_media).await?);
-        let chat_id = records.chat.chat_id.clone();
+        let (mut records, mut avatars) = to_records(initial_room);
+        let cid_hist = chat_id.clone();
         let history = self
-            .with_store(move |store| store.read_messages_jsonl_on_disk(&chat_id))
+            .with_store(move |store| store.read_messages_jsonl_on_disk(&cid_hist))
             .await?;
         let Some(newest_stored) = history.last().map(|m| m.timestamp) else {
-            return Ok((records, history, None));
+            return Ok((records, avatars, history, None));
         };
 
         // Require an actual content or authoritative-ID anchor match (never timestamp comparison
@@ -517,11 +589,17 @@ impl CollectorManager {
                 break;
             }
             sleep(Duration::from_millis(950)).await;
-            let next = to_records(page.extract_room(&remote.title, with_media).await?);
+            let (next, next_avatars) = to_records(
+                page.extract_room_with_opts(&remote.title, ctx.media_opts)
+                    .await?,
+            );
             if next.messages.len() <= records.messages.len() {
                 break;
             }
             records = next;
+            if !next_avatars.is_empty() {
+                avatars = next_avatars;
+            }
         }
         let gap = if !records.messages.is_empty() && !has_verified_anchor(&records) {
             let before_timestamp = records
@@ -545,16 +623,62 @@ impl CollectorManager {
         } else {
             None
         };
-        Ok((records, history, gap))
+        Ok((records, avatars, history, gap))
     }
 
-    /// Attach captured images to new messages and to recent ones still lacking their media.
+    async fn save_extracted_avatars(&self, members: &[Sender], avatars: Vec<ExtractedAvatar>) {
+        if avatars.is_empty() {
+            return;
+        }
+        let mut decoded = Vec::new();
+        for av in avatars {
+            let Some((_, bytes)) = decode_data_url(&av.data_url) else {
+                continue;
+            };
+            let sender_id = av
+                .sender_mid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    let name = av.sender_name.as_deref()?.trim();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    members
+                        .iter()
+                        .find(|m| m.display_name.trim() == name)
+                        .map(|m| m.id.clone())
+                        .or_else(|| Some(derive_txt_sender_id(name)))
+                });
+            if let Some(id) = sender_id {
+                decoded.push((id, bytes));
+            }
+        }
+        if decoded.is_empty() {
+            return;
+        }
+        let _ = self
+            .with_store(move |store| {
+                for (id, bytes) in decoded {
+                    let _ = store.save_avatar(&id, &bytes);
+                }
+                Ok(())
+            })
+            .await;
+    }
+
+    /// Attach full-resolution original images/videos (via LINE's Letter-Sealing `Az.save`),
+    /// falling back to captured DOM preview thumbnails when media has expired on LINE's server.
     async fn attach_captured_media(
         &self,
+        page: &LinePage,
         chat_id: &str,
         captured: &[MessageRecord],
         media: Vec<(usize, String)>,
         outcome: &IngestOutcome,
+        opts: RoomMediaOpts,
     ) -> Result<usize> {
         let new_messages: HashMap<usize, &MessageRecord> =
             outcome.appended.iter().map(|(i, m)| (*i, m)).collect();
@@ -563,14 +687,53 @@ impl CollectorManager {
             .query_messages(chat_id, MessageWindow::Latest, 35)?;
         let mut taken = HashSet::new();
         let mut uploads = Vec::new();
+        let mut attempted_server_ids = HashSet::new();
+
         for (idx, data_url) in media {
             let target = new_messages
                 .get(&idx)
                 .copied()
                 .or_else(|| find_stored_counterpart(&recent, &captured[idx], &taken));
-            if let Some(target) = target
-                && let Some((mime, bytes)) = decode_data_url(&data_url)
+            let Some(target) = target else {
+                continue;
+            };
+            if !wants_category(target.msg_type, opts) {
+                continue;
+            }
+
+            // Try full-resolution original download for images & videos with an authoritative ID:
+            let wants_original = matches!(target.msg_type, MessageType::Image | MessageType::Video);
+            if wants_original
+                && let Some(server_id) = target.id.strip_prefix("line_")
+                && attempted_server_ids.insert(server_id.to_string())
             {
+                match page
+                    .download_original_media(&self.paths.downloads, server_id)
+                    .await
+                {
+                    Ok(Some((orig_name, orig_bytes))) if !orig_bytes.is_empty() => {
+                        let sniffed = sniff_mime_from_bytes(&orig_bytes).map(str::to_string);
+                        taken.insert(target.seq);
+                        uploads.push(MediaUpload {
+                            target_id: Some(target.id.clone()),
+                            target_seq: Some(target.seq),
+                            filename: orig_name,
+                            mime: sniffed,
+                            bytes: orig_bytes,
+                        });
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!(
+                            "Original media download for {} failed, falling back to thumbnail: {err:#}",
+                            target.id
+                        );
+                    }
+                }
+            }
+
+            if let Some((mime, bytes)) = decode_data_url(&data_url) {
                 taken.insert(target.seq);
                 uploads.push(MediaUpload {
                     target_id: Some(target.id.clone()),
@@ -581,6 +744,40 @@ impl CollectorManager {
                 });
             }
         }
+
+        // Also attempt original downloads for any newly appended or recent Image/Video messages
+        // that did not even yield a DOM thumbnail `data_url` (e.g. unrendered video poster):
+        for target in outcome.appended.iter().map(|(_, m)| m).chain(recent.iter()) {
+            if taken.contains(&target.seq)
+                || target.media.is_some()
+                || !matches!(target.msg_type, MessageType::Image | MessageType::Video)
+                || !wants_category(target.msg_type, opts)
+            {
+                continue;
+            }
+            let Some(server_id) = target.id.strip_prefix("line_") else {
+                continue;
+            };
+            if !attempted_server_ids.insert(server_id.to_string()) {
+                continue;
+            }
+            if let Ok(Some((orig_name, orig_bytes))) = page
+                .download_original_media(&self.paths.downloads, server_id)
+                .await
+                && !orig_bytes.is_empty()
+            {
+                let sniffed = sniff_mime_from_bytes(&orig_bytes).map(str::to_string);
+                taken.insert(target.seq);
+                uploads.push(MediaUpload {
+                    target_id: Some(target.id.clone()),
+                    target_seq: Some(target.seq),
+                    filename: orig_name,
+                    mime: sniffed,
+                    bytes: orig_bytes,
+                });
+            }
+        }
+
         if uploads.is_empty() {
             return Ok(0);
         }
@@ -658,6 +855,20 @@ async fn pause_between(min_ms: u64, max_ms: u64) {
     sleep(Duration::from_millis(min_ms + spread)).await;
 }
 
+fn wants_category(msg_type: MessageType, opts: RoomMediaOpts) -> bool {
+    match msg_type {
+        MessageType::Image | MessageType::Gif => opts.download_images,
+        MessageType::Video | MessageType::Audio => opts.download_videos,
+        MessageType::File => opts.download_files,
+        MessageType::Sticker => opts.save_stickers && opts.download_stickers,
+        _ => false,
+    }
+}
+
+fn lacks_media_for_opts(msg: &MessageRecord, opts: RoomMediaOpts) -> bool {
+    msg.media.is_none() && wants_category(msg.msg_type, opts)
+}
+
 fn lacks_media(msg: &MessageRecord) -> bool {
     msg.media.is_none()
         && matches!(
@@ -704,6 +915,7 @@ fn media_filename(msg: &MessageRecord, mime: &str) -> String {
 fn decode_data_url(data_url: &str) -> Option<(String, Vec<u8>)> {
     let (meta, b64) = data_url.strip_prefix("data:")?.split_once(";base64,")?;
     let bytes = BASE64.decode(b64.trim()).ok()?;
-    let mime = if meta.is_empty() { "image/png" } else { meta };
+    let mime =
+        sniff_mime_from_bytes(&bytes).unwrap_or(if meta.is_empty() { "image/png" } else { meta });
     (!bytes.is_empty()).then(|| (mime.to_string(), bytes))
 }

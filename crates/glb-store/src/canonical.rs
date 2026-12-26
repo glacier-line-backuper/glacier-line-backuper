@@ -1,11 +1,12 @@
 //! Canonical on-disk files: crash-safe writes, tolerant JSONL reads and safe path segments.
 
+use crate::crypto::VaultCipher;
 use anyhow::{Context, Result};
 use chrono::Local;
 use glb_model::{ChatInfo, MessageRecord};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Cursor, Write};
 use std::path::{Path, PathBuf};
 use tracing::warn;
 
@@ -55,13 +56,14 @@ fn preserve_damaged_copy(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Read `chat.json`. A damaged file is reported and treated as missing.
-pub(crate) fn read_chat_info(chat_dir: &Path) -> Result<Option<ChatInfo>> {
+/// Read `chat.json` (decrypting transparently when vault encryption is enabled).
+pub(crate) fn read_chat_info(chat_dir: &Path, cipher: &VaultCipher) -> Result<Option<ChatInfo>> {
     let path = chat_dir.join("chat.json");
     if !path.exists() {
         return Ok(None);
     }
-    match serde_json::from_slice(&fs::read(&path)?) {
+    let bytes = cipher.read_file(&path)?;
+    match serde_json::from_slice(&bytes) {
         Ok(chat) => Ok(Some(chat)),
         Err(err) => {
             warn!("Ignoring damaged {}: {err}", path.display());
@@ -70,12 +72,16 @@ pub(crate) fn read_chat_info(chat_dir: &Path) -> Result<Option<ChatInfo>> {
     }
 }
 
-pub(crate) fn write_chat_info(chat_dir: &Path, chat: &ChatInfo) -> Result<()> {
+pub(crate) fn write_chat_info(
+    chat_dir: &Path,
+    chat: &ChatInfo,
+    cipher: &VaultCipher,
+) -> Result<()> {
     let path = chat_dir.join("chat.json");
-    if path.exists() && read_chat_info(chat_dir)?.is_none() {
+    if path.exists() && read_chat_info(chat_dir, cipher)?.is_none() {
         preserve_damaged_copy(&path)?;
     }
-    atomic_write(&path, serde_json::to_string_pretty(chat)?.as_bytes())
+    cipher.write_file(&path, serde_json::to_string_pretty(chat)?.as_bytes())
 }
 
 /// The canonical `messages.jsonl` of one chat, loaded into memory.
@@ -91,7 +97,7 @@ pub(crate) struct MessageLog {
 impl MessageLog {
     /// Malformed lines (disk errors, a write interrupted by power loss) are skipped and recorded
     /// instead of making the whole chat unreadable.
-    pub(crate) fn load(chat_dir: &Path) -> Result<Self> {
+    pub(crate) fn load(chat_dir: &Path, cipher: &VaultCipher) -> Result<Self> {
         let path = chat_dir.join("messages.jsonl");
         let mut log = Self {
             path,
@@ -101,7 +107,8 @@ impl MessageLog {
         if !log.path.exists() {
             return Ok(log);
         }
-        let mut reader = BufReader::new(File::open(&log.path)?);
+        let plain = cipher.read_file(&log.path)?;
+        let mut reader = BufReader::new(Cursor::new(plain));
         let mut seen_ids = std::collections::HashSet::new();
         let mut line = Vec::new();
         for number in 1usize.. {
@@ -145,9 +152,13 @@ impl MessageLog {
     }
 
     /// Append `new` records on disk and in memory.
-    pub(crate) fn append(&mut self, new: &[MessageRecord]) -> Result<()> {
+    pub(crate) fn append(&mut self, new: &[MessageRecord], cipher: &VaultCipher) -> Result<()> {
         if new.is_empty() {
             return Ok(());
+        }
+        if cipher.is_encrypted() {
+            self.records.extend_from_slice(new);
+            return self.rewrite(cipher);
         }
         let mut buf = Vec::new();
         if !self.ends_with_newline {
@@ -167,11 +178,17 @@ impl MessageLog {
     }
 
     /// Atomically replace the file with the in-memory records.
-    pub(crate) fn rewrite(&mut self) -> Result<()> {
+    pub(crate) fn rewrite(&mut self, cipher: &VaultCipher) -> Result<()> {
         if !self.malformed_lines.is_empty() {
             preserve_damaged_copy(&self.path)?;
         }
-        atomic_write_with(&self.path, |w| write_records(w, &self.records))?;
+        if cipher.is_encrypted() {
+            let mut buf = Vec::new();
+            write_records(&mut buf, &self.records)?;
+            cipher.write_file(&self.path, &buf)?;
+        } else {
+            atomic_write_with(&self.path, |w| write_records(w, &self.records))?;
+        }
         self.malformed_lines.clear();
         self.ends_with_newline = true;
         Ok(())

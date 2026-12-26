@@ -1,4 +1,4 @@
-import { FileUp, QrCode, Snowflake } from 'lucide-react';
+import { FileUp, QrCode } from 'lucide-react';
 import { useState } from 'react';
 import { api, Capabilities, SystemStatus } from '../api';
 import { useApp } from '../AppContext';
@@ -40,7 +40,7 @@ export function Wizard({
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Snowflake size={20} color="#38bdf8" />
+            <img src="/logo.png" alt="Glacier Line Backuper" className="brand-logo" />
             <span style={{ fontWeight: 700, fontSize: 14, color: 'var(--text-muted)' }}>
               Step {step} / 4
             </span>

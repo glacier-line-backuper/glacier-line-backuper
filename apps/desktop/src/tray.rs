@@ -3,7 +3,7 @@
 use crate::focus_main_window;
 use crate::tray_icon::{TrayBadgeColor, build_tray_status_icon};
 use chrono::Local;
-use glb_collector_chrome::CollectorManager;
+use glb_api::AccountManager;
 use glb_model::{CollectorPhase, CollectorStatus, PauseMode};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +15,7 @@ use tracing::warn;
 
 const TRAY_ID: &str = "glb-tray";
 
-pub fn create(app: &App, collector: &Arc<CollectorManager>) -> tauri::Result<()> {
+pub fn create(app: &App, accounts: &Arc<AccountManager>) -> tauri::Result<()> {
     let item = |id: &str, label: &str| MenuItem::with_id(app, id, label, true, None::<&str>);
     let menu = Menu::with_items(
         app,
@@ -25,18 +25,18 @@ pub fn create(app: &App, collector: &Arc<CollectorManager>) -> tauri::Result<()>
             &item("pause_tomorrow", "暫停直到明天上午 9:00")?,
             &item("resume", "恢復自動備份")?,
             &PredefinedMenuItem::separator(app)?,
-            &item("open", "開啟 Glacier")?,
-            &item("quit", "結束 Glacier")?,
+            &item("open", "開啟 Glacier Line Backuper")?,
+            &item("quit", "結束 Glacier Line Backuper")?,
         ],
     )?;
 
-    let collector_for_menu = Arc::clone(collector);
+    let accounts_for_menu = Arc::clone(accounts);
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(build_tray_status_icon(TrayBadgeColor::Amber))
         .menu(&menu)
-        .tooltip("Glacier for LINE")
+        .tooltip("Glacier Line Backuper")
         .on_menu_event(move |app, event| {
-            on_menu_event(app, &collector_for_menu, event.id.as_ref());
+            on_menu_event(app, &accounts_for_menu, event.id.as_ref());
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
@@ -50,11 +50,12 @@ pub fn create(app: &App, collector: &Arc<CollectorManager>) -> tauri::Result<()>
         })
         .build(app)?;
 
-    tauri::async_runtime::spawn(observe_status(app.handle().clone(), Arc::clone(collector)));
+    tauri::async_runtime::spawn(observe_status(app.handle().clone(), Arc::clone(accounts)));
     Ok(())
 }
 
-fn on_menu_event(app: &AppHandle, collector: &Arc<CollectorManager>, id: &str) {
+fn on_menu_event(app: &AppHandle, accounts: &Arc<AccountManager>, id: &str) {
+    let collector = accounts.active_collector();
     let pause = |mode: PauseMode| {
         if let Err(err) = collector.set_paused_until(mode.until(Local::now())) {
             warn!("Failed to change backup pause: {err:#}");
@@ -62,12 +63,12 @@ fn on_menu_event(app: &AppHandle, collector: &Arc<CollectorManager>, id: &str) {
     };
     match id {
         "sync" => {
-            let collector = Arc::clone(collector);
+            let collector = Arc::clone(&collector);
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(err) = collector.run_sync_now().await {
                     warn!("Manual sync failed: {err:#}");
-                    notify(&app, "Glacier for LINE：備份失敗", &format!("{err:#}"));
+                    notify(&app, "Glacier Line Backuper：備份失敗", &format!("{err:#}"));
                 }
             });
         }
@@ -75,7 +76,7 @@ fn on_menu_event(app: &AppHandle, collector: &Arc<CollectorManager>, id: &str) {
         "pause_tomorrow" => pause(PauseMode::Tomorrow),
         "resume" => pause(PauseMode::Resume),
         "open" => focus_main_window(app),
-        // The LINE session is saved when the event loop exits.
+        // All LINE sessions are saved when the event loop exits.
         "quit" => app.exit(0),
         _ => {}
     }
@@ -118,22 +119,23 @@ fn status_text(phase: CollectorPhase, paused: bool) -> &'static str {
 }
 
 /// Keep icon and tooltip up to date and notify when the user has to act.
-async fn observe_status(app: AppHandle, collector: Arc<CollectorManager>) {
-    let mut previous = (CollectorPhase::Stopped, false);
+async fn observe_status(app: AppHandle, accounts: Arc<AccountManager>) {
+    let mut previous = (String::new(), CollectorPhase::Stopped, false);
     let mut tick = tokio::time::interval(Duration::from_secs(3));
     loop {
         tick.tick().await;
-        let status = collector.status();
-        let current = (status.phase, is_paused(&status));
+        let acct_id = accounts.active_account_id();
+        let status = accounts.active_collector().status();
+        let current = (acct_id, status.phase, is_paused(&status));
         if current == previous {
             continue;
         }
-        let phase_changed = current.0 != previous.0;
-        previous = current;
+        let phase_changed = current.0 == previous.0 && current.1 != previous.1;
+        previous = current.clone();
 
-        let (phase, paused) = current;
+        let (_, phase, paused) = current;
         if let Some(tray) = app.tray_by_id(TRAY_ID) {
-            let tooltip = format!("Glacier for LINE — {}", status_text(phase, paused));
+            let tooltip = format!("Glacier Line Backuper — {}", status_text(phase, paused));
             let _ = tray.set_tooltip(Some(tooltip));
             let _ = tray.set_icon(Some(build_tray_status_icon(badge_color(phase, paused))));
         }
@@ -143,13 +145,13 @@ async fn observe_status(app: AppHandle, collector: Arc<CollectorManager>) {
         if phase == CollectorPhase::SessionExpired {
             notify(
                 &app,
-                "Glacier for LINE：需要重新登入",
-                "LINE 工作階段已登出，請開啟 Glacier 重新掃碼以繼續自動備份。",
+                "Glacier Line Backuper：需要重新登入",
+                "LINE 工作階段已登出，請開啟 Glacier Line Backuper 重新掃碼以繼續自動備份。",
             );
         } else if phase == CollectorPhase::Error
             && let Some(message) = &status.error_message
         {
-            notify(&app, "Glacier for LINE：備份異常", message);
+            notify(&app, "Glacier Line Backuper：備份異常", message);
         }
     }
 }

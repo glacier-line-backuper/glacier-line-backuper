@@ -14,30 +14,49 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub(crate) async fn capabilities(State(state): State<AppState>) -> Json<Capabilities> {
-    let edition = state.store.edition();
+    let edition = state.store().edition();
     let mut collectors = vec!["txt-import".to_string(), "chrome-ext".to_string()];
     if edition == Edition::Server {
         collectors.push("bot".to_string());
     }
     Json(Capabilities {
-        app_name: "Glacier for LINE".to_string(),
+        app_name: "Glacier Line Backuper".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         edition,
         collectors,
-        multi_account: edition == Edition::Server,
+        multi_account: true,
         ai_enabled: false,
     })
 }
 
 fn system_status(store: &BackupStore) -> Result<SystemStatus> {
-    let (chat_count, message_count) = store.stats()?;
     let dir = store.backup_dir();
+    let locked = store.is_locked();
+    let (chat_count, message_count) = if locked { (0, 0) } else { store.stats()? };
+    let (image_count, video_count, file_count, sticker_count) = if locked {
+        (0, 0, 0, 0)
+    } else {
+        store.media_type_counts().unwrap_or((0, 0, 0, 0))
+    };
+    let storage = store.storage_breakdown();
+    let avatar_ids = if locked {
+        Vec::new()
+    } else {
+        store.list_avatar_ids()
+    };
     Ok(SystemStatus {
         is_cloud_synced: is_cloud_synced_path(&dir),
         free_disk_bytes: available_disk_bytes(&dir),
+        process_memory_bytes: current_process_rss_bytes().unwrap_or(0),
         backup_dir: dir.display().to_string(),
         chat_count,
         message_count,
+        image_count,
+        video_count,
+        file_count,
+        sticker_count,
+        storage,
+        avatar_ids,
         line_pc_installed: is_line_pc_installed(),
     })
 }
@@ -95,10 +114,11 @@ pub(crate) async fn diagnostics(
     State(state): State<AppState>,
 ) -> Result<Json<DiagnosticBundle>, ApiError> {
     let status = state.with_store(system_status).await?;
-    let collector = state.collector.status();
+    let collector_mgr = state.collector();
+    let collector = collector_mgr.status();
     Ok(Json(DiagnosticBundle {
         app_version: env!("CARGO_PKG_VERSION"),
-        edition: state.store.edition(),
+        edition: state.store().edition(),
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
         chat_count: status.chat_count,
@@ -106,7 +126,7 @@ pub(crate) async fn diagnostics(
         is_cloud_synced: status.is_cloud_synced,
         line_pc_installed: status.line_pc_installed,
         collector_phase: collector.phase,
-        rule_pack: state.collector.current_rules().into(),
+        rule_pack: collector_mgr.current_rules().into(),
         gaps: collector.gaps,
         recent_logs: state.host.map(|h| h.recent_logs()).unwrap_or_default(),
         exported_at: Local::now().fixed_offset().to_rfc3339(),
@@ -129,6 +149,30 @@ pub(crate) async fn pick_folder(
     }))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct OpenUrlRequest {
+    url: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct OpenUrlResponse {
+    supported: bool,
+}
+
+pub(crate) async fn open_url(
+    State(state): State<AppState>,
+    Json(req): Json<OpenUrlRequest>,
+) -> Result<Json<OpenUrlResponse>, ApiError> {
+    let url = req.url;
+    let res = state
+        .with_host(move |host| host.open_external_url(&url))
+        .await
+        .map_err(ApiError::into_bad_request)?;
+    Ok(Json(OpenUrlResponse {
+        supported: res.is_some(),
+    }))
+}
+
 pub(crate) async fn check_update(
     State(state): State<AppState>,
 ) -> Result<Json<AppUpdateCheckResult>, ApiError> {
@@ -145,7 +189,8 @@ pub(crate) async fn set_backup_dir(
     State(state): State<AppState>,
     Json(req): Json<SetBackupDirRequest>,
 ) -> Result<Json<SystemStatus>, ApiError> {
-    if state.collector.status().phase == CollectorPhase::Syncing {
+    let collector = state.collector();
+    if collector.status().phase == CollectorPhase::Syncing {
         return Err(ApiError::bad_request(
             "正在執行自動備份中，請待備份完成後再切換備份資料夾",
         ));
@@ -155,21 +200,25 @@ pub(crate) async fn set_backup_dir(
         return Err(ApiError::bad_request("請輸入備份資料夾的完整路徑"));
     }
 
-    let previous_dir = state.store.backup_dir();
+    let store = state.store();
+    let previous_dir = store.backup_dir();
     let new_dir = dir.clone();
     state
-        .with_store(move |store| store.relocate_backup_dir(new_dir))
+        .with_store(move |s| s.relocate_backup_dir(new_dir))
         .await
         .map_err(ApiError::into_bad_request)?;
-    if state.store.backup_dir() != previous_dir {
-        state.collector.on_backup_dir_changed();
+    if store.backup_dir() != previous_dir {
+        collector.on_backup_dir_changed();
     }
-    state
-        .with_host(move |host| {
-            host.set_persisted_backup_dir(&dir)
-                .context("已切換備份資料夾，但無法儲存設定，重新啟動後會恢復為原資料夾")
-        })
-        .await?;
+    state.accounts.update_active_backup_dir(&dir);
+    if state.accounts.active_account_id() == crate::accounts::DEFAULT_ACCOUNT_ID {
+        state
+            .with_host(move |host| {
+                host.set_persisted_backup_dir(&dir)
+                    .context("已切換備份資料夾，但無法儲存設定，重新啟動後會恢復為原資料夾")
+            })
+            .await?;
+    }
     Ok(Json(state.with_store(system_status).await?))
 }
 
@@ -250,4 +299,63 @@ fn is_line_pc_installed() -> bool {
     } else {
         false
     }
+}
+
+#[cfg(target_os = "macos")]
+fn current_process_rss_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct MachTaskBasicInfo {
+        virtual_size: u64,
+        resident_size: u64,
+        resident_size_max: u64,
+        user_time: [u32; 2],
+        system_time: [u32; 2],
+        policy: i32,
+        suspend_count: i32,
+    }
+    const MACH_TASK_BASIC_INFO: u32 = 20;
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn task_info(
+            target_task: u32,
+            flavor: u32,
+            task_info_out: *mut MachTaskBasicInfo,
+            task_info_out_cnt: *mut u32,
+        ) -> i32;
+    }
+    let mut info = std::mem::MaybeUninit::<MachTaskBasicInfo>::zeroed();
+    let mut count = (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
+    // SAFETY: `mach_task_self_` and `task_info` are standard macOS libSystem symbols;
+    // `info` and `count` match `MACH_TASK_BASIC_INFO_COUNT` (12 natural_t words).
+    let kr = unsafe {
+        task_info(
+            mach_task_self_,
+            MACH_TASK_BASIC_INFO,
+            info.as_mut_ptr(),
+            &mut count,
+        )
+    };
+    if kr == 0 {
+        // SAFETY: `task_info` returned KERN_SUCCESS (0) and initialized `info`.
+        Some(unsafe { info.assume_init() }.resident_size)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn current_process_rss_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb * 1024);
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn current_process_rss_bytes() -> Option<u64> {
+    None
 }

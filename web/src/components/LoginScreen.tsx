@@ -1,4 +1,3 @@
-import { Snowflake } from 'lucide-react';
 import { FormEvent, useState } from 'react';
 import { api } from '../api';
 import { MessageDict } from '../i18n';
@@ -40,7 +39,7 @@ export function LoginScreen({ t, onLogin }: LoginScreenProps) {
         onSubmit={(e) => void submit(e)}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 12 }}>
-          <Snowflake size={22} color="#38bdf8" />
+          <img src="/logo.png" alt="Glacier Line Backuper" className="brand-logo" />
           <h2 style={{ margin: 0, fontSize: 18 }}>{t.serverLoginTitle}</h2>
         </div>
         <p style={{ fontSize: 13, color: 'var(--text-muted)', marginTop: 0 }}>

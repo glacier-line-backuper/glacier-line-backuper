@@ -2,7 +2,7 @@ mod notify;
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use glb_api::{ApiConfig, run_server};
+use glb_api::{AccountManager, ApiConfig, run_server};
 use glb_collector_chrome::CollectorManager;
 use glb_model::Edition;
 use glb_store::BackupStore;
@@ -13,7 +13,7 @@ use std::sync::Arc;
 use tracing::{info, warn};
 
 #[derive(Parser)]
-#[command(name = "glb-server", about = "Glacier LINE Backuper Server Edition")]
+#[command(name = "glb-server", about = "Glacier Line Backuper Server Edition")]
 struct Cli {
     /// Listen address (use 0.0.0.0:8080 inside Docker)
     #[arg(long, env = "GLB_BIND", default_value = "127.0.0.1:8080")]
@@ -110,18 +110,29 @@ async fn main() -> Result<()> {
         cli.allow_insecure_no_auth,
     )?;
 
+    let data_root = cli
+        .index_path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("./.glb-index"));
     let store = Arc::new(BackupStore::open(
         cli.backup_dir,
         cli.index_path,
         Edition::Server,
     )?);
-    let collector = CollectorManager::new(cli.collector_dir, Arc::clone(&store));
+    let collector = CollectorManager::new(cli.collector_dir.clone(), Arc::clone(&store));
+    let accounts = AccountManager::new(
+        data_root,
+        Arc::clone(&store),
+        Arc::clone(&collector),
+        cli.collector_dir,
+    )?;
     spawn_alert_observer(Arc::clone(&collector), AlertConfig::from_env());
 
-    let collector_for_exit = Arc::clone(&collector);
+    let accounts_for_exit = Arc::clone(&accounts);
 
     info!(
-        "Starting Glacier LINE Backuper Server on http://{}",
+        "Starting Glacier Line Backuper Server on http://{}",
         cli.bind
     );
 
@@ -130,19 +141,20 @@ async fn main() -> Result<()> {
         ApiConfig {
             store,
             collector,
+            accounts: Some(accounts),
             host: None,
             session_token: None,
             auth_password: cli.auth_password,
             loopback_host_guard: cli.bind.ip().is_loopback(),
             static_web_dir: Some(cli.web_dir),
         },
-        shutdown_signal(collector_for_exit),
+        shutdown_signal(accounts_for_exit),
     )
     .await
 }
 
-/// Wait for Ctrl-C or `docker stop`, then save the LINE session and close the browser.
-async fn shutdown_signal(collector: Arc<CollectorManager>) {
+/// Wait for Ctrl-C or `docker stop`, then save all LINE sessions and close headless browsers.
+async fn shutdown_signal(accounts: Arc<AccountManager>) {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -160,7 +172,7 @@ async fn shutdown_signal(collector: Arc<CollectorManager>) {
     let _ = tokio::signal::ctrl_c().await;
 
     info!("Shutting down");
-    collector.shutdown_preserve_session().await;
+    accounts.shutdown_all().await;
 }
 
 #[cfg(test)]

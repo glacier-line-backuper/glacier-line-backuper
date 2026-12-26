@@ -6,16 +6,16 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use glb_model::{ChatInfo, MediaAttachment, MessageRecord, MessageType, guess_mime_from_filename};
 use std::fmt::Write;
-use std::fs;
-use std::path::Path;
 
-const MAX_INLINE_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_INLINE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(crate) enum HtmlMediaMode<'a> {
     /// Embed images <= 8 MB as `data:` URIs so a single `.html` file works standalone.
-    InlineBase64 { chat_dir: &'a Path },
-    /// Link to relative `media/...` paths (used inside `.zip` archives, without size limits).
+    InlineBase64 {
+        read_media: &'a dyn Fn(&str) -> Option<Vec<u8>>,
+    },
+    /// Link to relative `media/...` or `stickers/...` paths (used inside `.zip` archives).
     RelativePaths,
 }
 
@@ -36,7 +36,7 @@ pub(crate) fn render_chat_html(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>{title_esc} — Glacier LINE Backup</title>
+<title>{title_esc} — Glacier Line Backuper</title>
 <style>
 :root {{
   --bg: #e8eef5;
@@ -207,7 +207,7 @@ main {{
 <header>
   <div>
     <h1>{title_esc}</h1>
-    <div class="meta">共 {count} 則訊息 · 成員 {members} 人 · 由 Glacier LINE Backuper 匯出</div>
+    <div class="meta">共 {count} 則訊息 · 成員 {members} 人 · 由 Glacier Line Backuper 匯出</div>
   </div>
   <input id="filter" type="search" placeholder="在此對話中搜尋關鍵字..." oninput="filterMsgs(this.value)" />
 </header>
@@ -361,18 +361,18 @@ fn render_media_tag(
         .mime
         .as_deref()
         .unwrap_or_else(|| guess_mime_from_filename(&att.path));
-    let chat_dir = match mode {
-        HtmlMediaMode::InlineBase64 { chat_dir } => chat_dir,
+    let read_media = match mode {
+        HtmlMediaMode::InlineBase64 { read_media } => read_media,
         HtmlMediaMode::RelativePaths => return Some(link_media(att, mime, msg_type)),
     };
     if !mime.starts_with("image/") {
         return None;
     }
-    let full = chat_dir.join(&att.path);
-    if fs::metadata(&full).ok()?.len() > MAX_INLINE_IMAGE_BYTES {
+    let bytes = read_media(&att.path)?;
+    if bytes.len() > MAX_INLINE_IMAGE_BYTES {
         return None;
     }
-    let b64 = BASE64.encode(fs::read(&full).ok()?);
+    let b64 = BASE64.encode(&bytes);
     let mime = escape_attr(mime);
     Some(format!(r#"<img src="data:{mime};base64,{b64}" alt="" />"#))
 }

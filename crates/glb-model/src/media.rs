@@ -31,6 +31,51 @@ pub fn guess_mime_from_filename(filename: &str) -> &'static str {
         .map_or("application/octet-stream", |(_, mime)| mime)
 }
 
+/// Sniff common image, video, audio, and document MIME types from file magic bytes so CDN
+/// responses labelled `application/octet-stream` are classified accurately.
+pub fn sniff_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return Some("audio/wav");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if brand == b"M4A " || brand == b"M4B " {
+            return Some("audio/mp4");
+        }
+        if &brand[0..2] == b"qt" {
+            return Some("video/quicktime");
+        }
+        return Some("video/mp4");
+    }
+    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Some("video/webm");
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return Some("application/pdf");
+    }
+    if bytes.starts_with(b"OggS") {
+        return Some("audio/ogg");
+    }
+    if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+    {
+        return Some("audio/mpeg");
+    }
+    None
+}
+
 /// Preferred file extension for `mime`, or `None` when the type is not recognised.
 pub fn ext_for_mime(mime: &str) -> Option<&'static str> {
     let essence = mime.split(';').next().unwrap_or(mime).trim();
@@ -107,6 +152,18 @@ mod tests {
         assert_eq!(ext_for_mime("image/jpeg"), Some("jpg"));
         assert_eq!(ext_for_mime("audio/ogg; codecs=opus"), Some("ogg"));
         assert_eq!(ext_for_mime("application/x-unknown"), None);
+        assert_eq!(
+            sniff_mime_from_bytes(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00]),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            sniff_mime_from_bytes(b"\x89PNG\r\n\x1a\nrest"),
+            Some("image/png")
+        );
+        assert_eq!(
+            sniff_mime_from_bytes(b"\x00\x00\x00\x18ftypmp42rest"),
+            Some("video/mp4")
+        );
     }
 
     #[test]

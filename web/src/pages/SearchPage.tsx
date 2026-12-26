@@ -10,7 +10,6 @@ export function SearchPage({ chats }: { chats: ChatSummary[] }) {
   const { t, run, openChat } = useApp();
   const [query, setQuery] = useState('');
   const [chatId, setChatId] = useState('');
-  const [type, setType] = useState('');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   /** `null` until the first search. */
@@ -18,8 +17,8 @@ export function SearchPage({ chats }: { chats: ChatSummary[] }) {
 
   const search = async (e: FormEvent) => {
     e.preventDefault();
-    if (!query.trim() && !type && !dateFrom && !dateTo) return;
-    await run(async () => setHits(await api.search(query, chatId, type, dateFrom, dateTo)));
+    if (!query.trim() && !dateFrom && !dateTo) return;
+    await run(async () => setHits(await api.search(query, chatId, undefined, dateFrom, dateTo)));
   };
 
   return (
@@ -38,19 +37,6 @@ export function SearchPage({ chats }: { chats: ChatSummary[] }) {
           placeholder={t.searchPlaceholder}
         />
         <ChatFilterSelect chats={chats} value={chatId} onChange={setChatId} />
-        <select
-          className="select"
-          value={type}
-          onChange={(e) => setType(e.target.value)}
-        >
-          <option value="">{t.allTypes}</option>
-          <option value="text">Text</option>
-          <option value="image">Image</option>
-          <option value="video">Video</option>
-          <option value="file">File</option>
-          <option value="audio">Audio</option>
-          <option value="sticker">Sticker</option>
-        </select>
         <input
           type="date"
           className="input"

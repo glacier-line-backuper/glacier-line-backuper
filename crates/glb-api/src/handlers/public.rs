@@ -33,15 +33,23 @@ pub(crate) async fn line_webhook(
         ));
     }
     Ok(Json(
-        ingest_webhook_payload(state.store, &cfg, &raw_body).await?,
+        ingest_webhook_payload(state.store(), &cfg, &raw_body).await?,
     ))
 }
 
 pub(crate) async fn prometheus_metrics(
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let (chats, messages) = state.with_store(|store| store.stats()).await?;
-    let st = state.collector.status();
+    let (chats, messages) = state
+        .with_store(|store| {
+            if store.is_locked() {
+                Ok((0, 0))
+            } else {
+                store.stats()
+            }
+        })
+        .await?;
+    let st = state.collector().status();
     let up = matches!(st.phase, CollectorPhase::LoggedIn | CollectorPhase::Syncing);
     let last_sync = st.last_sync.map_or(0, |s| s.finished_at.timestamp());
 

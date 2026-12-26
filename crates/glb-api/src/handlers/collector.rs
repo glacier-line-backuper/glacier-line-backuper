@@ -12,19 +12,21 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub(crate) async fn status(State(state): State<AppState>) -> Json<CollectorStatus> {
-    Json(state.collector.status())
+    Json(state.collector().status())
 }
 
 pub(crate) async fn login(State(state): State<AppState>) -> Json<CollectorStatus> {
-    state.collector.start_login_flow();
-    Json(state.collector.status())
+    let collector = state.collector();
+    collector.start_login_flow();
+    Json(collector.status())
 }
 
 pub(crate) async fn logout(
     State(state): State<AppState>,
 ) -> Result<Json<CollectorStatus>, ApiError> {
-    state.collector.logout_and_stop().await?;
-    Ok(Json(state.collector.status()))
+    let collector = state.collector();
+    collector.logout_and_stop().await?;
+    Ok(Json(collector.status()))
 }
 
 #[derive(Deserialize)]
@@ -37,14 +39,14 @@ pub(crate) async fn chats(
     State(state): State<AppState>,
     Query(q): Query<RemoteChatsQuery>,
 ) -> Result<Json<Vec<RemoteChatEntry>>, ApiError> {
-    Ok(Json(state.collector.list_remote_chats(q.refresh).await?))
+    Ok(Json(state.collector().list_remote_chats(q.refresh).await?))
 }
 
 pub(crate) async fn save_config(
     State(state): State<AppState>,
     Json(cfg): Json<CollectorConfig>,
 ) -> Result<Json<CollectorConfig>, ApiError> {
-    Ok(Json(state.collector.update_config(cfg)?))
+    Ok(Json(state.collector().update_config(cfg)?))
 }
 
 #[derive(Deserialize)]
@@ -56,15 +58,15 @@ pub(crate) async fn pause(
     State(state): State<AppState>,
     Json(req): Json<PauseRequest>,
 ) -> Result<Json<CollectorStatus>, ApiError> {
-    state
-        .collector
-        .set_paused_until(req.mode.until(Local::now()))?;
-    Ok(Json(state.collector.status()))
+    let collector = state.collector();
+    collector.set_paused_until(req.mode.until(Local::now()))?;
+    Ok(Json(collector.status()))
 }
 
 /// Start a backup in the background; progress is visible in the status.
 pub(crate) async fn sync(State(state): State<AppState>) -> Result<Json<CollectorStatus>, ApiError> {
-    let status = state.collector.status();
+    let collector_mgr = state.collector();
+    let status = collector_mgr.status();
     match status.phase {
         CollectorPhase::Syncing => {}
         CollectorPhase::LoggedIn => {
@@ -73,7 +75,7 @@ pub(crate) async fn sync(State(state): State<AppState>) -> Result<Json<Collector
                     "請至少勾選一個要備份的聊天室（或開啟「全選所有聊天室」）",
                 ));
             }
-            let collector = Arc::clone(&state.collector);
+            let collector = Arc::clone(&collector_mgr);
             tokio::spawn(async move {
                 if let Err(err) = collector.run_sync_now().await {
                     tracing::warn!("Manual collector sync failed: {err:#}");
@@ -84,7 +86,7 @@ pub(crate) async fn sync(State(state): State<AppState>) -> Result<Json<Collector
             return Err(ApiError::bad_request("請先掃碼登入 LINE 才能執行自動備份"));
         }
     }
-    Ok(Json(state.collector.status()))
+    Ok(Json(collector_mgr.status()))
 }
 
 #[derive(Serialize)]
@@ -105,7 +107,7 @@ impl From<ChromeExtRulePack> for RulePackMeta {
 }
 
 pub(crate) async fn rules(State(state): State<AppState>) -> Json<RulePackMeta> {
-    Json(state.collector.current_rules().into())
+    Json(state.collector().current_rules().into())
 }
 
 #[derive(Deserialize)]
@@ -125,7 +127,7 @@ pub(crate) async fn update_rules(
             )
         })?;
     let updated = state
-        .collector
+        .collector()
         .update_rules_from_url(&url)
         .await
         .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
@@ -154,7 +156,8 @@ pub(crate) async fn retry_history_gap(
     }
     // Run inside a detached task so if the browser refreshes or disconnects mid-retry, Chrome still
     // parks safely at `about:blank` and `SyncPhaseGuard` restores `CollectorPhase::LoggedIn`.
-    let collector = Arc::clone(&state.collector);
+    let collector_mgr = state.collector();
+    let collector = Arc::clone(&collector_mgr);
     let (bridged, backfilled_count) =
         tokio::spawn(async move { collector.retry_history_gap(&chat_id).await })
             .await
@@ -163,7 +166,7 @@ pub(crate) async fn retry_history_gap(
     Ok(Json(RetryHistoryGapResponse {
         bridged,
         backfilled_count,
-        status: state.collector.status(),
+        status: collector_mgr.status(),
     }))
 }
 
@@ -181,8 +184,7 @@ pub(crate) async fn dismiss_history_gap(
     if chat_id.is_empty() {
         return Err(ApiError::bad_request("缺少 chat_id"));
     }
-    state
-        .collector
-        .dismiss_history_gap(chat_id, req.after_timestamp);
-    Ok(Json(state.collector.status()))
+    let collector = state.collector();
+    collector.dismiss_history_gap(chat_id, req.after_timestamp);
+    Ok(Json(collector.status()))
 }

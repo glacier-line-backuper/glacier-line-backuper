@@ -14,7 +14,19 @@ use std::collections::BTreeMap;
 #[derive(Debug, Deserialize)]
 pub(crate) struct ExtractedRoom {
     pub title: String,
+    #[serde(default)]
+    pub room_mid: Option<String>,
     pub items: Vec<ExtractedItem>,
+    #[serde(default)]
+    pub avatars: Vec<ExtractedAvatar>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct ExtractedAvatar {
+    pub sender_mid: Option<String>,
+    pub sender_name: Option<String>,
+    pub data_url: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -28,6 +40,7 @@ pub(crate) struct ExtractedItem {
     pub sender_mid: Option<String>,
     pub server_id: Option<String>,
     pub created_time_ms: Option<i64>,
+    pub related_message_id: Option<String>,
     pub reply_quote: Option<String>,
     pub time_text: Option<String>,
     pub msg_type: Option<String>,
@@ -60,10 +73,21 @@ impl Cursor {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn build_records(
     chat_id: &str,
     title: &str,
     self_name: &str,
+    items: Vec<ExtractedItem>,
+) -> RoomRecords {
+    build_records_with_meta(chat_id, title, self_name, None, items)
+}
+
+pub(crate) fn build_records_with_meta(
+    chat_id: &str,
+    title: &str,
+    self_name: &str,
+    room_mid: Option<String>,
     mut items: Vec<ExtractedItem>,
 ) -> RoomRecords {
     // In LINE's DOM, consecutive bubbles in the same minute only show the time label on the
@@ -130,12 +154,43 @@ pub(crate) fn build_records(
         messages.push(record);
     }
 
+    // Guarantee chronological oldest -> newest order even if a virtualized offscreen container
+    // lacked bounding-box layout during headless extraction:
+    if messages.windows(2).any(|w| w[0].timestamp > w[1].timestamp) {
+        let mut tagged: Vec<(usize, MessageRecord)> = messages.into_iter().enumerate().collect();
+        let mut i = 0;
+        while i + 1 < tagged.len() {
+            if tagged[i].1.timestamp > tagged[i + 1].1.timestamp {
+                let start = i;
+                while i + 1 < tagged.len() && tagged[i].1.timestamp >= tagged[i + 1].1.timestamp {
+                    i += 1;
+                }
+                tagged[start..=i].reverse();
+            } else {
+                i += 1;
+            }
+        }
+        tagged.sort_by_key(|(_, m)| m.timestamp);
+        let mut old_to_new = vec![0usize; tagged.len()];
+        messages = Vec::with_capacity(tagged.len());
+        for (new_idx, (old_idx, mut rec)) in tagged.into_iter().enumerate() {
+            old_to_new[old_idx] = new_idx;
+            rec.seq = new_idx as u64 + 1;
+            messages.push(rec);
+        }
+        for (idx, _) in &mut media {
+            *idx = old_to_new[*idx];
+        }
+    }
+
     RoomRecords {
         chat: ChatInfo {
             chat_id: chat_id.to_string(),
             title: title.to_string(),
             is_group: members.len() > 2,
             members: members.into_values().collect(),
+            line_room_mid: room_mid.filter(|m| !m.trim().is_empty()),
+            previous_titles: Vec::new(),
         },
         messages,
         media,
@@ -268,6 +323,17 @@ fn message_record(
         None => (cursor.timestamp(), TimestampPrecision::Minute),
     };
 
+    let quote = non_blank(item.reply_quote);
+    let reply_to = match non_blank(item.related_message_id) {
+        Some(rid) => Some(format!("line_{rid}")),
+        None => quote.clone(),
+    };
+    let raw = if reply_to.as_deref().is_some_and(|r| r.starts_with("line_")) {
+        quote.map(|q| serde_json::json!({ "reply_quote": q }))
+    } else {
+        None
+    };
+
     MessageRecord {
         id: match non_blank(item.server_id) {
             Some(id) => format!("line_{id}"),
@@ -277,7 +343,8 @@ fn message_record(
         sender,
         msg_type: MessageType::from_db_str(item.msg_type.as_deref().unwrap_or("text")),
         text: item.text,
-        reply_to: non_blank(item.reply_quote),
+        reply_to,
+        raw,
         ..blank_record(seq, timestamp)
     }
 }

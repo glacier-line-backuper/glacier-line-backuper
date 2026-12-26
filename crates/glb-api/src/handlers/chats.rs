@@ -127,11 +127,11 @@ pub(crate) async fn import_txt(
     State(state): State<AppState>,
     Json(req): Json<ImportTxtRequest>,
 ) -> Result<Json<ImportResult>, ApiError> {
-    let store = std::sync::Arc::clone(&state.store);
+    let store = state.store();
     let parsed = blocking(move || parse_import(&store, req))
         .await
         .map_err(ApiError::into_bad_request)?;
-    let collector = std::sync::Arc::clone(&state.collector);
+    let collector = state.collector();
     let result = state
         .with_store(move |store| {
             let existing = store.read_messages_jsonl_on_disk(&parsed.chat.chat_id)?;

@@ -1,15 +1,19 @@
 import {
+  ChevronUp,
   FileUp,
   Image as ImageIcon,
   LayoutDashboard,
   LucideIcon,
   MessageSquare,
+  Plus,
   QrCode,
   Search,
   Settings,
-  Snowflake,
+  Trash2,
+  UserCircle2,
 } from 'lucide-react';
-import { Capabilities, CollectorStatus } from '../api';
+import { FormEvent, useState } from 'react';
+import { AccountProfile, Capabilities, CollectorStatus } from '../api';
 import { useApp } from '../AppContext';
 import { isCollectorBusy } from '../hooks/useCollector';
 import { MessageDict } from '../i18n';
@@ -31,16 +35,45 @@ interface SidebarProps {
   onSelect: (tab: Tab) => void;
   caps: Capabilities | null;
   collector: CollectorStatus | null;
+  accounts: AccountProfile[];
+  onSwitchAccount: (accountId: string) => Promise<void>;
+  onCreateAccount: (label: string) => Promise<void>;
+  onRemoveAccount: (accountId: string) => Promise<void>;
 }
 
-export function Sidebar({ tab, onSelect, caps, collector }: SidebarProps) {
+export function Sidebar({
+  tab,
+  onSelect,
+  caps,
+  collector,
+  accounts,
+  onSwitchAccount,
+  onCreateAccount,
+  onRemoveAccount,
+}: SidebarProps) {
   const { t } = useApp();
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [newLabel, setNewLabel] = useState('');
+  const activeAccount = accounts.find((a) => a.active);
+  const activeDisplay =
+    collector?.account_name ||
+    activeAccount?.account_name ||
+    activeAccount?.label ||
+    'LINE 帳號';
+
+  const handleAdd = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = newLabel.trim();
+    setNewLabel('');
+    setMenuOpen(false);
+    await onCreateAccount(trimmed);
+  };
+
   return (
     <aside className="sidebar">
       <div className="brand">
-        <Snowflake size={20} color="#38bdf8" />
-        <span>Glacier</span>
-        <span className="brand-badge">GLB</span>
+        <img src="/logo.png" alt="Glacier Line Backuper" className="brand-logo" />
+        <span>Glacier Line Backuper</span>
       </div>
 
       {TABS.map(({ id, icon: Icon, label }) => (
@@ -56,7 +89,166 @@ export function Sidebar({ tab, onSelect, caps, collector }: SidebarProps) {
         </button>
       ))}
 
-      <div className="sidebar-footer">
+      <div className="sidebar-footer" style={{ position: 'relative' }}>
+        {menuOpen && (
+          <div
+            style={{
+              position: 'absolute',
+              bottom: '100%',
+              left: 4,
+              right: 4,
+              marginBottom: 8,
+              background: '#131c2e',
+              border: '1px solid rgba(148, 163, 184, 0.25)',
+              borderRadius: 12,
+              padding: 10,
+              boxShadow: '0 14px 32px rgba(0, 0, 0, 0.45)',
+              zIndex: 40,
+            }}
+          >
+            <div
+              style={{
+                fontSize: 11,
+                fontWeight: 700,
+                color: '#94a3b8',
+                marginBottom: 8,
+                padding: '0 4px',
+              }}
+            >
+              {t.accountSwitchLabel}
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 10 }}>
+              {accounts.map((acct) => {
+                const display = acct.account_name
+                  ? `${acct.account_name} (${acct.label})`
+                  : acct.label;
+                return (
+                  <div
+                    key={acct.id}
+                    style={{ display: 'flex', alignItems: 'center', gap: 4 }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        void onSwitchAccount(acct.id);
+                      }}
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        textAlign: 'left',
+                        padding: '7px 9px',
+                        borderRadius: 8,
+                        border: 'none',
+                        cursor: 'pointer',
+                        fontSize: 12,
+                        fontWeight: acct.active ? 700 : 500,
+                        background: acct.active
+                          ? 'rgba(56, 189, 248, 0.22)'
+                          : 'rgba(255, 255, 255, 0.04)',
+                        color: acct.active ? '#38bdf8' : '#e2e8f0',
+                      }}
+                      className="ellipsis"
+                      title={acct.backup_dir}
+                    >
+                      {acct.active ? '● ' : ''}
+                      {display}
+                    </button>
+                    {acct.id !== 'default' && (
+                      <button
+                        type="button"
+                        title="Remove account from list"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          void onRemoveAccount(acct.id);
+                        }}
+                        style={{
+                          border: 'none',
+                          background: 'transparent',
+                          color: '#94a3b8',
+                          cursor: 'pointer',
+                          padding: 5,
+                        }}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <form onSubmit={(e) => void handleAdd(e)} style={{ display: 'flex', gap: 5 }}>
+              <input
+                value={newLabel}
+                onChange={(e) => setNewLabel(e.target.value)}
+                placeholder={t.accountAddPlaceholder}
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  padding: '6px 8px',
+                  borderRadius: 7,
+                  border: '1px solid rgba(148, 163, 184, 0.28)',
+                  background: '#0b1120',
+                  color: '#f1f5f9',
+                  fontSize: 12,
+                }}
+              />
+              <button
+                type="submit"
+                title={t.accountAddBtn}
+                style={{
+                  padding: '6px 9px',
+                  borderRadius: 7,
+                  border: 'none',
+                  background: '#0ea5e9',
+                  color: '#ffffff',
+                  cursor: 'pointer',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                }}
+              >
+                <Plus size={14} />
+              </button>
+            </form>
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={() => setMenuOpen((o) => !o)}
+          style={{
+            width: '100%',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            padding: '8px 10px',
+            marginBottom: 8,
+            borderRadius: 9,
+            border: '1px solid rgba(255, 255, 255, 0.1)',
+            background: 'rgba(255, 255, 255, 0.05)',
+            color: '#e2e8f0',
+            fontSize: 12,
+            fontWeight: 600,
+            cursor: 'pointer',
+            textAlign: 'left',
+          }}
+          title={t.accountSwitchLabel}
+        >
+          <UserCircle2 size={16} color="#38bdf8" style={{ flexShrink: 0 }} />
+          <span className="ellipsis" style={{ flex: 1 }}>
+            {activeDisplay}
+          </span>
+          <ChevronUp
+            size={14}
+            style={{
+              flexShrink: 0,
+              opacity: 0.75,
+              transform: menuOpen ? 'rotate(180deg)' : 'none',
+            }}
+          />
+        </button>
+
         <div>{caps?.edition === 'server' ? t.editionServer : t.editionDesktop}</div>
         {caps && <div>v{caps.version}</div>}
       </div>

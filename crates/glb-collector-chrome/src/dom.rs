@@ -5,8 +5,8 @@ use crate::records::ExtractedRoom;
 use crate::rules::RuleSelectors;
 use anyhow::{Context, Result, bail};
 use chromiumoxide::page::Page;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -15,6 +15,36 @@ use tokio::time::sleep;
 
 /// Images fetched per capture; later captures pick up the rest.
 const MEDIA_BUDGET: u32 = 40;
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RoomMediaOpts {
+    pub save_stickers: bool,
+    pub download_images: bool,
+    pub download_videos: bool,
+    pub download_files: bool,
+    pub download_stickers: bool,
+}
+
+impl RoomMediaOpts {
+    #[cfg(test)]
+    pub(crate) fn all(enabled: bool) -> Self {
+        Self {
+            save_stickers: true,
+            download_images: enabled,
+            download_videos: enabled,
+            download_files: enabled,
+            download_stickers: enabled,
+        }
+    }
+
+    pub(crate) fn any_media_enabled(self) -> bool {
+        self.download_images
+            || self.download_videos
+            || self.download_files
+            || (self.save_stickers && self.download_stickers)
+    }
+}
 
 pub(crate) struct LinePage {
     page: Page,
@@ -131,17 +161,31 @@ impl LinePage {
         bail!("聊天室畫面未在時限內切換")
     }
 
+    #[cfg(test)]
     pub(crate) async fn extract_room(
         &self,
         fallback_title: &str,
         with_media: bool,
     ) -> Result<ExtractedRoom> {
-        let budget = if with_media { MEDIA_BUDGET } else { 0 };
+        self.extract_room_with_opts(fallback_title, RoomMediaOpts::all(with_media))
+            .await
+    }
+
+    pub(crate) async fn extract_room_with_opts(
+        &self,
+        fallback_title: &str,
+        opts: RoomMediaOpts,
+    ) -> Result<ExtractedRoom> {
+        let budget = if opts.any_media_enabled() {
+            MEDIA_BUDGET
+        } else {
+            0
+        };
         for attempt in 0..5 {
             let room: ExtractedRoom = self
                 .call(
                     include_str!("js/extract_room.js"),
-                    &[json!(fallback_title), json!(budget)],
+                    &[json!(fallback_title), json!(budget), json!(opts)],
                 )
                 .await?;
             if attempt == 4 || room.items.iter().any(|i| i.item_kind == "message") {
@@ -197,6 +241,68 @@ impl LinePage {
         }
         Ok(None)
     }
+
+    /// Trigger LINE's native Letter-Sealing full-resolution original media download (`Az.save`)
+    /// for an image or video message identified by `server_id`, waiting up to ~9 seconds for the
+    /// file to land in `download_dir`. Returns `Ok(None)` if the media has expired or cannot be
+    /// downloaded directly (in which case the caller falls back to the preview thumbnail).
+    pub(crate) async fn download_original_media(
+        &self,
+        download_dir: &Path,
+        server_id: &str,
+    ) -> Result<Option<(String, Vec<u8>)>> {
+        clear_download_dir(download_dir)?;
+        let triggered: bool = self
+            .call(
+                include_str!("js/download_original_media.js"),
+                &[json!(server_id)],
+            )
+            .await?;
+        if !triggered {
+            return Ok(None);
+        }
+
+        let mut last_size = None;
+        for _ in 0..22 {
+            sleep(Duration::from_millis(400)).await;
+            let Some((name, path)) = find_any_finished_download(download_dir)? else {
+                continue;
+            };
+            let size = fs::metadata(&path)?.len();
+            if size > 0 && last_size == Some(size) {
+                let bytes = fs::read(&path).context("Failed to read downloaded original media")?;
+                let _ = fs::remove_file(&path);
+                return Ok(Some((name, bytes)));
+            }
+            last_size = Some(size);
+        }
+        Ok(None)
+    }
+}
+
+fn clear_download_dir(download_dir: &Path) -> Result<()> {
+    if download_dir.exists() {
+        for entry in fs::read_dir(download_dir)?.flatten() {
+            let _ = fs::remove_file(entry.path());
+        }
+    } else {
+        fs::create_dir_all(download_dir)?;
+    }
+    Ok(())
+}
+
+fn find_any_finished_download(dir: &Path) -> Result<Option<(String, std::path::PathBuf)>> {
+    for entry in fs::read_dir(dir)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let in_progress = name.starts_with('.')
+            || [".crdownload", ".tmp"]
+                .iter()
+                .any(|ext| name.ends_with(ext));
+        if !in_progress && entry.path().is_file() {
+            return Ok(Some((name, entry.path())));
+        }
+    }
+    Ok(None)
 }
 
 /// Find the finished download of `expected`. Other files are ignored: a slow download of an

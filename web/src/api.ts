@@ -18,13 +18,43 @@ export interface Capabilities {
   ai_enabled: boolean;
 }
 
+export interface StorageBreakdown {
+  jsonl_bytes: number;
+  media_bytes: number;
+  sticker_bytes: number;
+  avatar_bytes: number;
+  index_db_bytes: number;
+  backup_bytes: number;
+  total_bytes: number;
+}
+
 export interface SystemStatus {
   backup_dir: string;
   is_cloud_synced: boolean;
   free_disk_bytes: number | null;
+  process_memory_bytes: number;
   chat_count: number;
   message_count: number;
+  image_count: number;
+  video_count: number;
+  file_count: number;
+  sticker_count: number;
+  storage: StorageBreakdown;
+  avatar_ids: string[];
   line_pc_installed: boolean;
+}
+
+export interface AccountProfile {
+  id: string;
+  label: string;
+  account_name: string | null;
+  backup_dir: string;
+  active: boolean;
+}
+
+export interface EncryptionStatus {
+  encrypted: boolean;
+  locked: boolean;
 }
 
 export interface AppUpdateCheckResult {
@@ -45,6 +75,8 @@ export interface ChatInfo {
   title: string;
   is_group: boolean;
   members: Sender[];
+  line_room_mid?: string | null;
+  previous_titles?: string[];
 }
 
 export interface ChatSummary {
@@ -92,6 +124,9 @@ export interface MessageRecord {
   edited: boolean;
   reactions: string[];
   source: string;
+  raw?: {
+    reply_quote?: string | null;
+  } | null;
 }
 
 export interface MediaItem {
@@ -139,7 +174,12 @@ export interface CollectorConfig {
   selected_chat_titles: string[];
   excluded_chat_titles: string[];
   self_display_name: string | null;
+  save_stickers?: boolean;
   auto_download_media: boolean;
+  auto_download_images?: boolean;
+  auto_download_videos?: boolean;
+  auto_download_files?: boolean;
+  auto_download_stickers?: boolean;
   preserve_unread_badge?: boolean;
   paused_until: string | null;
 }
@@ -282,6 +322,12 @@ export function buildMediaUrl(chatId: string, relMediaPath: string): string {
   return `${apiBaseUrl}/api/chats/${encodeURIComponent(chatId)}/media/${encodedPath}${qs}`;
 }
 
+export function buildAvatarUrl(senderId: string): string {
+  const { apiBaseUrl, token } = getConfig();
+  const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+  return `${apiBaseUrl}/api/avatars/${encodeURIComponent(senderId)}${qs}`;
+}
+
 export function buildZipExportUrl(chatId: string, selfSender?: string): string {
   const { apiBaseUrl, token } = getConfig();
   const params = new URLSearchParams();
@@ -338,6 +384,42 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   getCapabilities: () => apiFetch<Capabilities>('/api/capabilities'),
   getStatus: () => apiFetch<SystemStatus>('/api/status'),
+  listAccounts: () => apiFetch<AccountProfile[]>('/api/accounts'),
+  createAccount: (label: string) =>
+    apiFetch<AccountProfile[]>('/api/accounts', {
+      method: 'POST',
+      body: JSON.stringify({ label }),
+    }),
+  switchAccount: (account_id: string) =>
+    apiFetch<AccountProfile[]>('/api/accounts/switch', {
+      method: 'POST',
+      body: JSON.stringify({ account_id }),
+    }),
+  removeAccount: (accountId: string) =>
+    apiFetch<AccountProfile[]>(`/api/accounts/${encodeURIComponent(accountId)}`, {
+      method: 'DELETE',
+    }),
+  getEncryptionStatus: () => apiFetch<EncryptionStatus>('/api/encryption/status'),
+  unlockEncryption: (password: string) =>
+    apiFetch<EncryptionStatus>('/api/encryption/unlock', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+  enableEncryption: (password: string) =>
+    apiFetch<EncryptionStatus>('/api/encryption/enable', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+  disableEncryption: (password: string) =>
+    apiFetch<EncryptionStatus>('/api/encryption/disable', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+  openExternalUrl: (url: string) =>
+    apiFetch<{ supported: boolean }>('/api/system/open-url', {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    }),
   listChats: () => apiFetch<ChatSummary[]>('/api/chats'),
   getChat: (chatId: string) =>
     apiFetch<ChatInfo>(`/api/chats/${encodeURIComponent(chatId)}`),
@@ -388,7 +470,7 @@ export const api = {
     );
   },
   listMedia: (chatId?: string) => {
-    const params = new URLSearchParams({ limit: '500' });
+    const params = new URLSearchParams({ limit: '2000' });
     if (chatId) params.set('chat_id', chatId);
     return apiFetch<MediaItem[]>(`/api/media?${params}`);
   },

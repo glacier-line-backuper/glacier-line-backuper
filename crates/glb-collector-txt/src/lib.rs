@@ -280,6 +280,8 @@ pub fn parse_line_txt(
             title: resolved_title,
             is_group,
             members,
+            line_room_mid: None,
+            previous_titles: Vec::new(),
         },
         messages,
     })

@@ -6,7 +6,7 @@ mod tray;
 mod tray_icon;
 
 use anyhow::{Context, Result};
-use glb_api::{ApiConfig, spawn_server};
+use glb_api::{AccountManager, ApiConfig, spawn_server};
 use glb_collector_chrome::CollectorManager;
 use glb_model::Edition;
 use glb_store::BackupStore;
@@ -22,7 +22,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tracing::{error, info};
 
 /// Needed by the exit handler, which runs outside of `setup`.
-static COLLECTOR: OnceLock<Arc<CollectorManager>> = OnceLock::new();
+static ACCOUNTS: OnceLock<Arc<AccountManager>> = OnceLock::new();
 
 fn main() {
     let log_buffer = RingLogBuffer::new();
@@ -60,20 +60,20 @@ fn main() {
                 let handle = app.handle().clone();
                 app.dialog()
                     .message(format!("{err:#}"))
-                    .title("Glacier 無法啟動")
+                    .title("Glacier Line Backuper 無法啟動")
                     .kind(MessageDialogKind::Error)
                     .show(move |_| handle.exit(1));
             }
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("error while building Glacier desktop application");
+        .expect("error while building Glacier Line Backuper desktop application");
 
     app.run(|_app, event| {
         if let RunEvent::Exit = event
-            && let Some(collector) = COLLECTOR.get()
+            && let Some(accounts) = ACCOUNTS.get()
         {
-            tauri::async_runtime::block_on(collector.shutdown_preserve_session());
+            tauri::async_runtime::block_on(accounts.shutdown_all());
         }
     });
 }
@@ -101,7 +101,7 @@ fn start(app: &App, log_buffer: RingLogBuffer) -> Result<()> {
     )
     .with_context(|| {
         format!(
-            "無法開啟備份資料夾 {}。若位於外接硬碟，請確認已連接後再重新開啟 Glacier",
+            "無法開啟備份資料夾 {}。若位於外接硬碟，請確認已連接後再重新開啟 Glacier Line Backuper",
             backup_dir.display()
         )
     })?;
@@ -113,11 +113,19 @@ fn start(app: &App, log_buffer: RingLogBuffer) -> Result<()> {
         settings_path,
         log_buffer,
     });
-    let (api_addr, collector) = tauri::async_runtime::block_on(async {
-        let collector = CollectorManager::new(app_data_dir.join("collector"), Arc::clone(&store));
+    let collector_dir = app_data_dir.join("collector");
+    let (api_addr, accounts) = tauri::async_runtime::block_on(async {
+        let collector = CollectorManager::new(collector_dir.clone(), Arc::clone(&store));
+        let accounts = AccountManager::new(
+            app_data_dir.clone(),
+            Arc::clone(&store),
+            Arc::clone(&collector),
+            collector_dir,
+        )?;
         let config = ApiConfig {
             store,
-            collector: Arc::clone(&collector),
+            collector,
+            accounts: Some(Arc::clone(&accounts)),
             host: Some(host_controls),
             session_token: Some(token.clone()),
             auth_password: None,
@@ -125,22 +133,22 @@ fn start(app: &App, log_buffer: RingLogBuffer) -> Result<()> {
             static_web_dir: None,
         };
         let addr = spawn_server(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), config).await?;
-        Ok::<_, anyhow::Error>((addr, collector))
+        Ok::<_, anyhow::Error>((addr, accounts))
     })?;
-    let _ = COLLECTOR.set(Arc::clone(&collector));
+    let _ = ACCOUNTS.set(Arc::clone(&accounts));
 
     let bootstrap = serde_json::json!({
         "apiBaseUrl": format!("http://{api_addr}"),
         "token": token,
     });
     create_main_window(app, &bootstrap)?;
-    tray::create(app, &collector)?;
+    tray::create(app, &accounts)?;
     Ok(())
 }
 
 fn create_main_window(app: &App, bootstrap: &serde_json::Value) -> tauri::Result<()> {
     let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-        .title("Glacier for LINE")
+        .title("Glacier Line Backuper")
         .inner_size(1120.0, 760.0)
         .min_inner_size(860.0, 560.0)
         .initialization_script(format!("window.__GLB_BOOTSTRAP__ = {bootstrap};"))

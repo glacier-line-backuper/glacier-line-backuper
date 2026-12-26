@@ -47,14 +47,16 @@ export function Lightbox({ item, onClose }: { item: MediaRef; onClose: () => voi
         >
           {t.jumpToChat}
         </button>
-        <button
-          type="button"
-          className="btn btn-sm"
-          onClick={() => void download(() => saveMedia(item))}
-        >
-          <Download size={13} />
-          {t.downloadOriginal}
-        </button>
+        {item.kind !== 'image' && (
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => void download(() => saveMedia(item))}
+          >
+            <Download size={13} />
+            {t.saveFileCopy}
+          </button>
+        )}
         <button type="button" className="btn btn-sm" onClick={onClose} aria-label="Close">
           <X size={13} />
         </button>

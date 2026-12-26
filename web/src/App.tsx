@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AccountProfile,
   api,
   Capabilities,
   ChatSummary,
+  EncryptionStatus,
   hasInjectedDesktopToken,
   hasServerSessionToken,
   onUnauthorized,
@@ -15,6 +17,7 @@ import { ImportWidget } from './components/ImportWidget';
 import { Lightbox } from './components/Lightbox';
 import { LoginScreen } from './components/LoginScreen';
 import { Sidebar, Tab } from './components/Sidebar';
+import { VaultUnlockScreen } from './components/VaultUnlockScreen';
 import { Wizard } from './components/Wizard';
 import { useCollector } from './hooks/useCollector';
 import { useSelfNames } from './hooks/useSelfNames';
@@ -38,6 +41,8 @@ export function App() {
   const t = messages[locale] ?? messages['zh-TW'];
 
   const [access, setAccess] = useState<'checking' | 'locked' | 'open'>('checking');
+  const [encryption, setEncryption] = useState<EncryptionStatus | null>(null);
+  const [accounts, setAccounts] = useState<AccountProfile[]>([]);
   const [tab, setTab] = useState<Tab>('overview');
   const [caps, setCaps] = useState<Capabilities | null>(null);
   const [status, setStatus] = useState<SystemStatus | null>(null);
@@ -99,6 +104,16 @@ export function App() {
   }, []);
 
   const refreshCoreData = useCallback(async () => {
+    const [nextEnc, nextAccounts] = await Promise.all([
+      api.getEncryptionStatus(),
+      api.listAccounts(),
+    ]);
+    setEncryption(nextEnc);
+    setAccounts(nextAccounts);
+    if (nextEnc.locked) {
+      setChats([]);
+      return;
+    }
     const [nextCaps, nextStatus, nextChats] = await Promise.all([
       api.getCapabilities(),
       api.getStatus(),
@@ -108,10 +123,14 @@ export function App() {
     setStatus(nextStatus);
     setChats(nextChats);
     setDataRevision((r) => r + 1);
-    setChatTarget((prev) => prev ?? (nextChats[0] ? { chatId: nextChats[0].chat_id } : null));
+    setChatTarget((prev) => {
+      if (prev && nextChats.some((c) => c.chat_id === prev.chatId)) return prev;
+      return nextChats[0] ? { chatId: nextChats[0].chat_id } : null;
+    });
   }, []);
 
-  const collectorCtl = useCollector(access === 'open', run, load);
+  const vaultUnlocked = access === 'open' && encryption !== null && !encryption.locked;
+  const collectorCtl = useCollector(vaultUnlocked, run, load);
   const { collector } = collectorCtl;
   const lastSyncAt = collector?.last_sync?.finished_at ?? null;
   const refreshKey = `${lastSyncAt ?? ''}:${dataRevision}`;
@@ -127,14 +146,14 @@ export function App() {
     if (accountName) adoptDefaultSelf(accountName);
   }, [accountName, adoptDefaultSelf]);
 
-  // Offer the wizard once, if there is no backup yet.
+  // Offer the wizard once, if there is no backup yet and the vault is unlocked.
   const wizardOffered = useRef(false);
   useEffect(() => {
-    if (chats && !wizardOffered.current) {
+    if (vaultUnlocked && chats && !wizardOffered.current) {
       wizardOffered.current = true;
       if (!onboarded && chats.length === 0) setWizardOpen(true);
     }
-  }, [chats, onboarded]);
+  }, [vaultUnlocked, chats, onboarded]);
 
   const openChat = useCallback((chatId: string, seq?: number) => {
     setChatTarget({ chatId, seq });
@@ -170,6 +189,20 @@ export function App() {
     await refreshCoreData();
   };
 
+  const handleAccountChange = async (action: () => Promise<AccountProfile[]>) => {
+    await run(async () => {
+      const nextAccounts = await action();
+      setAccounts(nextAccounts);
+      setChatTarget(null);
+      setLightbox(null);
+      await refreshCoreData();
+      const nextEnc = await api.getEncryptionStatus();
+      if (!nextEnc.locked) {
+        await collectorCtl.runAction(api.getCollectorStatus);
+      }
+    });
+  };
+
   if (access === 'checking') return null;
   if (access === 'locked') {
     return (
@@ -180,6 +213,17 @@ export function App() {
           setError(null);
           setAccess('open');
         }}
+      />
+    );
+  }
+  if (!encryption) return null;
+  if (encryption.locked) {
+    return (
+      <VaultUnlockScreen
+        t={t}
+        accounts={accounts}
+        onUnlocked={() => void load(refreshCoreData)}
+        onSwitchAccount={(id) => handleAccountChange(() => api.switchAccount(id))}
       />
     );
   }
@@ -208,7 +252,16 @@ export function App() {
   return (
     <AppContext.Provider value={appContext}>
       <div className="layout">
-        <Sidebar tab={tab} onSelect={selectTab} caps={caps} collector={collector} />
+        <Sidebar
+          tab={tab}
+          onSelect={selectTab}
+          caps={caps}
+          collector={collector}
+          accounts={accounts}
+          onSwitchAccount={(id) => handleAccountChange(() => api.switchAccount(id))}
+          onCreateAccount={(label) => handleAccountChange(() => api.createAccount(label))}
+          onRemoveAccount={(id) => handleAccountChange(() => api.removeAccount(id))}
+        />
         <main className="content">
           <Banner kind="info" message={info} onClose={() => setInfo(null)} />
           <Banner kind="error" message={error} onClose={() => setError(null)} />
@@ -216,6 +269,7 @@ export function App() {
           {tab === 'overview' && (
             <OverviewPage
               status={status}
+              encryption={encryption}
               collectorCtl={collectorCtl}
               onOpenAutoBackup={() => setTab('auto')}
             >
@@ -234,6 +288,7 @@ export function App() {
             <ChatsPage
               chats={chatList}
               target={chatTarget}
+              avatarIds={status?.avatar_ids ?? []}
               gaps={collector?.gaps ?? []}
               historyGaps={collector?.history_gaps ?? []}
               canRetryGap={collector?.phase === 'logged_in'}
@@ -259,6 +314,11 @@ export function App() {
             <SettingsPage
               caps={caps}
               status={status}
+              encryption={encryption}
+              onEncryptionChanged={async (next) => {
+                setEncryption(next);
+                await refreshCoreData();
+              }}
               selfNames={selfNames}
               locale={locale}
               onLocaleChange={setLocale}

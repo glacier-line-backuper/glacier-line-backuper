@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, BackupGap, ChatInfo, ChatSummary, HistoryGap, MessageRecord } from '../api';
 import { useApp } from '../AppContext';
 import { Cabinet } from '../components/Cabinet';
 import { ChatList } from '../components/ChatList';
 import { ChatToolbar } from '../components/ChatToolbar';
-import { MessageList } from '../components/MessageList';
+import { MessageList, ReplyJumpTarget } from '../components/MessageList';
 import { SelfNames } from '../hooks/useSelfNames';
 import { useStoredState } from '../hooks/useStoredState';
 import { errorMessage, formatTimestamp } from '../lib/format';
@@ -36,6 +36,7 @@ type PendingScroll =
 interface ChatsPageProps {
   chats: ChatSummary[];
   target: ChatTarget | null;
+  avatarIds: string[];
   gaps: BackupGap[];
   historyGaps: HistoryGap[];
   canRetryGap: boolean;
@@ -50,6 +51,7 @@ interface ChatsPageProps {
 export function ChatsPage({
   chats,
   target,
+  avatarIds,
   gaps,
   historyGaps,
   canRetryGap,
@@ -61,6 +63,7 @@ export function ChatsPage({
 }: ChatsPageProps) {
   const { t, run, load, openChat } = useApp();
   const [conversation, setConversation] = useState<Conversation | null>(null);
+  const [localHighlightSeq, setLocalHighlightSeq] = useState<number | undefined>(undefined);
   const [showCabinet, setShowCabinet] = useStoredState('glb.showCabinet', false, sessionStorage);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pendingScroll = useRef<PendingScroll | null>(null);
@@ -68,7 +71,10 @@ export function ChatsPage({
   const attachTargetId = useRef<string | undefined>(undefined);
   const loadingMore = useRef(false);
 
+  const avatarIdSet = useMemo(() => new Set(avatarIds), [avatarIds]);
+
   useEffect(() => {
+    setLocalHighlightSeq(target?.seq);
     if (!target) {
       setConversation(null);
       return;
@@ -177,6 +183,63 @@ export function ChatsPage({
     });
   };
 
+  /** Jump to the message referenced by a reply quote (scrolling directly if already loaded, or
+   * fetching `aroundId` / searching the chat if outside the loaded window). */
+  const handleJumpToReply = useCallback(
+    (jump: ReplyJumpTarget) => {
+      const shown = conversationRef.current;
+      if (!shown) return;
+      const chatId = shown.info.chat_id;
+
+      if (jump.targetSeq !== undefined) {
+        setLocalHighlightSeq(jump.targetSeq);
+        scrollToMessage(jump.targetSeq, 'center');
+        return;
+      }
+
+      if (jump.targetId) {
+        const targetId = jump.targetId;
+        void run(async () => {
+          const around = await api.getMessages(chatId, {
+            aroundId: targetId,
+            limit: INITIAL_MESSAGES,
+          });
+          const found = around.find((m) => m.id === targetId);
+          if (found) {
+            const lastSeq = around.at(-1)?.seq;
+            const newer =
+              lastSeq !== undefined
+                ? await api.getMessages(chatId, { afterSeq: lastSeq, limit: 1 })
+                : [];
+            setLocalHighlightSeq(found.seq);
+            pendingScroll.current = { to: 'message', seq: found.seq };
+            setConversation({ info: shown.info, messages: around, hasNewer: newer.length > 0 });
+            return;
+          }
+          if (jump.quoteText) {
+            const snippet = jump.quoteText.slice(0, 24).trim();
+            if (snippet.length >= 2) {
+              const hits = await api.search(snippet, chatId);
+              if (hits[0]) openChat(chatId, hits[0].message.seq);
+            }
+          }
+        });
+        return;
+      }
+
+      if (jump.quoteText) {
+        const snippet = jump.quoteText.slice(0, 24).trim();
+        if (snippet.length >= 2) {
+          void run(async () => {
+            const hits = await api.search(snippet, chatId);
+            if (hits[0]) openChat(chatId, hits[0].message.seq);
+          });
+        }
+      }
+    },
+    [run, openChat]
+  );
+
   /** Ask for files; without `messageId` the server finds the matching message for each of them. */
   const pickAttachments = useCallback((messageId?: string) => {
     const input = attachInputRef.current;
@@ -233,7 +296,10 @@ export function ChatsPage({
               cabinetOpen={showCabinet}
               onToggleCabinet={() => setShowCabinet((open) => !open)}
               onAttach={() => pickAttachments()}
-              onJumpToSeq={(seq) => scrollToMessage(seq, 'start')}
+              onJumpToSeq={(seq) => {
+                setLocalHighlightSeq(seq);
+                scrollToMessage(seq, 'start');
+              }}
             />
             {latestGap && (
               <div className="gap-strip">
@@ -307,9 +373,11 @@ export function ChatsPage({
                 )}
                 <MessageList
                   messages={conversation.messages}
-                  highlightSeq={target?.seq}
+                  highlightSeq={localHighlightSeq}
                   selfName={selfNames.selfFor(conversation.info.chat_id)}
+                  avatarIds={avatarIdSet}
                   onAttach={pickAttachments}
+                  onJumpToReply={handleJumpToReply}
                 />
                 {conversation.hasNewer && (
                   <div className="load-more">
@@ -338,5 +406,5 @@ export function ChatsPage({
 }
 
 function scrollToMessage(seq: number, block: ScrollLogicalPosition) {
-  document.getElementById(`msg-seq-${seq}`)?.scrollIntoView({ block });
+  document.getElementById(`msg-seq-${seq}`)?.scrollIntoView({ block, behavior: 'smooth' });
 }

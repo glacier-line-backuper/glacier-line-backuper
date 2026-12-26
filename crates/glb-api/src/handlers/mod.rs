@@ -1,5 +1,7 @@
+pub(crate) mod accounts;
 pub(crate) mod chats;
 pub(crate) mod collector;
+pub(crate) mod encryption;
 pub(crate) mod media;
 pub(crate) mod public;
 pub(crate) mod system;

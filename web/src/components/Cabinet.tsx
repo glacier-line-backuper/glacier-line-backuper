@@ -6,6 +6,7 @@ import { saveMedia } from '../lib/download';
 import { formatBytes, formatTimestamp } from '../lib/format';
 import { mediaFileName, toMediaRef } from '../lib/media';
 import { MediaThumb } from './MediaThumb';
+import { handleExternalLinkClick } from './RichText';
 
 type CabinetTab = 'photos' | 'files' | 'links';
 
@@ -96,7 +97,7 @@ export function Cabinet({ chatId, refreshKey }: CabinetProps) {
                   className="btn btn-sm"
                   onClick={() => void download(() => saveMedia(ref))}
                 >
-                  {t.downloadOriginal}
+                  {t.saveFileCopy}
                 </button>
                 <button
                   type="button"
@@ -118,6 +119,7 @@ export function Cabinet({ chatId, refreshKey }: CabinetProps) {
                 rel="noopener noreferrer"
                 className="msg-link"
                 style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                onClick={(e) => handleExternalLinkClick(e, link.url)}
               >
                 <ExternalLink size={12} style={{ flexShrink: 0 }} />
                 <span>{link.url}</span>

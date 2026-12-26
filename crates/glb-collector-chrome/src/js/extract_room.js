@@ -1,4 +1,13 @@
-async (S, fallbackTitle, mediaBudget) => {
+async (S, fallbackTitle, mediaBudget, rawOpts) => {
+    const opts = Object.assign(
+        {
+            saveStickers: true,
+            downloadImages: true,
+            downloadVideos: true,
+            downloadStickers: true,
+        },
+        rawOpts || {}
+    );
     const room = document.querySelector(S.chatroom_root) || document.body;
     const headerEl = document.querySelector(S.chatroom_header_title);
     const title = (headerEl && headerEl.innerText.trim()) || fallbackTitle;
@@ -8,11 +17,13 @@ async (S, fallbackTitle, mediaBudget) => {
         const timer = setTimeout(() => ctrl.abort(), timeoutMs);
         try {
             const resp = await fetch(url, { signal: ctrl.signal });
+            if (!resp.ok) return null;
             const blob = await resp.blob();
-            if (blob.size > maxBytes) return null;
+            if (!blob || blob.size === 0 || blob.size > maxBytes) return null;
             return await new Promise((resolve) => {
                 const reader = new FileReader();
-                reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+                reader.onloadend = () =>
+                    resolve(typeof reader.result === 'string' ? reader.result : null);
                 reader.onerror = () => resolve(null);
                 reader.readAsDataURL(blob);
             });
@@ -21,30 +32,41 @@ async (S, fallbackTitle, mediaBudget) => {
         }
     }
 
-    async function imgToDataUrl(img) {
+    async function imgToDataUrl(img, maxDim = 0) {
         if (!img || !img.src) return null;
-        if (img.src.startsWith('data:image/')) return img.src;
-        try {
-            return await fetchBlobWithTimeout(img.src, 15 * 1024 * 1024);
-        } catch (_) {
+        if (img.src.startsWith('data:image/') && maxDim === 0) return img.src;
+        if (maxDim > 0 && img.naturalWidth > 0 && img.naturalHeight > 0) {
             try {
-                if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-                    const c = document.createElement('canvas');
-                    c.width = img.naturalWidth;
-                    c.height = img.naturalHeight;
-                    c.getContext('2d').drawImage(img, 0, 0);
-                    return c.toDataURL('image/png');
-                }
+                const scale = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
+                const w = Math.max(1, Math.round(img.naturalWidth * scale));
+                const h = Math.max(1, Math.round(img.naturalHeight * scale));
+                const c = document.createElement('canvas');
+                c.width = w;
+                c.height = h;
+                c.getContext('2d').drawImage(img, 0, 0, w, h);
+                return c.toDataURL('image/jpeg', 0.85);
             } catch (_) {}
-            return null;
         }
+        try {
+            const fetched = await fetchBlobWithTimeout(img.src, 15 * 1024 * 1024);
+            if (fetched) return fetched;
+        } catch (_) {}
+        try {
+            if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                const c = document.createElement('canvas');
+                c.width = img.naturalWidth;
+                c.height = img.naturalHeight;
+                c.getContext('2d').drawImage(img, 0, 0);
+                return c.toDataURL('image/png');
+            }
+        } catch (_) {}
+        return null;
     }
 
-    // Query date dividers, system notices, and message rows in DOM document order
     const combinedSelector = `${S.date_divider}, ${S.system_message}, ${S.message_row}`;
     const rawNodes = Array.from(room.querySelectorAll(combinedSelector));
 
-    // Filter out nested matches (keep outermost matched message_row)
+    // Keep outermost matched message_row so nested sub-elements are not double-counted.
     const filtered = rawNodes.filter((el) => {
         for (let p = el.parentElement; p && p !== room; p = p.parentElement) {
             if (p.matches && p.matches(S.message_row)) return false;
@@ -52,25 +74,39 @@ async (S, fallbackTitle, mediaBudget) => {
         return true;
     });
 
-    // LINE Chrome extension renders `.message_list` with `flex-direction: column-reverse`
-    // (newest node first in DOM, oldest last). Sort strictly by visual top-to-bottom
-    // Y coordinate (`getBoundingClientRect().top`) so we ALWAYS emit oldest -> newest
-    // with every date divider preceding its day's messages!
-    const listEl = room.querySelector('.message_list') || room;
-    const isColReverse = getComputedStyle(listEl).flexDirection === 'column-reverse';
+    // Walk ALL ancestors of the first item up to `room` to detect CSS Module `column-reverse`
+    // containers (`messageList-module__*`), sorting strictly oldest (top) -> newest (bottom).
+    let isColReverse = false;
+    if (filtered.length > 0) {
+        for (let p = filtered[0].parentElement; p && p !== document.body; p = p.parentElement) {
+            if (getComputedStyle(p).flexDirection === 'column-reverse') {
+                isColReverse = true;
+                break;
+            }
+            if (p === room) break;
+        }
+    }
     const nodes = filtered
-        .map((el, domIdx) => ({ el, domIdx, top: el.getBoundingClientRect().top }))
+        .map((el, domIdx) => {
+            const rect = el.getBoundingClientRect();
+            return {
+                el,
+                domIdx,
+                top: rect.top,
+                hasLayout: rect.height > 0 || rect.width > 0,
+            };
+        })
         .sort((a, b) => {
-            if (Math.abs(a.top - b.top) > 0.5) return a.top - b.top;
-            return isColReverse ? (b.domIdx - a.domIdx) : (a.domIdx - b.domIdx);
+            if (a.hasLayout && b.hasLayout && Math.abs(a.top - b.top) > 0.5) {
+                return a.top - b.top;
+            }
+            return isColReverse ? b.domIdx - a.domIdx : a.domIdx - b.domIdx;
         })
         .map((x) => x.el);
 
-    const items = [];
-    let imgBudget = mediaBudget;
-    const imgStartIdx = Math.max(0, nodes.length - 35);
+    let detectedRoomMid = null;
 
-    function extractFiberMeta(el) {
+    function extractFiberMeta(el, isSelf) {
         try {
             let node = el;
             for (let d = 0; d < 4 && node; d++, node = node.parentElement) {
@@ -79,7 +115,7 @@ async (S, fallbackTitle, mediaBudget) => {
                 );
                 if (!fk) continue;
                 let fiber = node[fk];
-                for (let hop = 0; hop < 14 && fiber; hop++, fiber = fiber.return) {
+                for (let hop = 0; hop < 16 && fiber; hop++, fiber = fiber.return) {
                     const p = fiber.memoizedProps;
                     if (!p || typeof p !== 'object') continue;
                     const cand = p.message || p.msg || p.chatMessage || p.item || p;
@@ -87,7 +123,22 @@ async (S, fallbackTitle, mediaBudget) => {
                         const rawId = cand.id || cand.messageId || cand.serverId;
                         const rawTs = cand.createdTime || cand.deliveredTime || cand.timestamp;
                         const rawFrom = cand.from || cand.fromMid || cand.senderMid;
+                        const rawTo = cand.to || cand.toMid || cand.chatId || cand.roomMid;
+                        const relatedId = cand.relatedMessageId;
                         const meta = cand.contentMetadata || cand.metadata;
+                        if (!detectedRoomMid) {
+                            const rmid =
+                                cand.chatId ||
+                                cand.roomMid ||
+                                (rawTo && /^[cur][0-9a-f]{16,}/i.test(String(rawTo)) && (String(rawTo)[0] !== 'u' || isSelf)
+                                    ? String(rawTo)
+                                    : !isSelf && rawFrom && /^u[0-9a-f]{16,}/i.test(String(rawFrom))
+                                    ? String(rawFrom)
+                                    : null);
+                            if (rmid && /^[cur][0-9a-f]{16,}/i.test(String(rmid))) {
+                                detectedRoomMid = String(rmid);
+                            }
+                        }
                         if (
                             rawId &&
                             (typeof rawId === 'string' || typeof rawId === 'number') &&
@@ -96,7 +147,9 @@ async (S, fallbackTitle, mediaBudget) => {
                             const tsNum = Number(rawTs);
                             const altText =
                                 (meta && (meta.ALT_TEXT || meta.altText)) ||
-                                (typeof cand.text === 'string' && cand.text.trim() ? cand.text.trim() : null);
+                                (typeof cand.text === 'string' && cand.text.trim()
+                                    ? cand.text.trim()
+                                    : null);
                             return {
                                 server_id: String(rawId),
                                 created_time_ms:
@@ -104,6 +157,10 @@ async (S, fallbackTitle, mediaBudget) => {
                                         ? Math.trunc(tsNum)
                                         : null,
                                 sender_mid: rawFrom ? String(rawFrom) : null,
+                                related_message_id:
+                                    relatedId && String(relatedId).length >= 5
+                                        ? String(relatedId)
+                                        : null,
                                 sticker_id: meta && meta.STKID ? String(meta.STKID) : null,
                                 alt_text: altText ? String(altText) : null,
                             };
@@ -141,10 +198,16 @@ async (S, fallbackTitle, mediaBudget) => {
         return null;
     }
 
+    const items = [];
+    const avatars = [];
+    const seenAvatarKeys = new Set();
+    let imgBudget = mediaBudget;
+    const imgStartIdx = Math.max(0, nodes.length - 40);
+
     for (let i = 0; i < nodes.length; i++) {
         const el = nodes[i];
         if (el.matches(S.date_divider)) {
-            items.push({ item_kind: "date", date_text: el.innerText.trim() });
+            items.push({ item_kind: 'date', date_text: el.innerText.trim() });
             continue;
         }
         if (el.matches(S.system_message)) {
@@ -156,7 +219,7 @@ async (S, fallbackTitle, mediaBudget) => {
                 sysText !== '未讀訊息如下' &&
                 sysText !== 'ここから未読メッセージ'
             ) {
-                items.push({ item_kind: "system", text: sysText });
+                items.push({ item_kind: 'system', text: sysText });
             }
             continue;
         }
@@ -166,12 +229,33 @@ async (S, fallbackTitle, mediaBudget) => {
         const timeEl = el.querySelector(S.send_time);
         const sender = senderEl ? senderEl.innerText.trim() : null;
         const timeText = timeEl ? timeEl.innerText.trim() : null;
-        const fmeta = extractFiberMeta(el);
+        const fmeta = extractFiberMeta(el, isSelf);
         const replyQuote = extractReplyQuote(el);
+
+        // Capture sender avatar once per unique sender inside this room:
+        if (!isSelf) {
+            const avatarKey = (fmeta && fmeta.sender_mid) || sender;
+            if (avatarKey && !seenAvatarKeys.has(avatarKey) && avatars.length < 25) {
+                const avatarImg = el.querySelector('[class*="profileImage-module__"] img');
+                if (avatarImg && avatarImg.src) {
+                    seenAvatarKeys.add(avatarKey);
+                    const avatarUrl = await imgToDataUrl(avatarImg, 96);
+                    if (avatarUrl) {
+                        avatars.push({
+                            sender_mid: fmeta ? fmeta.sender_mid : null,
+                            sender_name: sender,
+                            data_url: avatarUrl,
+                        });
+                    }
+                }
+            }
+        }
+
         const baseMeta = {
             sender_mid: fmeta ? fmeta.sender_mid : null,
             server_id: fmeta ? fmeta.server_id : null,
             created_time_ms: fmeta ? fmeta.created_time_ms : null,
+            related_message_id: fmeta ? fmeta.related_message_id : null,
             reply_quote: replyQuote,
         };
 
@@ -186,23 +270,26 @@ async (S, fallbackTitle, mediaBudget) => {
         if (imgs.length > 0) {
             for (let k = 0; k < imgs.length; k++) {
                 const img = imgs[k];
+                const itemWrap = img.closest && img.closest('[data-message-id]');
+                const itemServerId =
+                    (itemWrap && itemWrap.getAttribute('data-message-id')) ||
+                    (baseMeta.server_id && imgs.length > 1
+                        ? `${baseMeta.server_id}_${k}`
+                        : baseMeta.server_id);
                 let dataUrl = null;
-                if (i >= imgStartIdx && imgBudget > 0) {
+                if (opts.downloadImages && i >= imgStartIdx && imgBudget > 0) {
                     dataUrl = await imgToDataUrl(img);
                     if (dataUrl) imgBudget--;
                 }
                 items.push({
-                    item_kind: "message",
+                    item_kind: 'message',
                     is_self: isSelf,
                     sender,
                     ...baseMeta,
-                    server_id:
-                        baseMeta.server_id && imgs.length > 1
-                            ? `${baseMeta.server_id}_${k}`
-                            : baseMeta.server_id,
+                    server_id: itemServerId,
                     time_text: timeText,
-                    msg_type: "image",
-                    text: "圖片",
+                    msg_type: 'image',
+                    text: '圖片',
                     image_data_url: dataUrl,
                 });
             }
@@ -213,8 +300,11 @@ async (S, fallbackTitle, mediaBudget) => {
             (n) => !inReplyQuote(n)
         );
         if (stickerImg) {
+            if (!opts.saveStickers) {
+                continue;
+            }
             let dataUrl = null;
-            if (i >= imgStartIdx && imgBudget > 0) {
+            if (opts.downloadStickers && i >= imgStartIdx && imgBudget > 0) {
                 dataUrl = await imgToDataUrl(stickerImg);
                 if (!dataUrl && fmeta && fmeta.sticker_id) {
                     try {
@@ -227,13 +317,13 @@ async (S, fallbackTitle, mediaBudget) => {
                 if (dataUrl) imgBudget--;
             }
             items.push({
-                item_kind: "message",
+                item_kind: 'message',
                 is_self: isSelf,
                 sender,
                 ...baseMeta,
                 time_text: timeText,
-                msg_type: "sticker",
-                text: "貼圖",
+                msg_type: 'sticker',
+                text: '貼圖',
                 image_data_url: dataUrl,
             });
             continue;
@@ -242,15 +332,15 @@ async (S, fallbackTitle, mediaBudget) => {
         const fileEl = el.querySelector(S.file_name);
         if (fileEl) {
             const sizeEl = el.querySelector('[class*="fileMessageContent-module__size__"]');
-            const fname = fileEl.innerText.trim() || "檔案";
-            const fsize = sizeEl ? sizeEl.innerText.trim() : "";
+            const fname = fileEl.innerText.trim() || '檔案';
+            const fsize = sizeEl ? sizeEl.innerText.trim() : '';
             items.push({
-                item_kind: "message",
+                item_kind: 'message',
                 is_self: isSelf,
                 sender,
                 ...baseMeta,
                 time_text: timeText,
-                msg_type: "file",
+                msg_type: 'file',
                 text: fsize ? `${fname} (${fsize})` : fname,
             });
             continue;
@@ -259,7 +349,7 @@ async (S, fallbackTitle, mediaBudget) => {
         const videoWrap = el.querySelector(S.video_wrap);
         if (videoWrap) {
             let dataUrl = null;
-            if (i >= imgStartIdx && imgBudget > 0) {
+            if (opts.downloadVideos && i >= imgStartIdx && imgBudget > 0) {
                 const vidEl = videoWrap.querySelector('video');
                 const thumbImg = videoWrap.querySelector('img');
                 if (vidEl && vidEl.src && vidEl.src.startsWith('blob:')) {
@@ -273,13 +363,13 @@ async (S, fallbackTitle, mediaBudget) => {
                 if (dataUrl) imgBudget--;
             }
             items.push({
-                item_kind: "message",
+                item_kind: 'message',
                 is_self: isSelf,
                 sender,
                 ...baseMeta,
                 time_text: timeText,
-                msg_type: "video",
-                text: "影片",
+                msg_type: 'video',
+                text: '影片',
                 image_data_url: dataUrl,
             });
             continue;
@@ -288,7 +378,7 @@ async (S, fallbackTitle, mediaBudget) => {
         const audioWrap = el.querySelector(S.audio_wrap);
         if (audioWrap) {
             let dataUrl = null;
-            if (i >= imgStartIdx && imgBudget > 0) {
+            if (opts.downloadFiles !== false && i >= imgStartIdx && imgBudget > 0) {
                 const audEl = audioWrap.querySelector('audio');
                 if (audEl && audEl.src && audEl.src.startsWith('blob:')) {
                     try {
@@ -298,13 +388,13 @@ async (S, fallbackTitle, mediaBudget) => {
                 if (dataUrl) imgBudget--;
             }
             items.push({
-                item_kind: "message",
+                item_kind: 'message',
                 is_self: isSelf,
                 sender,
                 ...baseMeta,
                 time_text: timeText,
-                msg_type: "audio",
-                text: "語音訊息",
+                msg_type: 'audio',
+                text: '語音訊息',
                 image_data_url: dataUrl,
             });
             continue;
@@ -314,12 +404,12 @@ async (S, fallbackTitle, mediaBudget) => {
         const body = textEl ? textEl.innerText : '';
         if (body.trim().length > 0) {
             items.push({
-                item_kind: "message",
+                item_kind: 'message',
                 is_self: isSelf,
                 sender,
                 ...baseMeta,
                 time_text: timeText,
-                msg_type: "text",
+                msg_type: 'text',
                 text: body,
             });
             continue;
@@ -328,12 +418,12 @@ async (S, fallbackTitle, mediaBudget) => {
         const contactEl = el.querySelector('[class*="contactMessageContent-module__name__"]');
         if (contactEl && contactEl.innerText.trim()) {
             items.push({
-                item_kind: "message",
+                item_kind: 'message',
                 is_self: isSelf,
                 sender,
                 ...baseMeta,
                 time_text: timeText,
-                msg_type: "text",
+                msg_type: 'text',
                 text: `[聯絡資訊] ${contactEl.innerText.trim()}`,
             });
             continue;
@@ -369,16 +459,16 @@ async (S, fallbackTitle, mediaBudget) => {
                 richText = fmeta.alt_text.trim();
             }
             items.push({
-                item_kind: "message",
+                item_kind: 'message',
                 is_self: isSelf,
                 sender,
                 ...baseMeta,
                 time_text: timeText,
-                msg_type: "text",
-                text: richText || "[卡片訊息]",
+                msg_type: 'text',
+                text: richText || '[卡片訊息]',
             });
         }
     }
 
-    return { title, items };
+    return { title, room_mid: detectedRoomMid, items, avatars };
 }

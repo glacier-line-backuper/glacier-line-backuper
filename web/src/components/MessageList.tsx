@@ -1,6 +1,6 @@
 import { FileText } from 'lucide-react';
-import { memo, ReactNode } from 'react';
-import { buildMediaUrl, MediaAttachment, MessageRecord } from '../api';
+import { memo, ReactNode, useState } from 'react';
+import { buildAvatarUrl, buildMediaUrl, MediaAttachment, MessageRecord } from '../api';
 import { useApp } from '../AppContext';
 import { saveMedia } from '../lib/download';
 import { formatBytes, formatTimeOnly } from '../lib/format';
@@ -9,18 +9,28 @@ import { LinkifiedText } from './RichText';
 
 const ATTACHABLE_TYPES = ['image', 'video', 'gif', 'audio', 'file'];
 
+export interface ReplyJumpTarget {
+  targetSeq?: number;
+  targetId?: string;
+  quoteText?: string;
+}
+
 interface MessageListProps {
   messages: MessageRecord[];
   highlightSeq?: number;
   selfName: string;
+  avatarIds: ReadonlySet<string>;
   onAttach: (messageId: string) => void;
+  onJumpToReply: (target: ReplyJumpTarget) => void;
 }
 
 export const MessageList = memo(function MessageList({
   messages,
   highlightSeq,
   selfName,
+  avatarIds,
   onAttach,
+  onJumpToReply,
 }: MessageListProps) {
   const self = selfName.trim();
   const byId = new Map(messages.map((m) => [m.id, m]));
@@ -32,7 +42,8 @@ export const MessageList = memo(function MessageList({
     return self !== '' && (trimmed === self || trimmed === '本人');
   };
 
-  for (const m of messages) {
+  for (let idx = 0; idx < messages.length; idx++) {
+    const m = messages[idx];
     const date = m.timestamp.slice(0, 10);
     if (date !== prev?.timestamp.slice(0, 10)) {
       rows.push(
@@ -59,11 +70,13 @@ export const MessageList = memo(function MessageList({
         <MessageRow
           key={m.seq}
           message={m}
-          quote={quoteText(m, byId)}
+          reply={resolveReply(m, messages, idx, byId)}
+          hasAvatar={avatarIds.has(m.sender.id)}
           isSelf={isSelf}
           isGrouped={isGrouped}
           isHighlighted={m.seq === highlightSeq}
           onAttach={onAttach}
+          onJumpToReply={onJumpToReply}
         />
       )
     );
@@ -71,33 +84,99 @@ export const MessageList = memo(function MessageList({
   return rows;
 });
 
-/** `reply_to` holds either the ID of the original message or the quoted text itself. */
-function quoteText(m: MessageRecord, byId: Map<string, MessageRecord>): string | null {
-  if (!m.reply_to?.startsWith('line_')) return m.reply_to;
-  const original = byId.get(m.reply_to);
-  return original
-    ? `${original.sender.display_name}: ${original.text ?? `[${original.type}]`}`
-    : null;
+interface ResolvedReply {
+  quote: string;
+  jump: ReplyJumpTarget;
+}
+
+/** Resolve `reply_to` (either authoritative `line_<id>` or quoted text `"Sender: Text"`) to both
+ * display text and a clickable jump target. */
+function resolveReply(
+  m: MessageRecord,
+  messages: MessageRecord[],
+  currentIdx: number,
+  byId: Map<string, MessageRecord>
+): ResolvedReply | null {
+  const replyTo = m.reply_to?.trim();
+  if (!replyTo) return null;
+
+  if (replyTo.startsWith('line_')) {
+    const original = byId.get(replyTo);
+    if (original) {
+      return {
+        quote: `${original.sender.display_name}: ${original.text ?? `[${original.type}]`}`,
+        jump: { targetSeq: original.seq, targetId: original.id },
+      };
+    }
+    const fallbackQuote = m.raw?.reply_quote?.trim() || replyTo;
+    return {
+      quote: fallbackQuote,
+      jump: { targetId: replyTo, quoteText: m.raw?.reply_quote?.trim() || undefined },
+    };
+  }
+
+  // Legacy / DOM quote text (`"Sender: Snippet"` or multi-line `"Sender\nSnippet"`):
+  let wantedSender = '';
+  let wantedSnippet = replyTo;
+  const colonIdx = replyTo.indexOf(':');
+  const newlineIdx = replyTo.indexOf('\n');
+  if (colonIdx > 0 && (newlineIdx === -1 || colonIdx < newlineIdx)) {
+    wantedSender = replyTo.slice(0, colonIdx).trim();
+    wantedSnippet = replyTo.slice(colonIdx + 1).trim();
+  } else if (newlineIdx > 0) {
+    wantedSender = replyTo.slice(0, newlineIdx).trim();
+    wantedSnippet = replyTo.slice(newlineIdx + 1).trim();
+  }
+
+  if (wantedSnippet) {
+    const needle = wantedSnippet.slice(0, 28);
+    for (let j = currentIdx - 1; j >= 0; j--) {
+      const cand = messages[j];
+      if (
+        wantedSender &&
+        cand.sender.display_name.trim() !== wantedSender &&
+        cand.sender.display_name.trim() !== '本人'
+      ) {
+        continue;
+      }
+      if (cand.text && cand.text.includes(needle)) {
+        return {
+          quote: replyTo,
+          jump: { targetSeq: cand.seq, targetId: cand.id, quoteText: wantedSnippet },
+        };
+      }
+    }
+  }
+
+  return {
+    quote: replyTo,
+    jump: { quoteText: wantedSnippet || replyTo },
+  };
 }
 
 interface MessageRowProps {
   message: MessageRecord;
-  quote: string | null;
+  reply: ResolvedReply | null;
+  hasAvatar: boolean;
   isSelf: boolean;
   isGrouped: boolean;
   isHighlighted: boolean;
   onAttach: (messageId: string) => void;
+  onJumpToReply: (target: ReplyJumpTarget) => void;
 }
 
 function MessageRow({
   message: m,
-  quote,
+  reply,
+  hasAvatar,
   isSelf,
   isGrouped,
   isHighlighted,
   onAttach,
+  onJumpToReply,
 }: MessageRowProps) {
   const { t } = useApp();
+  const [avatarFailed, setAvatarFailed] = useState(false);
   const classes = ['msg-row'];
   if (isSelf) classes.push('self');
   if (isGrouped) classes.push('grouped');
@@ -109,6 +188,14 @@ function MessageRow({
       {!isSelf &&
         (isGrouped ? (
           <div className="avatar-spacer" />
+        ) : hasAvatar && !avatarFailed ? (
+          <img
+            className="avatar avatar-img"
+            src={buildAvatarUrl(m.sender.id)}
+            alt={m.sender.display_name}
+            loading="lazy"
+            onError={() => setAvatarFailed(true)}
+          />
         ) : (
           <div className="avatar">{initial.toUpperCase()}</div>
         ))}
@@ -118,7 +205,15 @@ function MessageRow({
         )}
         <div className="bubble-line">
           <div className="msg-bubble">
-            {quote && <div className="reply-quote-box">↩ {quote}</div>}
+            {reply && (
+              <button
+                type="button"
+                className="reply-quote-box"
+                onClick={() => onJumpToReply(reply.jump)}
+              >
+                ↩ {reply.quote}
+              </button>
+            )}
             {m.media ? (
               <MediaContent message={m} media={m.media} />
             ) : (
@@ -175,8 +270,7 @@ function MediaContent({ message: m, media }: { message: MessageRecord; media: Me
           />
           {m.type === 'video' && (
             <div style={{ marginTop: 6, fontSize: 11, color: 'var(--text-muted)' }}>
-              <span className="msg-badge">VIDEO</span>
-              {fileName}
+              <span className="msg-badge">{t.expiredVideoPreviewBadge}</span>
             </div>
           )}
         </div>
@@ -204,7 +298,7 @@ function MediaContent({ message: m, media }: { message: MessageRecord; media: Me
             className="btn btn-sm"
             onClick={() => void download(() => saveMedia(item))}
           >
-            {t.downloadOriginal}
+            {t.saveFileCopy}
           </button>
         </div>
       );

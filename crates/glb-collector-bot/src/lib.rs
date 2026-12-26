@@ -275,6 +275,8 @@ fn convert_event(event: WebhookEvent) -> Option<(ChatInfo, IncomingMessage)> {
         title,
         is_group,
         members: vec![sender.clone()],
+        line_room_mid: None,
+        previous_titles: Vec::new(),
     };
 
     let (msg_type, text) = map_event_message(&msg);

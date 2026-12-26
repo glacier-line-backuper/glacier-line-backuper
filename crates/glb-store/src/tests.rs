@@ -30,6 +30,8 @@ fn stores_dedups_searches_cjk_and_rebuilds_index() {
             id: "u_1".into(),
             display_name: "王小明".into(),
         }],
+        line_room_mid: None,
+        previous_titles: Vec::new(),
     };
 
     let mk = |seq: u64, ts: &str, text: &str| MessageRecord {
@@ -237,6 +239,8 @@ fn chat(id: &str) -> ChatInfo {
         title: id.into(),
         is_group: false,
         members: vec![],
+        line_room_mid: None,
+        previous_titles: Vec::new(),
     }
 }
 
@@ -817,4 +821,84 @@ fn legacy_duplicate_message_ids_on_disk_normalize_and_attach_to_exact_message() 
         store.message_seq_by_id("c", &reloaded[1].id).unwrap(),
         Some(2)
     );
+}
+
+#[test]
+fn encrypts_vault_at_rest_locks_on_reopen_dedups_stickers_across_chats_and_repairs_inversions() {
+    let dir = tempdir().unwrap();
+    let store = open_temp(dir.path());
+
+    // 1) Cross-chat sticker deduplication: identical sticker in two different chats writes 1 file.
+    let png_bytes = b"\x89PNG\r\n\x1a\nsticker-payload-123".to_vec();
+    let mut s1 = msg("chat_1", 1, "貼圖");
+    s1.msg_type = MessageType::Sticker;
+    let mut s2 = msg("chat_2", 2, "貼圖");
+    s2.msg_type = MessageType::Sticker;
+    store
+        .ingest_chat_messages(chat("chat_1"), vec![s1])
+        .unwrap();
+    store
+        .ingest_chat_messages(chat("chat_2"), vec![s2])
+        .unwrap();
+
+    let u1 = store
+        .attach_media_file(
+            "chat_1",
+            MediaUpload {
+                target_id: None,
+                target_seq: Some(1),
+                filename: "stk.png".into(),
+                mime: Some("application/octet-stream".into()),
+                bytes: png_bytes.clone(),
+            },
+        )
+        .unwrap();
+    let u2 = store
+        .attach_media_file(
+            "chat_2",
+            MediaUpload {
+                target_id: None,
+                target_seq: Some(1),
+                filename: "stk.png".into(),
+                mime: Some("application/octet-stream".into()),
+                bytes: png_bytes.clone(),
+            },
+        )
+        .unwrap();
+    let p1 = u1.media.as_ref().unwrap().path.clone();
+    let p2 = u2.media.as_ref().unwrap().path.clone();
+    assert!(p1.starts_with("stickers/"));
+    assert_eq!(p1, p2, "identical stickers across chats share one file");
+    assert_eq!(u1.media.unwrap().mime.as_deref(), Some("image/png"));
+
+    // 2) Enable AES-256-GCM encryption at rest: wipes plaintext index.db on disk and encrypts JSONL/media.
+    let status = store.enable_encryption("MyStrongVaultPass!").unwrap();
+    assert!(status.encrypted && !status.locked);
+    assert!(!dir.path().join("index.db").exists());
+    let raw_jsonl = fs::read(dir.path().join("backup/chats/chat_1/messages.jsonl")).unwrap();
+    assert!(raw_jsonl.starts_with(b"GLBE1"));
+    assert!(store.verify_backup_integrity().unwrap().healthy);
+
+    // 3) Re-opening the encrypted backup folder starts in Locked state until unlocked with password:
+    drop(store);
+    let reopened = open_temp(dir.path());
+    assert!(reopened.is_locked());
+    assert!(reopened.read_messages_jsonl_on_disk("chat_1").is_err());
+    assert!(reopened.unlock_encryption("wrong-password").is_err());
+    assert!(reopened.is_locked());
+
+    let unlocked = reopened.unlock_encryption("MyStrongVaultPass!").unwrap();
+    assert!(unlocked.encrypted && !unlocked.locked);
+    assert_eq!(reopened.stats().unwrap(), (2, 2));
+    assert_eq!(
+        reopened.read_media_bytes("chat_2", &p2).unwrap().unwrap(),
+        png_bytes
+    );
+
+    // 4) Disabling encryption restores plaintext JSONL + on-disk SQLite index:
+    let plain_status = reopened.disable_encryption("MyStrongVaultPass!").unwrap();
+    assert!(!plain_status.encrypted && !plain_status.locked);
+    assert!(dir.path().join("index.db").exists());
+    let restored_raw = fs::read(dir.path().join("backup/chats/chat_1/messages.jsonl")).unwrap();
+    assert!(!restored_raw.starts_with(b"GLBE1"));
 }

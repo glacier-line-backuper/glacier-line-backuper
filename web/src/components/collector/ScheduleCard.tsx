@@ -8,12 +8,19 @@ interface ScheduleCardProps {
   collectorCtl: CollectorController;
 }
 
-/** Schedule, media and pause settings of automatic backups. */
+/** Schedule, sticker preference, 4-category original media auto-download, and pause controls. */
 export function ScheduleCard({
   collector,
   collectorCtl: { runAction, updateConfig },
 }: ScheduleCardProps) {
   const { t } = useApp();
+  const cfg = collector.config;
+  const saveStickers = cfg.save_stickers ?? true;
+  const dlImages = cfg.auto_download_images ?? true;
+  const dlVideos = cfg.auto_download_videos ?? true;
+  const dlFiles = cfg.auto_download_files ?? true;
+  const dlStickers = cfg.auto_download_stickers ?? false;
+
   return (
     <div className="card" style={{ marginBottom: 16 }}>
       <h3 style={{ marginTop: 0, marginBottom: 12 }}>
@@ -38,7 +45,7 @@ export function ScheduleCard({
         >
           <input
             type="checkbox"
-            checked={collector.config.schedule_enabled}
+            checked={cfg.schedule_enabled}
             onChange={(e) =>
               void updateConfig({
                 schedule_enabled: e.target.checked,
@@ -50,7 +57,7 @@ export function ScheduleCard({
 
         <select
           className="select"
-          value={collector.config.interval_minutes}
+          value={cfg.interval_minutes}
           onChange={(e) =>
             void updateConfig({
               interval_minutes: Number(e.target.value),
@@ -75,14 +82,14 @@ export function ScheduleCard({
         >
           <input
             type="checkbox"
-            checked={collector.config.auto_download_media}
+            checked={saveStickers}
             onChange={(e) =>
               void updateConfig({
-                auto_download_media: e.target.checked,
+                save_stickers: e.target.checked,
               })
             }
           />
-          <span>{t.autoDownloadMedia}</span>
+          <span>{t.saveStickersLabel}</span>
         </label>
       </div>
 
@@ -98,7 +105,89 @@ export function ScheduleCard({
         >
           <input
             type="checkbox"
-            checked={Boolean(collector.config.preserve_unread_badge)}
+            checked={cfg.auto_download_media}
+            onChange={(e) =>
+              void updateConfig({
+                auto_download_media: e.target.checked,
+              })
+            }
+          />
+          <span>{t.autoDownloadMedia}</span>
+        </label>
+
+        {cfg.auto_download_media && (
+          <div
+            style={{
+              marginTop: 8,
+              marginLeft: 24,
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              gap: 16,
+              fontSize: 13,
+            }}
+          >
+            <span style={{ color: 'var(--text-muted)' }}>
+              {t.autoDownloadCategoriesLabel}
+            </span>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={dlImages}
+                onChange={(e) => void updateConfig({ auto_download_images: e.target.checked })}
+              />
+              <span>{t.catImage}</span>
+            </label>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={dlVideos}
+                onChange={(e) => void updateConfig({ auto_download_videos: e.target.checked })}
+              />
+              <span>{t.catVideo}</span>
+            </label>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={dlFiles}
+                onChange={(e) => void updateConfig({ auto_download_files: e.target.checked })}
+              />
+              <span>{t.catFile}</span>
+            </label>
+            <label
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                cursor: saveStickers ? 'pointer' : 'not-allowed',
+                opacity: saveStickers ? 1 : 0.45,
+              }}
+            >
+              <input
+                type="checkbox"
+                disabled={!saveStickers}
+                checked={saveStickers && dlStickers}
+                onChange={(e) => void updateConfig({ auto_download_stickers: e.target.checked })}
+              />
+              <span>{t.catSticker}</span>
+            </label>
+          </div>
+        )}
+      </div>
+
+      <div style={{ marginTop: 10 }}>
+        <label
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            fontSize: 14,
+            cursor: 'pointer',
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={Boolean(cfg.preserve_unread_badge)}
             onChange={(e) =>
               void updateConfig({
                 preserve_unread_badge: e.target.checked,
@@ -136,7 +225,7 @@ export function ScheduleCard({
         >
           {t.pauseTomorrowBtn}
         </button>
-        {collector.config.paused_until && (
+        {cfg.paused_until && (
           <button
             type="button"
             className="btn btn-sm btn-primary"
@@ -145,15 +234,13 @@ export function ScheduleCard({
             {t.pauseResumeBtn}
           </button>
         )}
-        {collector.config.paused_until && (
+        {cfg.paused_until && (
           <span style={{ color: '#f59e0b', fontWeight: 600 }}>
             {t.pausedBannerPrefix}
-            {formatTimestamp(collector.config.paused_until)}
+            {formatTimestamp(cfg.paused_until)}
           </span>
         )}
       </div>
     </div>
-
-
   );
 }

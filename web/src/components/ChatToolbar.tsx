@@ -48,6 +48,13 @@ export function ChatToolbar({
         <div style={{ fontWeight: 700, fontSize: 16 }}>{info.title}</div>
         <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
           {info.members.length} {t.membersUnit}
+          {info.previous_titles && info.previous_titles.length > 0 && (
+            <span>
+              {' · '}
+              {t.previousTitlesPrefix}
+              {info.previous_titles.join('、')}
+            </span>
+          )}
         </div>
       </div>
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Package Glacier for LINE into a standard macOS .app bundle (`Glacier for LINE.app`)
+# Package Glacier Line Backuper into a standard macOS .app bundle (`Glacier Line Backuper.app`)
 # with Info.plist (`app.glacier.linebackuper`), .icns icon, and ad-hoc code signature.
 
 PROFILE="${1:-debug}"
@@ -21,7 +21,7 @@ else
   BIN_PATH="$ROOT_DIR/target/debug/glb-desktop"
 fi
 
-APP_NAME="Glacier for LINE"
+APP_NAME="Glacier Line Backuper"
 APP_DIR="$OUT_DIR/$APP_NAME.app"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
@@ -49,9 +49,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key>
-  <string>Glacier for LINE</string>
+  <string>Glacier Line Backuper</string>
   <key>CFBundleDisplayName</key>
-  <string>Glacier for LINE</string>
+  <string>Glacier Line Backuper</string>
   <key>CFBundleIdentifier</key>
   <string>app.glacier.linebackuper</string>
   <key>CFBundleVersion</key>

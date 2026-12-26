@@ -3,21 +3,24 @@
 //! Both Desktop (Tauri WebView) and Server (Docker browser UI) talk exclusively to this HTTP API,
 //! so frontend and backend logic is shared.
 
+mod accounts;
 mod auth;
 mod error;
 mod handlers;
 #[cfg(test)]
 mod tests;
 
+pub use accounts::AccountManager;
+
 use crate::error::ApiError;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderName, Method, header};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Router, middleware};
 use glb_collector_chrome::CollectorManager;
 use glb_store::BackupStore;
-use handlers::{chats, collector, media, public, system};
+use handlers::{accounts as account_handlers, chats, collector, encryption, media, public, system};
 use serde::Serialize;
 use std::io::Read;
 use std::net::SocketAddr;
@@ -53,11 +56,49 @@ pub trait HostControls: Send + Sync {
     fn check_app_update(&self) -> Result<AppUpdateCheckResult>;
     fn set_persisted_backup_dir(&self, path: &Path) -> Result<()>;
     fn recent_logs(&self) -> Vec<String>;
+    fn open_external_url(&self, url: &str) -> Result<()> {
+        open_http_url_in_os_browser(url)
+    }
+}
+
+/// Validate that `url` is a safe `http://` or `https://` web URL and open it in the OS default
+/// browser without invoking any shell interpreter.
+pub fn open_http_url_in_os_browser(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        bail!("僅允許開啟 http:// 或 https:// 網頁連結");
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("網址包含無效控制字元或空白");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open")
+            .arg(trimmed)
+            .spawn()
+            .context("無法呼叫 macOS 預設瀏覽器開啟連結")?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .spawn()
+            .context("無法呼叫 Windows 預設瀏覽器開啟連結")?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .context("無法呼叫系統預設瀏覽器開啟連結")?;
+    }
+    Ok(())
 }
 
 pub struct ApiConfig {
     pub store: Arc<BackupStore>,
     pub collector: Arc<CollectorManager>,
+    pub accounts: Option<Arc<AccountManager>>,
     pub host: Option<Arc<dyn HostControls>>,
     /// Token required for API access; derived from `auth_password` if only that is set.
     pub session_token: Option<String>,
@@ -70,8 +111,7 @@ pub struct ApiConfig {
 
 #[derive(Clone)]
 struct AppState {
-    store: Arc<BackupStore>,
-    collector: Arc<CollectorManager>,
+    accounts: Arc<AccountManager>,
     host: Option<Arc<dyn HostControls>>,
     session_token: Option<String>,
     auth_password: Option<String>,
@@ -79,12 +119,20 @@ struct AppState {
 }
 
 impl AppState {
-    /// Run a blocking store operation without stalling the async runtime.
+    fn store(&self) -> Arc<BackupStore> {
+        self.accounts.active_store()
+    }
+
+    fn collector(&self) -> Arc<CollectorManager> {
+        self.accounts.active_collector()
+    }
+
+    /// Run a blocking store operation on the active account without stalling the async runtime.
     async fn with_store<T: Send + 'static>(
         &self,
         f: impl FnOnce(&BackupStore) -> Result<T> + Send + 'static,
     ) -> Result<T, ApiError> {
-        let store = Arc::clone(&self.store);
+        let store = self.store();
         blocking(move || f(&store)).await
     }
 
@@ -111,9 +159,11 @@ async fn blocking<T: Send + 'static>(
 
 pub fn build_router(cfg: ApiConfig) -> Router {
     let auth_password = cfg.auth_password.filter(|p| !p.is_empty());
+    let accounts = cfg
+        .accounts
+        .unwrap_or_else(|| AccountManager::single(cfg.store, cfg.collector));
     let state = AppState {
-        store: cfg.store,
-        collector: cfg.collector,
+        accounts,
         host: cfg.host,
         session_token: cfg
             .session_token
@@ -126,7 +176,7 @@ pub fn build_router(cfg: ApiConfig) -> Router {
         .allow_origin(AllowOrigin::predicate(|origin, _| {
             auth::is_trusted_origin(origin)
         }))
-        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
         .allow_headers([
             header::CONTENT_TYPE,
             header::AUTHORIZATION,
@@ -162,11 +212,22 @@ fn protected_routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .route("/capabilities", get(system::capabilities))
         .route("/status", get(system::status))
+        .route(
+            "/accounts",
+            get(account_handlers::list).post(account_handlers::create),
+        )
+        .route("/accounts/switch", post(account_handlers::switch))
+        .route("/accounts/{account_id}", delete(account_handlers::remove))
+        .route("/encryption/status", get(encryption::status))
+        .route("/encryption/unlock", post(encryption::unlock))
+        .route("/encryption/enable", post(encryption::enable))
+        .route("/encryption/disable", post(encryption::disable))
         .route("/index/rebuild", post(system::rebuild_index))
         .route("/integrity/verify", post(system::verify_integrity))
         .route("/diagnostics", get(system::diagnostics))
         .route("/system/save-text", post(system::save_text))
         .route("/system/pick-folder", post(system::pick_folder))
+        .route("/system/open-url", post(system::open_url))
         .route("/system/update-check", post(system::check_update))
         .route("/system/backup-dir", post(system::set_backup_dir))
         .route(
@@ -182,6 +243,7 @@ fn protected_routes(state: &AppState) -> Router<AppState> {
         .route("/chats/{chat_id}/export/zip/save", post(chats::save_zip))
         .route("/import/txt", post(chats::import_txt))
         .route("/search", get(chats::search))
+        .route("/avatars/{sender_id}", get(media::avatar))
         .route("/media", get(media::list))
         .route("/chats/{chat_id}/media", post(media::attach))
         .route("/chats/{chat_id}/media/save", post(media::save))

@@ -25,10 +25,19 @@ impl TestApp {
             Edition::Desktop,
         );
         let store = Arc::new(store.unwrap());
-        let collector = CollectorManager::new(dir.path().join("collector"), Arc::clone(&store));
+        let collector_dir = dir.path().join("collector");
+        let collector = CollectorManager::new(collector_dir.clone(), Arc::clone(&store));
+        let accounts = AccountManager::new(
+            dir.path().to_path_buf(),
+            Arc::clone(&store),
+            Arc::clone(&collector),
+            collector_dir,
+        )
+        .unwrap();
         let router = build_router(ApiConfig {
             store,
             collector: Arc::clone(&collector),
+            accounts: Some(accounts),
             host: None,
             session_token: session_token.map(str::to_string),
             auth_password: auth_password.map(str::to_string),
@@ -305,4 +314,113 @@ async fn txt_import_automatically_resolves_covered_history_gaps() {
 
     let status_after: CollectorStatus = parse(app.get("/api/collector/status").await).await;
     assert!(status_after.history_gaps.is_empty());
+}
+
+#[tokio::test]
+async fn multi_account_switching_encryption_avatars_and_shared_stickers_work_end_to_end() {
+    let app = TestApp::new(Some(TOKEN), None);
+
+    // Capabilities reflect new brand & multi-account support:
+    let caps: Value = parse(app.get("/api/capabilities").await).await;
+    assert_eq!(caps["app_name"], "Glacier Line Backuper");
+    assert_eq!(caps["multi_account"], true);
+
+    // Import into default account and attach a sticker + video:
+    let chat_a = app
+        .import("2026.12.24 星期四\n10:30 王小明 [貼圖]\n10:31 王小明 影片\n")
+        .await;
+
+    // Tiny PNG magic bytes for sticker (`\x89PNG\r\n\x1a\n...`) and MP4 bytes for video:
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let sticker_resp = app
+        .post(
+            &format!("/api/chats/{chat_a}/media"),
+            json!({ "target_seq": 1, "filename": "line_sticker.png", "data_base64": png_b64 }),
+        )
+        .await;
+    assert_eq!(sticker_resp.status(), StatusCode::OK);
+    let sticker_rec: MessageRecord = parse(sticker_resp).await;
+    let sticker_path = sticker_rec.media.unwrap().path;
+    assert!(
+        sticker_path.starts_with("stickers/"),
+        "stickers must live in shared pool: {sticker_path}"
+    );
+    let sticker_url = format!(
+        "/api/chats/{chat_a}/media/{}",
+        percent_encode(&sticker_path)
+    );
+    let get_sticker = app.get(&sticker_url).await;
+    assert_eq!(get_sticker.status(), StatusCode::OK);
+    assert_eq!(get_sticker.headers()["content-type"], "image/png");
+
+    let mp4_resp = app
+        .post(
+            &format!("/api/chats/{chat_a}/media"),
+            json!({ "target_seq": 2, "filename": "clip.mp4", "data_base64": "MDEyMzQ1Njc4OQ==" }),
+        )
+        .await;
+    let mp4_rec: MessageRecord = parse(mp4_resp).await;
+    let mp4_url = format!(
+        "/api/chats/{chat_a}/{}",
+        percent_encode(&mp4_rec.media.unwrap().path)
+    );
+
+    // Enable AES-256-GCM encryption on default account:
+    let enc_resp = app
+        .post(
+            "/api/encryption/enable",
+            json!({ "password": "Vault#2026" }),
+        )
+        .await;
+    assert_eq!(enc_resp.status(), StatusCode::OK);
+    let enc_st: Value = parse(enc_resp).await;
+    assert_eq!(enc_st["encrypted"], true);
+    assert_eq!(enc_st["locked"], false);
+
+    // Encrypted video still supports HTTP Range requests (`206 Partial Content`):
+    let range_resp = app
+        .send(
+            "GET",
+            &mp4_url,
+            &[("X-GLB-Token", TOKEN), ("Range", "bytes=3-6")],
+            None,
+        )
+        .await;
+    assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(bytes(range_resp).await, "3456");
+
+    // Create & switch to a second LINE account:
+    let created: Vec<Value> = parse(
+        app.post("/api/accounts", json!({ "label": "工作帳號" }))
+            .await,
+    )
+    .await;
+    assert_eq!(created.len(), 2);
+    let work_id = created.iter().find(|a| a["active"] == true).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(work_id, "default");
+
+    // Second account starts clean (0 chats, unencrypted):
+    let st_work: Value = parse(app.get("/api/status").await).await;
+    assert_eq!(st_work["chat_count"], 0);
+    let enc_work: Value = parse(app.get("/api/encryption/status").await).await;
+    assert_eq!(enc_work["encrypted"], false);
+
+    // Switch back to default account -> sees its chat again:
+    let switched: Vec<Value> = parse(
+        app.post("/api/accounts/switch", json!({ "account_id": "default" }))
+            .await,
+    )
+    .await;
+    assert_eq!(
+        switched.iter().find(|a| a["active"] == true).unwrap()["id"],
+        "default"
+    );
+    let st_def: Value = parse(app.get("/api/status").await).await;
+    assert_eq!(st_def["chat_count"], 1);
+    assert_eq!(st_def["sticker_count"], 1);
+    assert_eq!(st_def["video_count"], 1);
+    assert!(st_def["storage"]["total_bytes"].as_u64().unwrap() > 0);
 }
