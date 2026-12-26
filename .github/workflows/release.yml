@@ -10,7 +10,54 @@ permissions:
   contents: write
 
 jobs:
+  # Nothing is built or published unless the versions agree, the updater signing key is present
+  # and the test suite passes on the commit being released.
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check version consistency (and that the tag matches it)
+        run: ./scripts/check-version.sh ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+
+      - name: Require the updater signing key
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::The TAURI_SIGNING_PRIVATE_KEY secret is not set; refusing to publish installers that the in-app updater cannot verify."
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build shared React frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Run clippy & tests
+        run: |
+          cargo clippy --workspace --exclude glb-desktop --all-targets --locked -- -D warnings
+          cargo test --workspace --exclude glb-desktop --locked
+
   build-desktop:
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
@@ -81,7 +128,8 @@ jobs:
           tagName: v__VERSION__
           releaseName: "Glacier Line Backuper v__VERSION__"
           releaseBody: "Glacier Line Backuper Desktop installers (macOS Universal .dmg & Windows x64 .exe / .msi) and signed auto-update manifest (`latest.json`)."
-          releaseDraft: false
+          # A tag publishes straight away; a manual run only prepares a draft to review.
+          releaseDraft: ${{ github.event_name == 'workflow_dispatch' }}
           prerelease: false
           includeUpdaterJson: true
           args: ${{ matrix.args }}

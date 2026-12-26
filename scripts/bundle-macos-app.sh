@@ -45,7 +45,10 @@ if [[ -f "$ICON_SRC" ]] && command -v sips >/dev/null && command -v iconutil >/d
   rm -rf "$(dirname "$TMP_ICONSET")"
 fi
 
-cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
+# The workspace version in Cargo.toml is the single source of the app version.
+APP_VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' "$ROOT_DIR/Cargo.toml")"
+
+cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -57,9 +60,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>
   <string>app.glacier.linebackuper</string>
   <key>CFBundleVersion</key>
-  <string>0.1.1</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.1</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleExecutable</key>
