@@ -1,7 +1,7 @@
 # Glacier LINE Backuper（GLB）— 專案規劃
 
 > 一個開源、免費、可自架的 LINE 聊天記錄**持續備份**系統。
-> 狀態：原始規劃文件（v0.3），主要功能已實作；現況以 [README.md](README.md) 為準。與規劃不同之處：規則包採用 JSON（`rules/chrome-ext.json`），且尚未實作簽章驗證
+> 狀態：原始規劃文件（v0.3），主要功能已實作；現況以 [README.md](../../README.md) 為準。與規劃不同之處：規則包採用 JSON（`rules/chrome-ext.json`），且尚未實作簽章驗證
 >
 > v0.3 變更：專案更名為 **glacier-line-backuper（代號 GLB）**；技術棧定案為 **Rust 核心 + Tauri 外殼 + 網頁前端**（取代 Python）；大眾版 Windows / macOS 同時支援；大眾版細部規劃見 [glb-desktop.md](glb-desktop.md)。
 >

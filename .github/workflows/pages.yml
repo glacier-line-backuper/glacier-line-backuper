@@ -1,13 +1,16 @@
-name: Demo site
+name: Website and demo
 
-# Builds the web interface with made-up chats and no backend, and publishes it with GitHub
-# Pages. The repository's Pages source has to be set to "GitHub Actions" once.
+# Publishes the website (site/) with GitHub Pages, together with the demo under /demo/: the web
+# interface with made-up chats and no backend. The repository's Pages source has to be set to
+# "GitHub Actions" once.
 
 on:
   push:
     branches: [main]
     paths:
       - "web/**"
+      - "site/**"
+      - "docs/screenshots/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -34,9 +37,16 @@ jobs:
         working-directory: web
       - run: npm run build:demo
         working-directory: web
+      - name: Put the website, its pictures and the demo together
+        run: |
+          mkdir -p _site/screenshots
+          cp -R site/. _site/
+          cp docs/screenshots/*.png _site/screenshots/
+          cp web/public/logo.png _site/logo.png
+          cp -R web/dist-demo _site/demo
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: web/dist-demo
+          path: _site
 
   deploy:
     needs: build

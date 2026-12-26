@@ -1,6 +1,6 @@
 # M0 技術驗證操作指南（macOS / Windows）
 
-這份指南用於驗證 [glb-desktop.md](../glb-desktop.md) §9 中的核心假設。
+這份指南用於驗證 [glb-desktop.md](planning/glb-desktop.md) §9 中的核心假設。
 
 > ℹ️ **登入位置**：實測 LINE 擴充功能的登入與 LINE PC 版是分開的，掃碼登入不會讓電腦上的 LINE PC 版登出，手機上的 LINE 也不受影響。
 

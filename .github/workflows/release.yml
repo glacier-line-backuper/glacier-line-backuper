@@ -130,6 +130,58 @@ jobs:
           releaseBody: "Glacier Line Backuper Desktop installers (macOS Universal .dmg & Windows x64 .exe / .msi) and signed auto-update manifest (`latest.json`)."
           # A tag publishes straight away; a manual run only prepares a draft to review.
           releaseDraft: ${{ github.event_name == 'workflow_dispatch' }}
-          prerelease: false
+          # A version with a hyphen (0.2.0-1) is a test build: it never becomes "latest", so
+          # the in-app updater of released versions does not see it.
+          prerelease: ${{ contains(github.ref_name, '-') }}
           includeUpdaterJson: true
           args: ${{ matrix.args }}
+
+  # The server edition as a container image, for NAS and server users who should not have to
+  # build it themselves. Only linux/amd64: Chrome for Testing has no Linux build for ARM.
+  publish-image:
+    needs: verify
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to the GitHub container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Work out the image tags
+        id: tags
+        shell: bash
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          version="${GITHUB_REF_NAME#v}"
+          tags="$image:$version"
+          # A test build keeps its hands off "latest".
+          if [[ "$version" != *-* ]]; then
+            tags="$tags,$image:latest"
+          fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push the server image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/server/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=MIT OR AGPL-3.0-only
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

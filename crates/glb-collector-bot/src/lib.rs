@@ -1,6 +1,6 @@
 //! LINE Official Account Messaging API Webhook Collector (`glb-collector-bot`, Collector C).
 //!
-//! Designed for Server Edition (`glacier-line-backuper.md` §5.3):
+//! Designed for Server Edition (`docs/planning/glacier-line-backuper.md` §5.3):
 //! - Verifies `X-Line-Signature` (`HMAC-SHA256(channel_secret, raw_body)` base64) in constant time.
 //! - Parses real-time `message` webhook events (`text`, `image`, `video`, `audio`, `file`,
 //!   `sticker`, `location`) with true LINE message IDs and millisecond timestamps.

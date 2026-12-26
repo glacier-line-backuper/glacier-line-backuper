@@ -1,6 +1,6 @@
 //! M0 Technical Verification CLI for Glacier LINE Backuper (GLB).
 //!
-//! Answers the core M0 validation questions from `glb-desktop.md` §9:
+//! Answers the core M0 validation questions from `docs/planning/glb-desktop.md` §9:
 //! 1. Can Chrome for Testing + unpacked LINE extension load & log in via QR code?
 //! 2. Does `--headless=new` work with the LINE extension, or is headed/offscreen required?
 //! 3. Can QR code be captured via CDP / DOM so GLB can display it inside its own window?

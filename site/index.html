@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="zh-Hant" data-lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Glacier Line Backuper — 把 LINE 聊天記錄備份到自己的電腦</title>
+<meta name="description" content="免費、開源的 LINE 聊天記錄與原始媒體持續備份工具。資料只存在你自己的電腦，支援 macOS、Windows 與 Docker。">
+<meta property="og:title" content="Glacier Line Backuper">
+<meta property="og:description" content="把 LINE 聊天記錄、照片、影片與檔案持續備份到你自己的電腦。免費、開源。">
+<meta property="og:image" content="screenshots/chat-zh.png">
+<link rel="icon" href="logo.png">
+<style>
+:root {
+  --bg: #070c16;
+  --bg-soft: #0d1524;
+  --card: #111b2e;
+  --line: #1e2b44;
+  --text: #e6edf7;
+  --muted: #94a3b8;
+  --accent: #38bdf8;
+  --accent-ink: #04121c;
+  --warn: #fbbf24;
+  --radius: 14px;
+  --width: 1120px;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 16px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+img { max-width: 100%; height: auto; display: block; }
+.wrap { max-width: var(--width); margin: 0 auto; padding: 0 24px; }
+
+header.top {
+  position: sticky; top: 0; z-index: 10;
+  background: rgba(7, 12, 22, 0.86);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--line);
+}
+header.top .wrap { display: flex; align-items: center; gap: 20px; height: 60px; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; color: var(--text); }
+.brand img { width: 28px; height: 28px; border-radius: 50%; }
+nav.links { margin-left: auto; display: flex; gap: 20px; align-items: center; font-size: 14px; }
+nav.links a { color: var(--muted); }
+nav.links a:hover { color: var(--text); text-decoration: none; }
+.lang { border: 1px solid var(--line); background: none; color: var(--muted); border-radius: 8px; padding: 4px 10px; font: inherit; font-size: 13px; cursor: pointer; }
+.lang:hover { color: var(--text); border-color: var(--muted); }
+
+.hero { padding: 72px 0 40px; text-align: center; background: radial-gradient(900px 420px at 50% -80px, rgba(56, 189, 248, 0.16), transparent 70%); }
+.hero h1 { font-size: clamp(30px, 5vw, 52px); line-height: 1.2; margin: 0 0 18px; letter-spacing: -0.01em; }
+.hero h1 em { font-style: normal; color: var(--accent); }
+.hero p.sub { max-width: 680px; margin: 0 auto 30px; color: var(--muted); font-size: 18px; }
+.cta { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+.btn { display: inline-flex; align-items: center; gap: 8px; padding: 12px 22px; border-radius: 10px; font-weight: 600; border: 1px solid var(--line); color: var(--text); background: var(--card); }
+.btn:hover { text-decoration: none; border-color: var(--muted); }
+.btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.btn.primary:hover { filter: brightness(1.08); }
+.platforms { margin-top: 14px; font-size: 13px; color: var(--muted); }
+.shot { margin: 48px auto 0; max-width: 1000px; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; box-shadow: 0 30px 80px rgba(0, 0, 0, 0.5); }
+
+section { padding: 72px 0; }
+section.alt { background: var(--bg-soft); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+h2 { font-size: clamp(24px, 3.4vw, 34px); margin: 0 0 12px; text-align: center; }
+p.lead { text-align: center; color: var(--muted); max-width: 640px; margin: 0 auto 40px; }
+
+.grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 22px; }
+.card h3 { margin: 0 0 6px; font-size: 17px; }
+.card p { margin: 0; color: var(--muted); font-size: 14.5px; }
+.card .icon { width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center; background: rgba(56, 189, 248, 0.12); color: var(--accent); margin-bottom: 12px; }
+.card .icon svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+.steps { counter-reset: step; display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+.steps .card::before { counter-increment: step; content: counter(step); display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--accent); color: var(--accent-ink); font-weight: 700; margin-bottom: 12px; }
+
+.gallery { display: grid; gap: 18px; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+.gallery figure { margin: 0; }
+.gallery img { border: 1px solid var(--line); border-radius: 12px; }
+.gallery figcaption { color: var(--muted); font-size: 14px; margin-top: 8px; text-align: center; }
+
+.editions { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+.editions ul { margin: 12px 0 16px; padding-left: 20px; color: var(--muted); font-size: 14.5px; }
+.tag { display: inline-block; font-size: 12px; color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.4); border-radius: 999px; padding: 1px 10px; margin-bottom: 8px; }
+
+details { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 18px; margin-bottom: 10px; }
+details summary { cursor: pointer; font-weight: 600; }
+details p { color: var(--muted); margin: 10px 0 2px; font-size: 15px; }
+.faq { max-width: 780px; margin: 0 auto; }
+
+.notice { max-width: 780px; margin: 0 auto; border: 1px solid rgba(251, 191, 36, 0.4); background: rgba(251, 191, 36, 0.06); border-radius: var(--radius); padding: 20px 24px; color: #e8dcb6; font-size: 14.5px; }
+.notice strong { color: var(--warn); }
+
+footer { border-top: 1px solid var(--line); padding: 32px 0 48px; color: var(--muted); font-size: 13.5px; text-align: center; }
+footer a { color: var(--muted); text-decoration: underline; }
+
+html[data-lang="zh"] [lang="en"], html[data-lang="en"] [lang="zh-Hant"] { display: none !important; }
+@media (max-width: 640px) {
+  nav.links a.hide-sm { display: none; }
+  .hero { padding-top: 48px; }
+  section { padding: 52px 0; }
+}
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="#"><img src="logo.png" alt="">Glacier Line Backuper</a>
+    <nav class="links">
+      <a class="hide-sm" href="#features"><span lang="zh-Hant">功能</span><span lang="en">Features</span></a>
+      <a class="hide-sm" href="#faq"><span lang="zh-Hant">常見問題</span><span lang="en">FAQ</span></a>
+      <a class="hide-sm" href="https://github.com/glacier-line-backuper/glacier-line-backuper">GitHub</a>
+      <button class="lang" type="button" id="lang-toggle" aria-label="Switch language">English</button>
+    </nav>
+  </div>
+</header>
+
+<main>
+<div class="hero">
+  <div class="wrap">
+    <h1 lang="zh-Hant">LINE 聊天記錄，<br><em>備份在自己的電腦</em></h1>
+    <h1 lang="en">Your LINE chats,<br><em>backed up on your own computer</em></h1>
+    <p class="sub" lang="zh-Hant">訊息、照片、影片與檔案，登入一次之後自動持續備份。免費、開源，資料不離開你的裝置。</p>
+    <p class="sub" lang="en">Messages, photos, videos and files, backed up continuously after a single sign-in. Free, open source, and your data never leaves your devices.</p>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/glacier-line-backuper/glacier-line-backuper/releases/latest"><span lang="zh-Hant">下載</span><span lang="en">Download</span></a>
+      <a class="btn" id="demo-link" href="demo/"><span lang="zh-Hant">線上試用（模擬資料）</span><span lang="en">Try it online (made-up data)</span></a>
+    </div>
+    <div class="platforms" lang="zh-Hant">macOS・Windows・Docker（Linux／NAS）　介面支援繁體中文、English、日本語、ไทย</div>
+    <div class="platforms" lang="en">macOS · Windows · Docker (Linux / NAS) — interface in 繁體中文, English, 日本語 and ไทย</div>
+    <div class="shot">
+      <img lang="zh-Hant" src="screenshots/chat-zh.png" alt="聊天室畫面" width="2560" height="1600">
+      <img lang="en" src="screenshots/chat-en.png" alt="Chat view" width="2560" height="1600">
+    </div>
+  </div>
+</div>
+
+<section id="features">
+  <div class="wrap">
+    <h2 lang="zh-Hant">LINE 沒給你的備份方式</h2>
+    <h2 lang="en">The backup LINE does not give you</h2>
+    <p class="lead" lang="zh-Hant">官方備份只能用來換機還原，匯出的文字檔沒有照片，媒體過期就再也下載不到。這個工具把它們都留下來。</p>
+    <p class="lead" lang="en">The official backup only restores to a new phone, text exports have no photos, and media expires on LINE's servers. This tool keeps all of it.</p>
+    <div class="grid">
+      <div class="card">
+        <div class="icon"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 4v5h-5"/></svg></div>
+        <h3 lang="zh-Hant">自動持續備份</h3><h3 lang="en">Continuous automatic backup</h3>
+        <p lang="zh-Hant">掃一次 QR Code，之後在背景定期備份新訊息與原始的照片、影片、檔案、貼圖。</p>
+        <p lang="en">Scan a QR code once; new messages and the original photos, videos, files and stickers are backed up in the background.</p>
+      </div>
+      <div class="card">
+        <div class="icon"><svg viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></div>
+        <h3 lang="zh-Hant">資料只在你手上</h3><h3 lang="en">Your data stays with you</h3>
+        <p lang="zh-Hant">沒有雲端服務、帳號註冊或遙測。備份存在你選的資料夾，可再加上密碼加密。</p>
+        <p lang="en">No cloud service, no account, no telemetry. The backup lives in a folder you choose and can be encrypted with a password.</p>
+      </div>
+      <div class="card">
+        <div class="icon"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg></div>
+        <h3 lang="zh-Hant">找得到每一句話</h3><h3 lang="en">Find any message</h3>
+        <p lang="zh-Hant">中、英、日、泰文全文搜尋，依日期跳轉，照片、檔案與連結集中檢視。</p>
+        <p lang="en">Full-text search in Chinese, English, Japanese and Thai, jump to a date, and see all photos, files and links of a chat.</p>
+      </div>
+      <div class="card">
+        <div class="icon"><svg viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg></div>
+        <h3 lang="zh-Hant">匯入舊記錄</h3><h3 lang="en">Import old history</h3>
+        <p lang="zh-Hant">手機匯出的 .txt 聊天記錄可以直接匯入，和自動備份的內容自動對齊、不重複。</p>
+        <p lang="en">Import .txt chat exports from your phone; they are aligned with what is already backed up, without duplicates.</p>
+      </div>
+      <div class="card">
+        <div class="icon"><svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg></div>
+        <h3 lang="zh-Hant">收回的訊息也留著</h3><h3 lang="en">Unsent messages stay</h3>
+        <p lang="zh-Hant">在對方收回之前已經備份到的訊息會保留下來，並清楚標示。</p>
+        <p lang="en">A message that was backed up before it was unsent is kept and clearly marked.</p>
+      </div>
+      <div class="card">
+        <div class="icon"><svg viewBox="0 0 24 24"><path d="M21 8v13H3V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg></div>
+        <h3 lang="zh-Hant">冷儲存</h3><h3 lang="en">Cold storage</h3>
+        <p lang="zh-Hant">每個月打包成一個檔案，放到外接硬碟、NAS，或自動上傳到 WebDAV／S3 相容空間。</p>
+        <p lang="en">Pack every month into one file for an external disk or NAS, or upload it automatically to WebDAV or S3-compatible storage.</p>
+      </div>
+      <div class="card">
+        <div class="icon"><svg viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg></div>
+        <h3 lang="zh-Hant">刪除與垃圾桶</h3><h3 lang="en">Delete, with a trash</h3>
+        <p lang="zh-Hant">不想留的聊天室或訊息可以刪除，30 天內都能從垃圾桶還原。</p>
+        <p lang="en">Delete chats or messages you do not want to keep, and restore them from the trash within 30 days.</p>
+      </div>
+      <div class="card">
+        <div class="icon"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/></svg></div>
+        <h3 lang="zh-Hant">開放格式</h3><h3 lang="en">Open format</h3>
+        <p lang="zh-Hant">正本是一般的文字檔與原始媒體檔，隨時可匯出 HTML、ZIP、CSV、JSON，不被軟體綁住。</p>
+        <p lang="en">The backup is plain text plus the original media files, exportable as HTML, ZIP, CSV or JSON. No lock-in.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="alt">
+  <div class="wrap">
+    <h2 lang="zh-Hant">三步驟開始</h2><h2 lang="en">Start in three steps</h2>
+    <p class="lead" lang="zh-Hant">不需要指令列，也不需要任何設定檔。</p>
+    <p class="lead" lang="en">No command line and no configuration files.</p>
+    <div class="steps">
+      <div class="card"><h3 lang="zh-Hant">安裝並選擇資料夾</h3><h3 lang="en">Install and pick a folder</h3><p lang="zh-Hant">設定精靈會請你選一個放備份的資料夾，可以是外接硬碟。</p><p lang="en">The setup wizard asks for a folder to keep the backup in; an external disk works too.</p></div>
+      <div class="card"><h3 lang="zh-Hant">用手機掃碼登入</h3><h3 lang="en">Scan to sign in</h3><p lang="zh-Hant">在「自動備份」頁面用手機 LINE 掃描 QR Code。電腦版與手機版 LINE 照常使用。</p><p lang="en">Scan the QR code on the Auto Backup page with LINE on your phone. LINE on your phone and desktop keep working as usual.</p></div>
+      <div class="card"><h3 lang="zh-Hant">勾選要備份的聊天室</h3><h3 lang="en">Tick the chats to back up</h3><p lang="zh-Hant">之後程式會待在選單列或系統匣，電腦開著就自動備份。</p><p lang="en">The app then stays in the menu bar or tray and backs up whenever the computer is on.</p></div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <h2 lang="zh-Hant">看看介面</h2><h2 lang="en">A look at the interface</h2>
+    <p class="lead" lang="zh-Hant">以下畫面來自展示版，內容都是虛構的。你也可以<a href="demo/">直接在瀏覽器試用</a>。</p>
+    <p class="lead" lang="en">These screens come from the demo and show made-up content. You can also <a href="demo/?lang=en">try it in your browser</a>.</p>
+    <div class="gallery" lang="zh-Hant">
+      <figure><img src="screenshots/overview-zh.png" alt="" loading="lazy" width="2560" height="1600"><figcaption>總覽：備份了多少、佔多少空間</figcaption></figure>
+      <figure><img src="screenshots/search-zh.png" alt="" loading="lazy" width="2560" height="1600"><figcaption>全文搜尋</figcaption></figure>
+      <figure><img src="screenshots/media-zh.png" alt="" loading="lazy" width="2560" height="1600"><figcaption>媒體檔案總覽</figcaption></figure>
+      <figure><img src="screenshots/cold-storage-zh.png" alt="" loading="lazy" width="2560" height="1600"><figcaption>冷儲存與遠端空間</figcaption></figure>
+    </div>
+    <div class="gallery" lang="en">
+      <figure><img src="screenshots/overview-en.png" alt="" loading="lazy" width="2560" height="1600"><figcaption>Overview: what is backed up and how much space it takes</figcaption></figure>
+      <figure><img src="screenshots/search-en.png" alt="" loading="lazy" width="2560" height="1600"><figcaption>Full-text search</figcaption></figure>
+      <figure><img src="screenshots/media-en.png" alt="" loading="lazy" width="2560" height="1600"><figcaption>All media in one place</figcaption></figure>
+      <figure><img src="screenshots/cold-storage-en.png" alt="" loading="lazy" width="2560" height="1600"><figcaption>Cold storage and remote storage</figcaption></figure>
+    </div>
+  </div>
+</section>
+
+<section class="alt">
+  <div class="wrap">
+    <h2 lang="zh-Hant">兩種版本，同一套介面</h2><h2 lang="en">Two editions, one interface</h2>
+    <p class="lead" lang="zh-Hant">備份格式完全相同，資料夾可以互相搬移。</p>
+    <p class="lead" lang="en">Both use the same backup format, so a backup folder moves freely between them.</p>
+    <div class="editions">
+      <div class="card">
+        <span class="tag" lang="zh-Hant">一般使用者</span><span class="tag" lang="en">For everyone</span>
+        <h3 lang="zh-Hant">桌面版</h3><h3 lang="en">Desktop</h3>
+        <ul lang="zh-Hant"><li>macOS（Apple Silicon 與 Intel）、Windows 10／11</li><li>常駐選單列／系統匣，開機自動啟動</li><li>App 內自動更新，更新檔有簽章驗證</li></ul>
+        <ul lang="en"><li>macOS (Apple Silicon and Intel), Windows 10 / 11</li><li>Lives in the menu bar or tray, can start at login</li><li>In-app updates with signature checks</li></ul>
+        <a class="btn primary" href="https://github.com/glacier-line-backuper/glacier-line-backuper/releases/latest"><span lang="zh-Hant">下載安裝檔</span><span lang="en">Download installer</span></a>
+      </div>
+      <div class="card">
+        <span class="tag" lang="zh-Hant">進階使用者</span><span class="tag" lang="en">For self-hosters</span>
+        <h3 lang="zh-Hant">伺服器版（Docker）</h3><h3 lang="en">Server (Docker)</h3>
+        <ul lang="zh-Hant"><li>Linux 主機、Synology、QNAP（x86-64）</li><li>24 小時備份，用任何裝置的瀏覽器查看</li><li>密碼登入、Telegram／Webhook 告警、Prometheus 指標</li></ul>
+        <ul lang="en"><li>Linux hosts, Synology, QNAP (x86-64)</li><li>Backs up around the clock; view from any browser</li><li>Password sign-in, Telegram / webhook alerts, Prometheus metrics</li></ul>
+        <a class="btn" href="https://github.com/glacier-line-backuper/glacier-line-backuper/blob/main/docs/nas.md"><span lang="zh-Hant">NAS 部署教學</span><span lang="en">NAS guide (Chinese)</span></a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="faq">
+  <div class="wrap">
+    <h2 lang="zh-Hant">常見問題</h2><h2 lang="en">Questions</h2>
+    <p class="lead" lang="zh-Hant">更多問答見 <a href="https://github.com/glacier-line-backuper/glacier-line-backuper/blob/main/docs/faq.md">完整的常見問題</a>。</p>
+    <p class="lead" lang="en">More in the <a href="https://github.com/glacier-line-backuper/glacier-line-backuper/blob/main/docs/faq.md">full FAQ</a> (Chinese).</p>
+    <div class="faq" lang="zh-Hant">
+      <details><summary>這是 LINE 官方的軟體嗎？</summary><p>不是。這是獨立的開源專案，與 LY Corporation（LINE）沒有任何關係，也未獲其授權或背書。</p></details>
+      <details><summary>我的聊天記錄會被上傳嗎？</summary><p>不會。資料只存在你選的備份資料夾，程式沒有遙測。只有你自己設定了冷儲存的遠端空間時，封存檔才會上傳到你指定的地方。</p></details>
+      <details><summary>使用它有風險嗎？</summary><p>有。自動備份是以自動化方式操作官方 LINE 擴充功能，未取得 LINE 授權，可能不符合其服務條款，LINE 有權限制或刪除帳號。請自行評估。只匯入手機匯出的 .txt 則不涉及自動化。</p></details>
+      <details><summary>可以同時用電腦版 LINE 嗎？</summary><p>可以。本程式使用的是 Chrome 版 LINE 的登入，和電腦版、手機版分開。但同一帳號請只在一處使用自動備份，否則後登入的會把先登入的擠下線。</p></details>
+      <details><summary>以前的訊息能備份嗎？</summary><p>自動備份只能取得 LINE 目前還載得到的範圍。更早的記錄可以從手機匯出 .txt 匯入（只有文字）。</p></details>
+      <details><summary>備份是什麼格式？</summary><p>每個聊天室一個資料夾，訊息是一行一則的 JSONL 文字檔，媒體是原始檔案。不需要本程式也讀得懂。</p></details>
+    </div>
+    <div class="faq" lang="en">
+      <details><summary>Is this official LINE software?</summary><p>No. It is an independent open-source project, not affiliated with, authorized or endorsed by LY Corporation (LINE).</p></details>
+      <details><summary>Are my chats uploaded anywhere?</summary><p>No. Everything stays in the backup folder you choose and there is no telemetry. Only if you set up remote storage for cold storage yourself are archives uploaded, to the place you named.</p></details>
+      <details><summary>Is there a risk in using it?</summary><p>Yes. Automatic backup drives the official LINE extension by automation without LINE's authorization, which may be against its terms of service; LINE may restrict or delete an account. Decide for yourself. Importing .txt exports involves no automation.</p></details>
+      <details><summary>Can I keep using LINE for desktop?</summary><p>Yes. The app signs in as "LINE for Chrome", separately from the desktop and phone apps. Use automatic backup for one account in one place only: a later sign-in pushes the earlier one out.</p></details>
+      <details><summary>Can it back up old messages?</summary><p>Automatic backup reaches only what LINE can still load. Older history can be imported from a .txt export made on your phone (text only).</p></details>
+      <details><summary>What format is the backup in?</summary><p>One folder per chat: messages as JSONL text, one per line, and media as the original files. Readable without this program.</p></details>
+    </div>
+  </div>
+</section>
+
+<section class="alt">
+  <div class="wrap">
+    <div class="notice" lang="zh-Hant"><strong>使用前請了解：</strong>本軟體是非官方的開源專案，依「現況」提供，不附任何保證。自動備份可能不符合 LINE 的服務條款，風險由使用者自行承擔；備份內容包含其他人的訊息與個人資料，如何保管與使用由你負責。完整說明見 <a href="https://github.com/glacier-line-backuper/glacier-line-backuper#使用風險與責任">使用風險與責任</a>。</div>
+    <div class="notice" lang="en"><strong>Before you use it:</strong> this is unofficial open-source software, provided "as is" without warranty. Automatic backup may be against LINE's terms of service, at your own risk; a backup contains other people's messages and personal data, and how you keep and use it is your responsibility. See <a href="https://github.com/glacier-line-backuper/glacier-line-backuper/blob/main/README.en.md#risks-and-responsibility">Risks and responsibility</a>.</div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div lang="zh-Hant">以 MIT 或 AGPL-3.0 雙授權釋出・<a href="https://github.com/glacier-line-backuper/glacier-line-backuper">原始碼</a>・<a href="https://github.com/glacier-line-backuper/glacier-line-backuper/blob/main/CHANGELOG.md">更新紀錄</a>・<a href="https://github.com/glacier-line-backuper/glacier-line-backuper/blob/main/SECURITY.md">安全政策</a></div>
+    <div lang="en">Dual-licensed under MIT or AGPL-3.0 · <a href="https://github.com/glacier-line-backuper/glacier-line-backuper">Source</a> · <a href="https://github.com/glacier-line-backuper/glacier-line-backuper/blob/main/CHANGELOG.md">Changelog</a> · <a href="https://github.com/glacier-line-backuper/glacier-line-backuper/blob/main/SECURITY.md">Security</a></div>
+    <div style="margin-top:8px" lang="zh-Hant">與 LY Corporation 無關。「LINE」是其所有人的商標。本網站不使用 cookie 或任何追蹤。</div>
+    <div style="margin-top:8px" lang="en">Not affiliated with LY Corporation. "LINE" is a trademark of its owner. This site uses no cookies and no tracking.</div>
+  </div>
+</footer>
+
+<script>
+(function () {
+  var root = document.documentElement;
+  var toggle = document.getElementById('lang-toggle');
+  var demo = document.getElementById('demo-link');
+  function apply(lang) {
+    root.dataset.lang = lang;
+    root.lang = lang === 'en' ? 'en' : 'zh-Hant';
+    toggle.textContent = lang === 'en' ? '中文' : 'English';
+    demo.href = lang === 'en' ? 'demo/?lang=en' : 'demo/';
+    document.title = lang === 'en'
+      ? 'Glacier Line Backuper — back up your LINE chats on your own computer'
+      : 'Glacier Line Backuper — 把 LINE 聊天記錄備份到自己的電腦';
+  }
+  var asked = new URLSearchParams(location.search).get('lang');
+  var lang = asked ? (asked.toLowerCase().indexOf('zh') === 0 ? 'zh' : 'en')
+    : ((navigator.language || 'zh').toLowerCase().indexOf('zh') === 0 ? 'zh' : 'en');
+  apply(lang);
+  toggle.addEventListener('click', function () { apply(root.dataset.lang === 'en' ? 'zh' : 'en'); });
+})();
+</script>
+</body>
+</html>

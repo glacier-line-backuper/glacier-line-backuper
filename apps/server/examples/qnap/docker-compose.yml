@@ -1,0 +1,35 @@
+# Glacier Line Backuper on a QNAP NAS (QTS 5 / QuTS hero, Container Station 3).
+# Intel/AMD models only: the background browser has no Linux build for ARM.
+#
+# 1. In File Station create the folders  Container/glb/backup  and  Container/glb/config
+#    (the path below assumes the default "Container" shared folder).
+# 2. Container Station → Applications → Create, paste this file. Replace the two passwords
+#    below first.
+# 3. Open  http://<NAS address>:8080  and sign in with GLB_AUTH_PASSWORD.
+#
+# The web interface has no HTTPS of its own. Keep it inside your home network or a VPN
+# (Tailscale, QVPN), or put it behind a reverse proxy with a certificate (Control Panel →
+# Network & File Services → Network Access → Reverse Proxy). Do not forward port 8080 to the
+# internet. Port 8080 is QTS's own default: if you never changed that, use "8088:8080" below.
+
+services:
+  glacier:
+    image: ghcr.io/glacier-line-backuper/glacier-line-backuper:latest
+    container_name: glacier-line-backuper
+    restart: unless-stopped
+    shm_size: "1gb"
+    ports:
+      - "8088:8080"
+      # The debug display of the background browser. Uncomment only while troubleshooting.
+      # - "5800:5800"
+    volumes:
+      - /share/Container/glb/backup:/backup
+      - /share/Container/glb/config:/config
+    environment:
+      # The user and group that own the folders above; `id <your user>` over SSH shows them.
+      - USER_ID=1000
+      - GROUP_ID=100
+      - TZ=Asia/Taipei
+      # At least 8 characters. Anyone who knows it can read the whole backup.
+      - GLB_AUTH_PASSWORD=change-this-password
+      - VNC_PASSWORD=change-this-too

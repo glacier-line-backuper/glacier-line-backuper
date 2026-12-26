@@ -1,0 +1,35 @@
+# Glacier Line Backuper on a Synology NAS (DSM 7.2 or later, Container Manager).
+# Intel/AMD models only: the background browser has no Linux build for ARM.
+#
+# 1. In File Station create the folders  /volume1/docker/glb/backup  and  /volume1/docker/glb/config
+# 2. Container Manager → Project → Create, choose /volume1/docker/glb as the path and paste
+#    this file. Replace the two passwords below first.
+# 3. Open  http://<NAS address>:8080  and sign in with GLB_AUTH_PASSWORD.
+#
+# The web interface has no HTTPS of its own. Keep it inside your home network or a VPN
+# (Tailscale, Synology VPN Server), or put it behind DSM's reverse proxy with a certificate
+# (Control Panel → Login Portal → Advanced → Reverse Proxy). Do not forward port 8080 to the
+# internet.
+
+services:
+  glacier:
+    image: ghcr.io/glacier-line-backuper/glacier-line-backuper:latest
+    container_name: glacier-line-backuper
+    restart: unless-stopped
+    shm_size: "1gb"
+    ports:
+      - "8080:8080"
+      # The debug display of the background browser. Uncomment only while troubleshooting.
+      # - "5800:5800"
+    volumes:
+      - /volume1/docker/glb/backup:/backup
+      - /volume1/docker/glb/config:/config
+    environment:
+      # The user and group that own the folders above. `id <your user>` over SSH shows them;
+      # 1026 / 100 is the first user created on most Synology systems.
+      - USER_ID=1026
+      - GROUP_ID=100
+      - TZ=Asia/Taipei
+      # At least 8 characters. Anyone who knows it can read the whole backup.
+      - GLB_AUTH_PASSWORD=change-this-password
+      - VNC_PASSWORD=change-this-too

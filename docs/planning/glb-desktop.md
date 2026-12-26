@@ -2,7 +2,7 @@
 
 > Glacier LINE Backuper（GLB）大眾版的產品與技術規劃。
 > 上層文件：[glacier-line-backuper.md](glacier-line-backuper.md)
-> 狀態：原始規劃文件（v0.1），主要功能已實作；現況以 [README.md](README.md) 為準。與規劃不同之處：規則包採用 JSON（`rules/chrome-ext.json`），且尚未實作簽章驗證
+> 狀態：原始規劃文件（v0.1），主要功能已實作；現況以 [README.md](../../README.md) 為準。與規劃不同之處：規則包採用 JSON（`rules/chrome-ext.json`），且尚未實作簽章驗證
 
 ---
 
