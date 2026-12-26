@@ -1,3 +1,4 @@
+import { accountLabel } from '../i18n';
 import { Lock } from 'lucide-react';
 import { FormEvent, useState } from 'react';
 import { AccountProfile, api } from '../api';
@@ -77,7 +78,9 @@ export function VaultUnlockScreen({
             >
               {accounts.map((a) => (
                 <option key={a.id} value={a.id}>
-                  {a.account_name ? `${a.account_name} (${a.label})` : a.label}
+                  {a.account_name
+                    ? `${a.account_name} (${accountLabel(a.label, t)})`
+                    : accountLabel(a.label, t)}
                 </option>
               ))}
             </select>

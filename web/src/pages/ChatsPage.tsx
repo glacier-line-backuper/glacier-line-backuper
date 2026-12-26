@@ -404,7 +404,15 @@ export function ChatsPage({
             </div>
           </>
         ) : (
-          <div style={{ margin: 'auto', color: 'var(--text-muted)', fontSize: 14 }}>
+          <div
+            style={{
+              margin: 'auto',
+              padding: 24,
+              textAlign: 'center',
+              color: 'var(--text-muted)',
+              fontSize: 14,
+            }}
+          >
             {chats.length === 0 ? t.noChatsYet : '…'}
           </div>
         )}

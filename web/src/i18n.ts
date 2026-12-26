@@ -79,7 +79,7 @@ const zhTW = {
   jumpToChat: '跳至對話',
   downloadOriginal: '下載原檔',
   savedToDownloads: '已儲存至下載項目：',
-  searchPlaceholder: '輸入中文、日文、泰文或英文關鍵字全文搜尋（或單獨指定日期區間）...',
+  searchPlaceholder: '輸入關鍵字全文搜尋（或只指定日期）...',
   dateFromLabel: '起始日期',
   dateToLabel: '結束日期',
   allChats: '所有聊天室',
@@ -124,7 +124,7 @@ const zhTW = {
   privacyEndpoint3: '• GitHub Releases（選用）：檢查程式與 DOM 選擇器規則包更新',
   rulesTitle: 'DOM 選擇器規則包',
   rulesDesc: 'LINE 擴充功能改版時可免重裝程式，直接線上更新選擇器規則包。',
-  rulesUrlPlaceholder: '規則包 HTTPS 網址（選填，留空則使用伺服器預設 GLB_RULES_URL）',
+  rulesUrlPlaceholder: '規則包 HTTPS 網址（選填）',
   rulesUpdateBtn: '更新規則包',
   serverLoginTitle: 'Glacier Server 管理端登入',
   serverLoginPrompt: '請輸入伺服器管理密碼（GLB_AUTH_PASSWORD）以存取備份資料',
@@ -236,7 +236,8 @@ const zhTW = {
   mcpCopyBtn: '複製 MCP 設定 JSON',
   mcpCopiedMsg: '已複製 MCP 設定 JSON！可貼入 Claude Desktop (claude_desktop_config.json) 或 Cursor MCP 設定。',
   mcpHintPaths: '• Claude Desktop 設定檔位置：macOS 為 ~/Library/Application Support/Claude/claude_desktop_config.json；Windows 為 %APPDATA%\\Claude\\claude_desktop_config.json',
-  mobileBackToList: '← 聊天室',
+  mobileBackToList: '← 聊天室',  accountDefaultLabel: '主要 LINE 帳號',
+
 };
 
 export type MessageDict = typeof zhTW;
@@ -322,7 +323,7 @@ const en: MessageDict = {
   jumpToChat: 'Jump to Chat',
   downloadOriginal: 'Download',
   savedToDownloads: 'Saved to Downloads: ',
-  searchPlaceholder: 'Full-text search across all chats (or filter by date range)...',
+  searchPlaceholder: 'Full-text search (or filter by date only)...',
   dateFromLabel: 'From',
   dateToLabel: 'To',
   allChats: 'All Chats',
@@ -373,7 +374,7 @@ const en: MessageDict = {
   rulesTitle: 'DOM Selector Rule Pack',
   rulesDesc:
     'Hot-reload updated LINE extension selectors without reinstalling the app.',
-  rulesUrlPlaceholder: 'HTTPS Rule Pack JSON URL (optional; uses GLB_RULES_URL if blank)',
+  rulesUrlPlaceholder: 'HTTPS rule pack URL (optional)',
   rulesUpdateBtn: 'Update Rules',
   serverLoginTitle: 'Glacier Server Login',
   serverLoginPrompt: 'Enter server password (GLB_AUTH_PASSWORD) to unlock backups',
@@ -485,7 +486,8 @@ const en: MessageDict = {
   mcpCopyBtn: 'Copy MCP Config JSON',
   mcpCopiedMsg: 'Copied MCP configuration JSON to clipboard!',
   mcpHintPaths: '• Paste into Claude Desktop (claude_desktop_config.json) or Cursor / Claude Code MCP settings.',
-  mobileBackToList: '← Chats',
+  mobileBackToList: '← Chats',  accountDefaultLabel: 'Main LINE account',
+
 };
 
 const ja: MessageDict = {
@@ -533,7 +535,7 @@ const ja: MessageDict = {
   unsentBadge: '⚠️ 送信取消済み（Glacier が元内容を保持）',
   downloadOriginal: '保存',
   savedToDownloads: 'ダウンロードに保存しました：',
-  searchPlaceholder: 'トーク履歴を全文検索（日本語・中国語・英語対応）...',
+  searchPlaceholder: 'キーワードで全文検索...',
   dateFromLabel: '開始日',
   dateToLabel: '終了日',
   allChats: 'すべてのトーク',
@@ -623,7 +625,7 @@ const ja: MessageDict = {
   privacyEndpoint3: '• GitHub Releases（任意）：アプリと DOM セレクタールールパックの更新確認',
   rulesTitle: 'DOM セレクタールールパック',
   rulesDesc: 'LINE 拡張機能が更新されても、アプリを入れ直さずにセレクタールールパックをオンラインで更新できます。',
-  rulesUrlPlaceholder: 'ルールパックの HTTPS URL（任意。空欄ならサーバー既定の GLB_RULES_URL を使用）',
+  rulesUrlPlaceholder: 'ルールパックの HTTPS URL（任意）',
   rulesUpdateBtn: 'ルールパックを更新',
   serverLoginTitle: 'Glacier Server 管理画面ログイン',
   serverLoginPrompt: 'バックアップデータにアクセスするには、サーバーの管理パスワード（GLB_AUTH_PASSWORD）を入力してください',
@@ -723,7 +725,8 @@ const ja: MessageDict = {
     'MCP 設定 JSON をコピーしました。Claude Desktop (claude_desktop_config.json) または Cursor の MCP 設定に貼り付けてください。',
   mcpHintPaths:
     '• Claude Desktop の設定ファイルの場所：macOS は ~/Library/Application Support/Claude/claude_desktop_config.json、Windows は %APPDATA%\\Claude\\claude_desktop_config.json',
-  mobileBackToList: '← トーク一覧',
+  mobileBackToList: '← トーク一覧',  accountDefaultLabel: 'メイン LINE',
+
 };
 
 const th: MessageDict = {
@@ -764,7 +767,7 @@ const th: MessageDict = {
   unsentBadge: '⚠️ ยกเลิกข้อความแล้ว (Glacier เก็บเนื้อหาเดิมไว้)',
   downloadOriginal: 'ดาวน์โหลด',
   savedToDownloads: 'บันทึกไปยังโฟลเดอร์ดาวน์โหลดแล้ว: ',
-  searchPlaceholder: 'ค้นหาข้อความทั้งหมด (รองรับภาษาไทย จีน ญี่ปุ่น อังกฤษ)...',
+  searchPlaceholder: 'ค้นหาข้อความทั้งหมด (หรือระบุเฉพาะช่วงวันที่)...',
   dateFromLabel: 'ตั้งแต่วันที่',
   dateToLabel: 'ถึงวันที่',
   allChats: 'ทุกห้องแชท',
@@ -868,8 +871,7 @@ const th: MessageDict = {
   rulesTitle: 'ชุดกฎตัวเลือก DOM',
   rulesDesc:
     'เมื่อส่วนขยาย LINE เปลี่ยนเวอร์ชัน สามารถอัปเดตชุดกฎตัวเลือกทางออนไลน์ได้โดยไม่ต้องติดตั้งโปรแกรมใหม่',
-  rulesUrlPlaceholder:
-    'URL แบบ HTTPS ของชุดกฎ (ไม่บังคับ หากเว้นว่างจะใช้ค่า GLB_RULES_URL ของเซิร์ฟเวอร์)',
+  rulesUrlPlaceholder: 'URL แบบ HTTPS ของชุดกฎ (ไม่บังคับ เว้นว่างเพื่อใช้ค่าเริ่มต้น)',
   rulesUpdateBtn: 'อัปเดตชุดกฎ',
   serverLoginTitle: 'เข้าสู่ระบบผู้ดูแล Glacier Server',
   serverLoginPrompt:
@@ -981,7 +983,8 @@ const th: MessageDict = {
     'คัดลอก JSON การตั้งค่า MCP แล้ว นำไปวางใน Claude Desktop (claude_desktop_config.json) หรือการตั้งค่า MCP ของ Cursor ได้',
   mcpHintPaths:
     '• ตำแหน่งไฟล์การตั้งค่าของ Claude Desktop: macOS คือ ~/Library/Application Support/Claude/claude_desktop_config.json ส่วน Windows คือ %APPDATA%\\Claude\\claude_desktop_config.json',
-  mobileBackToList: '← แชท',
+  mobileBackToList: '← แชท',  accountDefaultLabel: 'บัญชี LINE หลัก',
+
 };
 
 export const messages: Record<Locale, MessageDict> = {
@@ -990,3 +993,8 @@ export const messages: Record<Locale, MessageDict> = {
   ja,
   th,
 };
+
+/** The first account is created by the backend with a fixed name; show it in the user's language. */
+export function accountLabel(label: string, t: MessageDict): string {
+  return label === zhTW.accountDefaultLabel ? t.accountDefaultLabel : label;
+}

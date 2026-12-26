@@ -15,6 +15,7 @@ import {
 import { FormEvent, useState } from 'react';
 import { AccountProfile, Capabilities, CollectorStatus } from '../api';
 import { useApp } from '../AppContext';
+import { accountLabel } from '../i18n';
 import { isCollectorBusy } from '../hooks/useCollector';
 import { MessageDict } from '../i18n';
 
@@ -58,8 +59,7 @@ export function Sidebar({
   const activeDisplay =
     collector?.account_name ||
     activeAccount?.account_name ||
-    activeAccount?.label ||
-    'LINE 帳號';
+    (activeAccount ? accountLabel(activeAccount.label, t) : t.accountDefaultLabel);
 
   const handleAdd = async (e: FormEvent) => {
     e.preventDefault();
@@ -108,8 +108,8 @@ export function Sidebar({
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 10 }}>
               {accounts.map((acct) => {
                 const display = acct.account_name
-                  ? `${acct.account_name} (${acct.label})`
-                  : acct.label;
+                  ? `${acct.account_name} (${accountLabel(acct.label, t)})`
+                  : accountLabel(acct.label, t);
                 return (
                   <div
                     key={acct.id}
