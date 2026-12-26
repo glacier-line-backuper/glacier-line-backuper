@@ -1,6 +1,7 @@
 //! Canonical JSONL + Media Folder Storage, Optional AES-256-GCM Vault Encryption, Global Sticker
 //! Pool, Sender Avatars & Rebuildable SQLite FTS5 Index (`glb-store`).
 
+mod archive;
 mod canonical;
 mod crypto;
 mod data_export;
@@ -12,6 +13,7 @@ mod media;
 mod query;
 mod trash;
 
+pub use archive::{ArchiveEntry, ArchiveImport, ArchiveMonth, ArchiveOverview};
 pub use canonical::{atomic_write, sanitize_filename, sanitize_path_segment};
 pub use data_export::{DataExportFormat, DateRange};
 pub use media::MediaUpload;

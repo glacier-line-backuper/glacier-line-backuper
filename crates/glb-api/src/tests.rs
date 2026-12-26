@@ -711,3 +711,46 @@ async fn deleting_goes_through_the_trash_and_can_stop_the_backup_of_a_chat() {
     let resp = app.send("DELETE", &chat_uri, &token, None).await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn a_month_is_archived_removed_and_imported_back_through_the_api() {
+    let app = TestApp::new(Some(TOKEN), None);
+    let token = [("X-GLB-Token", TOKEN)];
+    let chat_id = app
+        .import("2025.10.24 星期五\n10:30 王小明 十月的訊息\n10:31 小華 收到\n")
+        .await;
+    let messages_uri = format!("/api/chats/{chat_id}/messages");
+
+    // Without a folder nothing is archived.
+    let resp = app.post("/api/archive/months/2025-10", json!({})).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let cold = app._dir.path().join("cold");
+    let settings = json!({ "target_dir": cold.to_string_lossy(), "auto": false });
+    let overview: Value = parse(app.post("/api/archive/settings", settings).await).await;
+    assert_eq!(overview["available"], true);
+    assert_eq!(overview["months"][0]["month"], "2025-10");
+    assert_eq!(overview["months"][0]["local_messages"], 2);
+    assert_eq!(overview["months"][0]["finished"], true);
+
+    let entry: Value = parse(app.post("/api/archive/months/2025-10", json!({})).await).await;
+    assert_eq!(entry["messages"], 2);
+    assert!(cold.join("GLB-archive-2025-10.zip").is_file());
+    let resp = app.post("/api/archive/months/2025-13x", json!({})).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let uri = "/api/archive/months/2025-10/local";
+    let removed: Value = parse(app.send("DELETE", uri, &token, None).await).await;
+    assert_eq!(removed["messages"], 2);
+    let page: Vec<MessageRecord> = parse(app.get(&messages_uri).await).await;
+    assert!(page.is_empty());
+    let overview: Value = parse(app.get("/api/archive").await).await;
+    assert_eq!(overview["months"][0]["archive"]["removed_local"], true);
+    assert_eq!(overview["files"][0], "GLB-archive-2025-10.zip");
+
+    let body = json!({ "file": "GLB-archive-2025-10.zip" });
+    let imported: Value = parse(app.post("/api/archive/import", body).await).await;
+    assert_eq!(imported["messages_added"], 2);
+    let page: Vec<MessageRecord> = parse(app.get(&messages_uri).await).await;
+    assert_eq!(page.len(), 2);
+}

@@ -14,7 +14,6 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, FixedOffset, Local};
 use glb_dedup::{DedupOutcome, message_fingerprint_hex};
 use glb_model::MessageRecord;
-use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -64,6 +63,33 @@ pub struct TrashListing {
 
 fn purge_time(deleted_at: DateTime<FixedOffset>) -> DateTime<FixedOffset> {
     deleted_at + Duration::days(TRASH_RETENTION_DAYS)
+}
+
+/// Forget that these messages were removed for good, so that they can be stored again: an
+/// archive that is imported brings back what was removed after archiving.
+pub(crate) fn forget_purged(
+    chat_dir: &Path,
+    cipher: &VaultCipher,
+    messages: &[MessageRecord],
+) -> Result<()> {
+    let mut purged = read_purged(chat_dir, cipher);
+    if purged.is_empty() {
+        return Ok(());
+    }
+    let before = purged.len();
+    for msg in messages {
+        let fingerprint = message_fingerprint_hex(msg);
+        if let Some(index) = purged.iter().position(|p| *p == fingerprint) {
+            purged.swap_remove(index);
+        }
+    }
+    if purged.len() != before {
+        cipher.write_file(
+            &chat_dir.join(PURGED_FILE),
+            serde_json::to_string(&purged)?.as_bytes(),
+        )?;
+    }
+    Ok(())
 }
 
 fn read_purged(chat_dir: &Path, cipher: &VaultCipher) -> Vec<String> {
@@ -374,7 +400,18 @@ impl BackupStore {
         self.purge_messages_where(chat_id, |m| wanted.contains(m.id.as_str()))
     }
 
+    /// Remove trashed messages for good.
     fn purge_messages_where(
+        &self,
+        chat_id: &str,
+        selected: impl Fn(&MessageRecord) -> bool,
+    ) -> Result<usize> {
+        self.remove_messages_for_good(chat_id, |m| m.deleted_at.is_some() && selected(m))
+    }
+
+    /// Take messages out of a chat without a way back, keeping only their fingerprints so that
+    /// the next sync or import does not store them again. Returns how many were removed.
+    pub(crate) fn remove_messages_for_good(
         &self,
         chat_id: &str,
         selected: impl Fn(&MessageRecord) -> bool,
@@ -389,7 +426,7 @@ impl BackupStore {
         let (gone, kept): (Vec<MessageRecord>, Vec<MessageRecord>) =
             std::mem::take(&mut log.records)
                 .into_iter()
-                .partition(|m| m.deleted_at.is_some() && selected(m));
+                .partition(|m| selected(m));
         log.records = kept;
         if gone.is_empty() {
             return Ok(0);
@@ -431,12 +468,9 @@ impl BackupStore {
             },
             |tx| {
                 for m in &gone {
-                    tx.execute(
-                        "DELETE FROM trashed_messages WHERE chat_id = ?1 AND id = ?2",
-                        params![chat_id, &m.id],
-                    )?;
+                    delete_message_row(tx, chat_id, &m.id)?;
                 }
-                Ok(())
+                refresh_chat_aggregates(tx, chat_id)
             },
         )?;
         Ok(gone.len())

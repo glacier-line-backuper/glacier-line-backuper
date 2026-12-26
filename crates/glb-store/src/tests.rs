@@ -1360,3 +1360,118 @@ fn only_what_has_been_in_the_trash_long_enough_is_cleared() {
     assert_eq!(left.messages.len(), 1);
     assert_eq!(left.messages[0].message.text.as_deref(), Some("recent"));
 }
+
+fn msg_on(chat_id: &str, date: &str, minute: u32, text: &str) -> MessageRecord {
+    let mut m = msg(chat_id, minute, text);
+    m.timestamp = DateTime::parse_from_rfc3339(&format!("{date}T10:{minute:02}:00+08:00")).unwrap();
+    m
+}
+
+#[test]
+fn a_month_is_archived_removed_only_when_the_archive_is_whole_and_imported_back() {
+    let dir = tempdir().unwrap();
+    let store = open_temp(dir.path());
+    let archives = dir.path().join("cold");
+    let october = || {
+        vec![
+            msg_on("c", "2025-10-03", 1, "october one"),
+            msg_on("c", "2025-10-20", 2, "october photo"),
+        ]
+    };
+    let mut all = october();
+    all.push(msg_on("c", "2025-11-02", 3, "november"));
+    store.ingest_chat_messages(chat("c"), all).unwrap();
+    store
+        .ingest_chat_messages(chat("d"), vec![msg_on("d", "2025-10-05", 1, "other chat")])
+        .unwrap();
+    store
+        .attach_media_file("c", png_upload(2, "p.png", b"photo"))
+        .unwrap();
+    let media_path = store.read_messages_jsonl_on_disk("c").unwrap()[1]
+        .media
+        .clone()
+        .unwrap()
+        .path;
+    let media_file = dir.path().join("backup/chats/c").join(&media_path);
+
+    // Nothing can be archived before a folder is chosen, and not into the backup itself.
+    assert!(store.archive_month("2025-10").is_err());
+    let inside = dir
+        .path()
+        .join("backup/cold")
+        .to_string_lossy()
+        .into_owned();
+    assert!(store.set_archive_settings(Some(inside), true).is_err());
+    store
+        .set_archive_settings(Some(archives.to_string_lossy().into_owned()), true)
+        .unwrap();
+
+    // Finished months without an archive are archived by themselves.
+    assert_eq!(store.archive_due_months().unwrap(), ["2025-10", "2025-11"]);
+    assert!(store.archive_due_months().unwrap().is_empty());
+    let overview = store.archive_overview().unwrap();
+    let october_status = overview
+        .months
+        .iter()
+        .find(|m| m.month == "2025-10")
+        .unwrap();
+    assert_eq!(october_status.local_messages, 3);
+    assert!(october_status.file_present);
+    let entry = october_status.archive.clone().unwrap();
+    assert_eq!((entry.chats, entry.messages, entry.media_files), (2, 3, 1));
+
+    // A message that arrives after archiving blocks the removal until the month is archived
+    // again: nothing may be removed here that the archive does not hold.
+    let mut late = october();
+    late.push(msg_on("c", "2025-10-25", 9, "late arrival"));
+    late.push(msg_on("c", "2025-11-02", 3, "november"));
+    store.ingest_chat_messages(chat("c"), late).unwrap();
+    assert!(store.remove_archived_month("2025-10").is_err());
+    assert_eq!(shown_texts(&store, "c").len(), 4);
+    assert_eq!(store.archive_month("2025-10").unwrap().messages, 4);
+
+    // A damaged archive blocks it too.
+    let archive_file = archives.join("GLB-archive-2025-10.zip");
+    let good = fs::read(&archive_file).unwrap();
+    fs::write(&archive_file, &good[..good.len() / 2]).unwrap();
+    assert!(store.remove_archived_month("2025-10").is_err());
+    assert_eq!(shown_texts(&store, "c").len(), 4);
+    fs::write(&archive_file, &good).unwrap();
+
+    // Removed: the month and its file are gone here, other months stay, and neither a
+    // re-import of the same history nor a rebuild brings the month back.
+    assert_eq!(store.remove_archived_month("2025-10").unwrap(), 4);
+    assert_eq!(shown_texts(&store, "c"), ["november"]);
+    assert!(shown_texts(&store, "d").is_empty());
+    assert!(!media_file.exists());
+    let again = store.ingest_chat_messages(chat("c"), october()).unwrap();
+    assert_eq!(again.appended_count + again.backfilled_count, 0);
+    store.rebuild_index_from_disk().unwrap();
+    assert_eq!(shown_texts(&store, "c"), ["november"]);
+    let overview = store.archive_overview().unwrap();
+    let october_status = overview
+        .months
+        .iter()
+        .find(|m| m.month == "2025-10")
+        .unwrap();
+    assert_eq!(october_status.local_messages, 0);
+    assert!(october_status.archive.as_ref().unwrap().removed_local);
+
+    // Imported back: everything returns in order, with its file.
+    let imported = store.import_archive("GLB-archive-2025-10.zip").unwrap();
+    assert_eq!((imported.chats, imported.messages_added), (2, 4));
+    assert_eq!(
+        shown_texts(&store, "c"),
+        ["october one", "october photo", "late arrival", "november"]
+    );
+    assert_eq!(shown_texts(&store, "d"), ["other chat"]);
+    assert_eq!(fs::read(&media_file).unwrap(), b"photo");
+    assert_eq!(
+        store
+            .import_archive("GLB-archive-2025-10.zip")
+            .unwrap()
+            .messages_added,
+        0
+    );
+    assert!(store.import_archive("../backup/manifest.json").is_err());
+}

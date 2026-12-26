@@ -21,13 +21,15 @@ use axum::{Router, middleware};
 use glb_collector_chrome::CollectorManager;
 use glb_store::BackupStore;
 use handlers::{
-    accounts as account_handlers, chats, collector, encryption, mcp, media, public, system, trash,
+    accounts as account_handlers, archive, chats, collector, encryption, mcp, media, public,
+    system, trash,
 };
 use serde::Serialize;
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::ServeDir;
@@ -167,6 +169,34 @@ async fn blocking<T: Send + 'static>(
     Ok(result?)
 }
 
+/// How long after the start, and then how often, the housekeeping runs.
+const HOUSEKEEPING_FIRST: Duration = Duration::from_secs(120);
+const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// What has to happen by itself in an app that stays open for weeks: clear the trash of what
+/// has been in it long enough, and archive the months that are over.
+async fn housekeeping(state: AppState) {
+    tokio::time::sleep(HOUSEKEEPING_FIRST).await;
+    loop {
+        let store = state.store();
+        let done = tokio::task::spawn_blocking(move || {
+            if store.is_locked() {
+                return Ok(());
+            }
+            store.purge_expired_trash()?;
+            store.archive_due_months()?;
+            anyhow::Ok(())
+        })
+        .await;
+        match done {
+            Ok(Err(err)) => tracing::warn!("Housekeeping failed: {err:#}"),
+            Err(err) => tracing::warn!("Housekeeping stopped: {err}"),
+            Ok(Ok(())) => {}
+        }
+        tokio::time::sleep(HOUSEKEEPING_EVERY).await;
+    }
+}
+
 pub fn build_router(cfg: ApiConfig) -> Router {
     let auth_password = cfg.auth_password.filter(|p| !p.is_empty());
     let accounts = cfg
@@ -184,6 +214,9 @@ pub fn build_router(cfg: ApiConfig) -> Router {
         vault_throttle: Arc::default(),
         loopback_host_guard: cfg.loopback_host_guard,
     };
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(housekeeping(state.clone()));
+    }
 
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin, _| {
@@ -266,6 +299,14 @@ fn protected_routes(state: &AppState) -> Router<AppState> {
             "/chats/{chat_id}/messages/delete",
             post(trash::delete_messages),
         )
+        .route("/archive", get(archive::overview))
+        .route("/archive/settings", post(archive::save_settings))
+        .route("/archive/months/{month}", post(archive::archive_month))
+        .route(
+            "/archive/months/{month}/local",
+            delete(archive::remove_local),
+        )
+        .route("/archive/import", post(archive::import))
         .route("/trash", get(trash::list).delete(trash::empty))
         .route("/trash/chats/{trash_id}", delete(trash::purge_chat))
         .route("/trash/chats/{trash_id}/restore", post(trash::restore_chat))

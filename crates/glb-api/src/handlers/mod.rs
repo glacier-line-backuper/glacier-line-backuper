@@ -1,4 +1,5 @@
 pub(crate) mod accounts;
+pub(crate) mod archive;
 pub(crate) mod chats;
 pub(crate) mod collector;
 pub(crate) mod encryption;
