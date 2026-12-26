@@ -18,6 +18,9 @@ export function ArchiveCard({ canBrowse, onChanged }: ArchiveCardProps) {
   const [dir, setDir] = useState('');
   const [busy, setBusy] = useState(false);
   const [removing, setRemoving] = useState<ArchiveMonth | null>(null);
+  /** An archive made under another password, waiting for that password to be typed. */
+  const [unlocking, setUnlocking] = useState<string | null>(null);
+  const [password, setPassword] = useState('');
 
   const show = useCallback((next: ArchiveOverview) => {
     setOverview(next);
@@ -62,12 +65,18 @@ export function ArchiveCard({ canBrowse, onChanged }: ArchiveCardProps) {
       return t.archiveRemoved.replace('{month}', month).replace('{count}', String(messages));
     });
 
-  const importFile = (file: string) =>
-    act(async () => {
-      const result = await api.importArchive(file);
+  const importFile = (file: string, withPassword?: string) => {
+    if (withPassword === undefined && overview?.needs_password.includes(file)) {
+      setPassword('');
+      setUnlocking(file);
+      return Promise.resolve();
+    }
+    return act(async () => {
+      const result = await api.importArchive(file, withPassword);
       await onChanged();
       return t.archiveImported.replace('{count}', String(result.messages_added));
     });
+  };
 
   const hasFolder = Boolean(overview?.target_dir);
   const months = overview?.months ?? [];
@@ -78,7 +87,7 @@ export function ArchiveCard({ canBrowse, onChanged }: ArchiveCardProps) {
     <div className="card" style={{ marginBottom: 16 }}>
       <h3 style={{ marginTop: 0, marginBottom: 6 }}>{t.archiveTitle}</h3>
       <p className="archive-desc">{t.archiveDesc}</p>
-      {overview && !overview.available && <div className="cloud-warning">{t.archiveEncrypted}</div>}
+      {overview?.encrypted && <p className="archive-desc">{t.archiveEncrypted}</p>}
 
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, margin: '10px 0' }}>
         <input
@@ -130,6 +139,7 @@ export function ArchiveCard({ canBrowse, onChanged }: ArchiveCardProps) {
                       ` · ${t.archiveFileInfo
                         .replace('{count}', String(entry.messages))
                         .replace('{size}', formatBytes(entry.bytes))}`}
+                    {entry?.encrypted && ` · ${t.archiveEncryptedTag}`}
                     {entry && !month.file_present && ` · ${t.archiveFileMissing}`}
                     {stale && ` · ${t.archiveStale}`}
                   </div>
@@ -139,7 +149,7 @@ export function ArchiveCard({ canBrowse, onChanged }: ArchiveCardProps) {
                     <button
                       type="button"
                       className="btn btn-sm"
-                      disabled={busy || !hasFolder || !overview?.available}
+                      disabled={busy || !hasFolder}
                       onClick={() => void archive(month.month)}
                     >
                       <Archive size={13} />
@@ -197,6 +207,29 @@ export function ArchiveCard({ canBrowse, onChanged }: ArchiveCardProps) {
             </div>
           ))}
         </div>
+      )}
+
+      {unlocking && (
+        <ConfirmDialog
+          title={t.archivePasswordTitle}
+          confirmLabel={t.archiveImport}
+          onCancel={() => setUnlocking(null)}
+          onConfirm={() => {
+            const file = unlocking;
+            setUnlocking(null);
+            void importFile(file, password);
+          }}
+        >
+          <p style={{ marginTop: 0 }}>{t.archivePasswordBody}</p>
+          <input
+            className="input"
+            type="password"
+            autoFocus
+            style={{ width: '100%' }}
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </ConfirmDialog>
       )}
 
       {removing && (

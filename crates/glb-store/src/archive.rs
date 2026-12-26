@@ -14,13 +14,21 @@
 //! chats/<folder>/media/...
 //! stickers/...                      shared by all chats
 //! ```
+//!
+//! An archive of an encrypted backup is encrypted as well. It is still a ZIP file, but its
+//! entries are numbered (`data/000001`, ...) and each is ciphertext; an encrypted `index` maps
+//! the numbers to the names above. `glb-archive-key.json`, in the open, holds what is needed to
+//! open the archive with the backup's password alone: the archive's own key, wrapped with the
+//! key that the password gives.
 
 use crate::canonical::{MessageLog, read_chat_info, sanitize_path_segment};
+use crate::crypto::{ArchiveKeyHeader, VaultCipher, decrypt_strict, encrypt_with_key};
 use crate::trash::forget_purged;
 use crate::{BackupStore, chat_dirs, recover_chat_info};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, FixedOffset, Local};
 use glb_model::{ChatInfo, MessageRecord};
+use ring::aead::LessSafeKey;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -34,6 +42,8 @@ use zip::write::SimpleFileOptions;
 const STATE_FILE: &str = "archives.json";
 const MANIFEST: &str = "archive.json";
 const FORMAT: &str = "glb-archive";
+const KEY_ENTRY: &str = "glb-archive-key.json";
+const INDEX_ENTRY: &str = "index";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ArchiveState {
@@ -61,6 +71,9 @@ pub struct ArchiveEntry {
     /// The month was removed from this computer after archiving.
     #[serde(default)]
     pub removed_local: bool,
+    /// The archive is encrypted with the backup's password.
+    #[serde(default)]
+    pub encrypted: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -79,12 +92,15 @@ pub struct ArchiveMonth {
 pub struct ArchiveOverview {
     pub target_dir: Option<String>,
     pub auto: bool,
-    /// Whether archives can be made: not while the backup is encrypted, see `archive_month`.
-    pub available: bool,
+    /// The backup is encrypted, so the archives made now are encrypted with its password.
+    pub encrypted: bool,
     /// Newest first.
     pub months: Vec<ArchiveMonth>,
     /// Archive files in the archive folder, for importing one made elsewhere.
     pub files: Vec<String>,
+    /// Archive files that the key of this backup does not open: importing one needs the
+    /// password the backup had when the archive was made.
+    pub needs_password: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -143,6 +159,81 @@ fn archive_files(dir: &Path) -> Vec<String> {
     files.sort();
     files.reverse();
     files
+}
+
+fn numbered_entry(number: usize) -> String {
+    format!("data/{number:06}")
+}
+
+/// Whether an archive file is encrypted with a key other than the one of this backup. Reads
+/// only the small key entry, not the archive.
+fn needs_password(path: &Path, cipher: &VaultCipher) -> bool {
+    let header = (|| -> Option<ArchiveKeyHeader> {
+        let mut zip = zip::ZipArchive::new(fs::File::open(path).ok()?).ok()?;
+        let mut bytes = Vec::new();
+        zip.by_name(KEY_ENTRY).ok()?.read_to_end(&mut bytes).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    })();
+    header.is_some_and(|header| cipher.open_archive_key(&header, None).is_err())
+}
+
+/// Writes the entries of an archive, in the open or encrypted under numbered names.
+struct ArchiveWriter {
+    zip: zip::ZipWriter<fs::File>,
+    seal: Option<(ArchiveKeyHeader, LessSafeKey)>,
+    /// The real names of the numbered entries, in order.
+    names: Vec<String>,
+}
+
+impl ArchiveWriter {
+    fn new(out: fs::File, seal: Option<(ArchiveKeyHeader, LessSafeKey)>) -> Self {
+        Self {
+            zip: zip::ZipWriter::new(out),
+            seal,
+            names: Vec::new(),
+        }
+    }
+
+    fn options(compress: bool) -> SimpleFileOptions {
+        let method = if compress {
+            CompressionMethod::Deflated
+        } else {
+            CompressionMethod::Stored
+        };
+        SimpleFileOptions::default()
+            .compression_method(method)
+            .large_file(true)
+    }
+
+    fn put(&mut self, name: String, bytes: &[u8], compress: bool) -> Result<()> {
+        match &self.seal {
+            None => {
+                self.zip.start_file(name, Self::options(compress))?;
+                self.zip.write_all(bytes)?;
+            }
+            Some((_, key)) => {
+                // Ciphertext does not compress.
+                self.zip
+                    .start_file(numbered_entry(self.names.len()), Self::options(false))?;
+                self.zip.write_all(&encrypt_with_key(key, bytes)?)?;
+                self.names.push(name);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<()> {
+        if let Some((header, key)) = &self.seal {
+            let index = encrypt_with_key(key, &serde_json::to_vec(&self.names)?)?;
+            self.zip.start_file(INDEX_ENTRY, Self::options(false))?;
+            self.zip.write_all(&index)?;
+            self.zip.start_file(KEY_ENTRY, Self::options(true))?;
+            self.zip
+                .write_all(serde_json::to_string_pretty(header)?.as_bytes())?;
+        }
+        self.zip.finish()?.sync_all()?;
+        Ok(())
+    }
 }
 
 /// A path taken from an archive, accepted only if it stays inside the folder it is joined to.
@@ -244,12 +335,21 @@ impl BackupStore {
                 .is_some_and(|dir| dir.join(&entry.file).is_file());
             month.archive = Some(entry);
         }
+        let files = dir.as_deref().map(archive_files).unwrap_or_default();
         Ok(ArchiveOverview {
             target_dir: state.target_dir,
             auto: state.auto,
-            available: !self.cipher.is_encrypted(),
+            encrypted: self.cipher.is_encrypted(),
             months: months.into_values().rev().collect(),
-            files: dir.as_deref().map(archive_files).unwrap_or_default(),
+            needs_password: files
+                .iter()
+                .filter(|file| {
+                    dir.as_ref()
+                        .is_some_and(|dir| needs_password(&dir.join(file), &self.cipher))
+                })
+                .cloned()
+                .collect(),
+            files,
         })
     }
 
@@ -259,11 +359,6 @@ impl BackupStore {
         self.ensure_unlocked()?;
         if !is_month(month) {
             bail!("月份格式應為 YYYY-MM");
-        }
-        // An archive is not encrypted. Writing one from an encrypted backup would put its
-        // content in the open in a folder that is usually synced elsewhere.
-        if self.cipher.is_encrypted() {
-            bail!("備份資料庫已加密，目前不支援封存（封存檔不會加密）");
         }
         let mut state = self.archive_state();
         let dir = self.archive_dir(&state)?;
@@ -296,6 +391,7 @@ impl BackupStore {
             media_files: manifest.media_files,
             bytes: fs::metadata(&dest).map(|meta| meta.len()).unwrap_or(0),
             removed_local: false,
+            encrypted: self.cipher.is_encrypted(),
         };
         state.entries.retain(|e| e.month != month);
         state.entries.push(entry.clone());
@@ -311,13 +407,7 @@ impl BackupStore {
 
     fn write_archive(&self, month: &str, out: fs::File) -> Result<Manifest> {
         let backup_dir = self.backup_dir();
-        let text = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Deflated)
-            .large_file(true);
-        let stored = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Stored)
-            .large_file(true);
-        let mut zip = zip::ZipWriter::new(out);
+        let mut out = ArchiveWriter::new(out, self.cipher.new_archive_key()?);
         let mut chats = Vec::new();
         let mut messages = 0usize;
         let mut added: HashSet<String> = HashSet::new();
@@ -340,13 +430,17 @@ impl BackupStore {
                 .unwrap_or_default();
             let base = format!("chats/{folder}");
 
-            zip.start_file(format!("{base}/chat.json"), text)?;
-            zip.write_all(serde_json::to_string_pretty(&info)?.as_bytes())?;
-            zip.start_file(format!("{base}/messages.jsonl"), text)?;
+            out.put(
+                format!("{base}/chat.json"),
+                serde_json::to_string_pretty(&info)?.as_bytes(),
+                true,
+            )?;
+            let mut jsonl = Vec::new();
             for record in &records {
-                serde_json::to_writer(&mut zip, record)?;
-                zip.write_all(b"\n")?;
+                serde_json::to_writer(&mut jsonl, record)?;
+                jsonl.push(b'\n');
             }
+            out.put(format!("{base}/messages.jsonl"), &jsonl, true)?;
             for media in records.iter().filter_map(|m| m.media.as_ref()) {
                 let rel = media.path.replace('\\', "/");
                 let name = if rel.starts_with("stickers/") {
@@ -360,8 +454,7 @@ impl BackupStore {
                 // A file that is missing here is missing from the backup too; the archive
                 // records what there is.
                 if let Ok(Some(bytes)) = self.read_media_bytes(&info.chat_id, &rel) {
-                    zip.start_file(name.as_str(), stored)?;
-                    zip.write_all(&bytes)?;
+                    out.put(name.clone(), &bytes, false)?;
                     added.insert(name);
                 }
             }
@@ -385,9 +478,12 @@ impl BackupStore {
             messages,
             media_files: added.len(),
         };
-        zip.start_file(MANIFEST, text)?;
-        zip.write_all(serde_json::to_string_pretty(&manifest)?.as_bytes())?;
-        zip.finish()?.sync_all()?;
+        out.put(
+            MANIFEST.to_string(),
+            serde_json::to_string_pretty(&manifest)?.as_bytes(),
+            true,
+        )?;
+        out.finish()?;
         Ok(manifest)
     }
 
@@ -398,7 +494,7 @@ impl BackupStore {
             return Ok(Vec::new());
         }
         let overview = self.archive_overview()?;
-        if !overview.auto || !overview.available || overview.target_dir.is_none() {
+        if !overview.auto || overview.target_dir.is_none() {
             return Ok(Vec::new());
         }
         let mut done = Vec::new();
@@ -426,7 +522,8 @@ impl BackupStore {
                 path.display()
             );
         }
-        let archived = read_archive(&path, month)?;
+        let archived = read_archive(&path, month, &self.cipher, None)
+            .with_context(|| format!("無法確認封存檔 {} 的內容，因此不移除本機資料", entry.file))?;
         let by_chat: HashMap<&str, &ArchivedChat> = archived
             .chats
             .iter()
@@ -477,7 +574,10 @@ impl BackupStore {
     }
 
     /// Bring the content of an archive file in the archive folder back into the backup.
-    pub fn import_archive(&self, file: &str) -> Result<ArchiveImport> {
+    ///
+    /// `password` is needed for an encrypted archive that the key of this backup does not open:
+    /// the password the backup had when the archive was made.
+    pub fn import_archive(&self, file: &str, password: Option<&str>) -> Result<ArchiveImport> {
         self.ensure_unlocked()?;
         if sanitize_path_segment(file) != file || file.starts_with('.') {
             bail!("封存檔名稱無效");
@@ -487,7 +587,7 @@ impl BackupStore {
         if !path.is_file() {
             bail!("找不到封存檔 {}", path.display());
         }
-        let archived = read_archive(&path, "")?;
+        let archived = read_archive(&path, "", &self.cipher, password)?;
         let backup_dir = self.backup_dir();
         let mut result = ArchiveImport::default();
 
@@ -546,7 +646,12 @@ struct Archived {
 
 /// Read a whole archive. Every entry is read to its end, which checks its checksum, so an
 /// archive that comes back from here is complete and undamaged. `month` must match unless empty.
-fn read_archive(path: &Path, month: &str) -> Result<Archived> {
+fn read_archive(
+    path: &Path,
+    month: &str,
+    cipher: &VaultCipher,
+    password: Option<&str>,
+) -> Result<Archived> {
     let file = fs::File::open(path).with_context(|| format!("無法開啟 {}", path.display()))?;
     let mut zip = zip::ZipArchive::new(file).context("封存檔已損毀或不是 GLB 封存檔")?;
     let mut entries: HashMap<String, Vec<u8>> = HashMap::new();
@@ -561,6 +666,22 @@ fn read_archive(path: &Path, month: &str) -> Result<Archived> {
             .read_to_end(&mut bytes)
             .with_context(|| format!("封存檔中的 {name} 已損毀"))?;
         entries.insert(name, bytes);
+    }
+    if let Some(header) = entries.remove(KEY_ENTRY) {
+        let header: ArchiveKeyHeader =
+            serde_json::from_slice(&header).context("封存檔的金鑰資訊已損毀")?;
+        let key = cipher.open_archive_key(&header, password)?;
+        let index = entries.remove(INDEX_ENTRY).context("加密封存檔缺少索引")?;
+        let names: Vec<String> = serde_json::from_slice(&decrypt_strict(&key, &index)?)
+            .context("加密封存檔的索引已損毀")?;
+        let mut opened = HashMap::with_capacity(names.len());
+        for (number, name) in names.into_iter().enumerate() {
+            let sealed = entries
+                .remove(&numbered_entry(number))
+                .with_context(|| format!("加密封存檔缺少 {name}"))?;
+            opened.insert(name, decrypt_strict(&key, &sealed)?);
+        }
+        entries = opened;
     }
     let manifest: Manifest = entries
         .get(MANIFEST)

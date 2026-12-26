@@ -221,6 +221,86 @@ impl VaultCipher {
     }
 }
 
+/// What an encrypted archive carries in the open so that the password alone opens it, on any
+/// computer: how the password becomes a key, and the archive's own key wrapped with that key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ArchiveKeyHeader {
+    pub format: String,
+    pub vault: EncryptionMeta,
+    pub wrapped_key_b64: String,
+}
+
+const ARCHIVE_KEY_FORMAT: &str = "glb-archive-key-v1";
+
+fn aead_key(raw: &[u8]) -> Result<LessSafeKey> {
+    let unbound = UnboundKey::new(&AES_256_GCM, raw)
+        .map_err(|_| anyhow::anyhow!("AES-256-GCM key init failed"))?;
+    Ok(LessSafeKey::new(unbound))
+}
+
+impl VaultCipher {
+    /// A fresh key for one archive, or `None` when the backup is not encrypted.
+    pub(crate) fn new_archive_key(&self) -> Result<Option<(ArchiveKeyHeader, LessSafeKey)>> {
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let (meta, vault_key) = match &*guard {
+            VaultState::Plaintext => return Ok(None),
+            VaultState::Locked(_) => bail!("備份資料庫已加密上鎖，請先輸入密碼解鎖"),
+            VaultState::Unlocked { meta, key } => (meta, key),
+        };
+        let mut raw = [0u8; 32];
+        SystemRandom::new()
+            .fill(&mut raw)
+            .map_err(|_| anyhow::anyhow!("無法產生封存金鑰"))?;
+        let mut vault = meta.clone();
+        vault.pending = false;
+        let header = ArchiveKeyHeader {
+            format: ARCHIVE_KEY_FORMAT.to_string(),
+            vault,
+            wrapped_key_b64: BASE64.encode(encrypt_with_key(vault_key, &raw)?),
+        };
+        Ok(Some((header, aead_key(&raw)?)))
+    }
+
+    /// The key of an archive: with the key of this backup if that is the one it was made with,
+    /// otherwise with the password the backup had when the archive was made.
+    pub(crate) fn open_archive_key(
+        &self,
+        header: &ArchiveKeyHeader,
+        password: Option<&str>,
+    ) -> Result<LessSafeKey> {
+        if header.format != ARCHIVE_KEY_FORMAT {
+            bail!("不支援這個封存檔的加密格式");
+        }
+        let wrapped = BASE64
+            .decode(header.wrapped_key_b64.trim())
+            .context("封存檔的金鑰欄位損毀")?;
+        if !wrapped.starts_with(MAGIC) {
+            bail!("封存檔的金鑰欄位損毀");
+        }
+        {
+            let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+            if let VaultState::Unlocked { key, .. } = &*guard
+                && let Ok(raw) = decrypt_with_key(key, &wrapped)
+            {
+                return aead_key(&raw);
+            }
+        }
+        let Some(password) = password.filter(|p| !p.trim().is_empty()) else {
+            bail!("這個封存檔已加密，請輸入封存當時的備份密碼");
+        };
+        let key = verify_password_against_meta(password, &header.vault)?;
+        aead_key(&decrypt_with_key(&key, &wrapped)?)
+    }
+}
+
+/// Decrypt something that must be ciphertext: unlike `decrypt_with_key`, plaintext is refused.
+pub(crate) fn decrypt_strict(key: &LessSafeKey, raw: &[u8]) -> Result<Vec<u8>> {
+    if !raw.starts_with(MAGIC) {
+        bail!("加密封存檔中有未加密的內容");
+    }
+    decrypt_with_key(key, raw)
+}
+
 pub(crate) fn build_new_vault_key(password: &str) -> Result<(EncryptionMeta, LessSafeKey)> {
     let trimmed = password.trim();
     if trimmed.chars().count() < MIN_PASSWORD_CHARS {

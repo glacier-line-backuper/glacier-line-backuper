@@ -1458,7 +1458,9 @@ fn a_month_is_archived_removed_only_when_the_archive_is_whole_and_imported_back(
     assert!(october_status.archive.as_ref().unwrap().removed_local);
 
     // Imported back: everything returns in order, with its file.
-    let imported = store.import_archive("GLB-archive-2025-10.zip").unwrap();
+    let imported = store
+        .import_archive("GLB-archive-2025-10.zip", None)
+        .unwrap();
     assert_eq!((imported.chats, imported.messages_added), (2, 4));
     assert_eq!(
         shown_texts(&store, "c"),
@@ -1468,10 +1470,112 @@ fn a_month_is_archived_removed_only_when_the_archive_is_whole_and_imported_back(
     assert_eq!(fs::read(&media_file).unwrap(), b"photo");
     assert_eq!(
         store
-            .import_archive("GLB-archive-2025-10.zip")
+            .import_archive("GLB-archive-2025-10.zip", None)
             .unwrap()
             .messages_added,
         0
     );
-    assert!(store.import_archive("../backup/manifest.json").is_err());
+    assert!(
+        store
+            .import_archive("../backup/manifest.json", None)
+            .is_err()
+    );
+}
+
+#[test]
+fn an_encrypted_backup_makes_encrypted_archives_that_its_password_opens_anywhere() {
+    let dir = tempdir().unwrap();
+    let store = open_temp(dir.path());
+    let cold = dir.path().join("cold");
+    let cold_dir = cold.to_string_lossy().into_owned();
+    store
+        .ingest_chat_messages(
+            chat("c"),
+            vec![
+                msg_on("c", "2025-10-03", 1, "a secret sentence"),
+                msg_on("c", "2025-10-04", 2, "with a photo"),
+            ],
+        )
+        .unwrap();
+    store
+        .attach_media_file("c", png_upload(2, "p.png", b"photo-bytes"))
+        .unwrap();
+    store.enable_encryption("correct horse").unwrap();
+    store
+        .set_archive_settings(Some(cold_dir.clone()), false)
+        .unwrap();
+
+    let entry = store.archive_month("2025-10").unwrap();
+    assert!(entry.encrypted);
+    let archive_file = cold.join("GLB-archive-2025-10.zip");
+    let raw = fs::read(&archive_file).unwrap();
+    let contains = |needle: &[u8]| raw.windows(needle.len()).any(|w| w == needle);
+    // Neither content nor names are readable in the file.
+    for needle in [
+        &b"a secret sentence"[..],
+        b"photo-bytes",
+        b"messages.jsonl",
+        b"chats/",
+        b"Chat c",
+    ] {
+        assert!(!contains(needle), "{}", String::from_utf8_lossy(needle));
+    }
+    let overview = store.archive_overview().unwrap();
+    assert!(overview.encrypted);
+    assert!(overview.needs_password.is_empty());
+
+    // The backup that made it removes and imports the month without being asked anything.
+    assert_eq!(store.remove_archived_month("2025-10").unwrap(), 2);
+    assert!(shown_texts(&store, "c").is_empty());
+    let imported = store
+        .import_archive("GLB-archive-2025-10.zip", None)
+        .unwrap();
+    assert_eq!(imported.messages_added, 2);
+    assert_eq!(
+        shown_texts(&store, "c"),
+        ["a secret sentence", "with a photo"]
+    );
+
+    // A changed byte is noticed.
+    let mut damaged = raw.clone();
+    let middle = damaged.len() / 3;
+    damaged[middle] ^= 0x55;
+    fs::write(&archive_file, &damaged).unwrap();
+    assert!(store.remove_archived_month("2025-10").is_err());
+    assert_eq!(shown_texts(&store, "c").len(), 2);
+    fs::write(&archive_file, &raw).unwrap();
+
+    // Another computer with a backup of its own needs the password, and only the right one.
+    let other_dir = tempdir().unwrap();
+    let other = open_temp(other_dir.path());
+    other.set_archive_settings(Some(cold_dir), false).unwrap();
+    let overview = other.archive_overview().unwrap();
+    assert_eq!(overview.needs_password, ["GLB-archive-2025-10.zip"]);
+    assert!(
+        other
+            .import_archive("GLB-archive-2025-10.zip", None)
+            .is_err()
+    );
+    assert!(
+        other
+            .import_archive("GLB-archive-2025-10.zip", Some("wrong horse"))
+            .is_err()
+    );
+    assert!(other.list_chats().unwrap().is_empty());
+    let imported = other
+        .import_archive("GLB-archive-2025-10.zip", Some("correct horse"))
+        .unwrap();
+    assert_eq!(imported.messages_added, 2);
+    assert_eq!(
+        shown_texts(&other, "c"),
+        ["a secret sentence", "with a photo"]
+    );
+    let media = other.read_messages_jsonl_on_disk("c").unwrap()[1]
+        .media
+        .clone()
+        .unwrap();
+    assert_eq!(
+        other.read_media_bytes("c", &media.path).unwrap().unwrap(),
+        b"photo-bytes"
+    );
 }

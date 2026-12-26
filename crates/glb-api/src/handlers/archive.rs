@@ -68,6 +68,9 @@ pub(crate) async fn remove_local(
 #[derive(Deserialize)]
 pub(crate) struct ImportRequest {
     file: String,
+    /// For an encrypted archive made under another password than the backup has now.
+    #[serde(default)]
+    password: Option<String>,
 }
 
 pub(crate) async fn import(
@@ -75,7 +78,7 @@ pub(crate) async fn import(
     Json(req): Json<ImportRequest>,
 ) -> Result<Json<ArchiveImport>, ApiError> {
     let result = state
-        .with_store(move |store| store.import_archive(&req.file))
+        .with_store(move |store| store.import_archive(&req.file, req.password.as_deref()))
         .await
         .map_err(ApiError::into_bad_request)?;
     Ok(Json(result))

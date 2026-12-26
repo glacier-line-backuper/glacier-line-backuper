@@ -126,6 +126,7 @@ export interface ArchiveEntry {
   media_files: number;
   bytes: number;
   removed_local: boolean;
+  encrypted: boolean;
 }
 
 export interface ArchiveMonth {
@@ -139,9 +140,10 @@ export interface ArchiveMonth {
 export interface ArchiveOverview {
   target_dir: string | null;
   auto: boolean;
-  available: boolean;
+  encrypted: boolean;
   months: ArchiveMonth[];
   files: string[];
+  needs_password: string[];
 }
 
 export interface ChatSummary {
@@ -552,10 +554,10 @@ export const api = {
     apiFetch<{ messages: number }>(`/api/archive/months/${encodeURIComponent(month)}/local`, {
       method: 'DELETE',
     }),
-  importArchive: (file: string) =>
+  importArchive: (file: string, password?: string) =>
     apiFetch<{ chats: number; messages_added: number }>('/api/archive/import', {
       method: 'POST',
-      body: JSON.stringify({ file }),
+      body: JSON.stringify({ file, password }),
     }),
   listTrash: () => apiFetch<TrashListing>('/api/trash'),
   emptyTrash: () => apiFetch<unknown>('/api/trash', { method: 'DELETE' }),

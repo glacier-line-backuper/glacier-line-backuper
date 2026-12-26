@@ -728,7 +728,7 @@ async fn a_month_is_archived_removed_and_imported_back_through_the_api() {
     let cold = app._dir.path().join("cold");
     let settings = json!({ "target_dir": cold.to_string_lossy(), "auto": false });
     let overview: Value = parse(app.post("/api/archive/settings", settings).await).await;
-    assert_eq!(overview["available"], true);
+    assert_eq!(overview["encrypted"], false);
     assert_eq!(overview["months"][0]["month"], "2025-10");
     assert_eq!(overview["months"][0]["local_messages"], 2);
     assert_eq!(overview["months"][0]["finished"], true);
