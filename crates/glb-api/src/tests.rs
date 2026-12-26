@@ -423,4 +423,29 @@ async fn multi_account_switching_encryption_avatars_and_shared_stickers_work_end
     assert_eq!(st_def["sticker_count"], 1);
     assert_eq!(st_def["video_count"], 1);
     assert!(st_def["storage"]["total_bytes"].as_u64().unwrap() > 0);
+
+    // MCP endpoint is opt-in (403 when disabled, 200 JSON-RPC once enabled):
+    let mcp_call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "list_chats", "arguments": {} }
+    });
+    assert_eq!(
+        app.post("/api/mcp", mcp_call.clone()).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let mcp_st: Value = parse(
+        app.post("/api/mcp/config", json!({ "enabled": true }))
+            .await,
+    )
+    .await;
+    assert_eq!(mcp_st["enabled"], true);
+    let mcp_resp: Value = parse(app.post("/api/mcp", mcp_call).await).await;
+    assert!(
+        mcp_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("專案群組")
+    );
 }

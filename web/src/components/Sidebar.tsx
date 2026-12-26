@@ -76,36 +76,24 @@ export function Sidebar({
         <span>Glacier Line Backuper</span>
       </div>
 
-      {TABS.map(({ id, icon: Icon, label }) => (
-        <button
-          key={id}
-          type="button"
-          className={`nav-btn ${tab === id ? 'active' : ''}`}
-          onClick={() => onSelect(id)}
-        >
-          <Icon size={17} />
-          {t[label]}
-          {id === 'auto' && <CollectorDot collector={collector} />}
-        </button>
-      ))}
+      <nav className="sidebar-nav">
+        {TABS.map(({ id, icon: Icon, label }) => (
+          <button
+            key={id}
+            type="button"
+            className={`nav-btn ${tab === id ? 'active' : ''}`}
+            onClick={() => onSelect(id)}
+          >
+            <Icon size={17} />
+            <span className="nav-label">{t[label]}</span>
+            {id === 'auto' && <CollectorDot collector={collector} />}
+          </button>
+        ))}
+      </nav>
 
       <div className="sidebar-footer" style={{ position: 'relative' }}>
         {menuOpen && (
-          <div
-            style={{
-              position: 'absolute',
-              bottom: '100%',
-              left: 4,
-              right: 4,
-              marginBottom: 8,
-              background: '#131c2e',
-              border: '1px solid rgba(148, 163, 184, 0.25)',
-              borderRadius: 12,
-              padding: 10,
-              boxShadow: '0 14px 32px rgba(0, 0, 0, 0.45)',
-              zIndex: 40,
-            }}
-          >
+          <div className="account-popover">
             <div
               style={{
                 fontSize: 11,
@@ -249,8 +237,10 @@ export function Sidebar({
           />
         </button>
 
-        <div>{caps?.edition === 'server' ? t.editionServer : t.editionDesktop}</div>
-        {caps && <div>v{caps.version}</div>}
+        <div className="sidebar-edition-meta">
+          <div>{caps?.edition === 'server' ? t.editionServer : t.editionDesktop}</div>
+          {caps && <div>v{caps.version}</div>}
+        </div>
       </div>
     </aside>
   );

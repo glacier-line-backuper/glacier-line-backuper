@@ -25,7 +25,7 @@ pub(crate) async fn capabilities(State(state): State<AppState>) -> Json<Capabili
         edition,
         collectors,
         multi_account: true,
-        ai_enabled: false,
+        ai_enabled: state.accounts.mcp_enabled(),
     })
 }
 

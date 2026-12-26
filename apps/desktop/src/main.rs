@@ -25,6 +25,15 @@ use tracing::{error, info};
 pub(crate) static ACCOUNTS: OnceLock<Arc<AccountManager>> = OnceLock::new();
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--mcp") {
+        if let Err(err) = run_mcp_stdio(&args) {
+            eprintln!("glb-desktop --mcp error: {err:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let log_buffer = RingLogBuffer::new();
     tracing_subscriber::fmt()
         .with_ansi(false)
@@ -177,4 +186,72 @@ fn generate_session_token() -> String {
     let mut bytes = [0u8; 32];
     rand::rng().fill(&mut bytes);
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn default_app_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("app.glacier.linebackuper");
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("app.glacier.linebackuper");
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            return PathBuf::from(xdg).join("app.glacier.linebackuper");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("app.glacier.linebackuper");
+        }
+    }
+    PathBuf::from(".glb-index")
+}
+
+fn run_mcp_stdio(args: &[String]) -> Result<()> {
+    let app_data_dir = default_app_data_dir();
+    if !glb_api::is_mcp_enabled_in_dir(&app_data_dir) {
+        anyhow::bail!(
+            "本機 MCP Server 目前為關閉狀態。請先開啟 Glacier Line Backuper →「設定」→ 勾選「啟用本機 MCP Server」"
+        );
+    }
+    let explicit_backup_dir = args
+        .windows(2)
+        .find(|w| w[0] == "--backup-dir")
+        .map(|w| PathBuf::from(&w[1]));
+    let default_backup = host::load_backup_dir(&app_data_dir.join("app_settings.json"))
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("Documents")
+                .join("GLB")
+        });
+    let backup_dir = explicit_backup_dir.unwrap_or_else(|| default_backup.clone());
+    let index_path = if backup_dir == default_backup {
+        app_data_dir.join("index.db")
+    } else {
+        app_data_dir.join("mcp_index.db")
+    };
+    let store = BackupStore::open(backup_dir, index_path, Edition::Desktop)?;
+    if store.is_locked() {
+        if let Ok(pw) = std::env::var("GLB_VAULT_PASSWORD")
+            && !pw.is_empty()
+        {
+            store.unlock_encryption(&pw)?;
+        } else {
+            anyhow::bail!(
+                "備份資料庫已加密，請於 MCP 設定之 env 加入 GLB_VAULT_PASSWORD 以供唯讀解鎖"
+            );
+        }
+    }
+    glb_mcp::run_stdio_loop(&store)
 }

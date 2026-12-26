@@ -64,6 +64,7 @@ export function ChatsPage({
   const { t, run, load, openChat } = useApp();
   const [conversation, setConversation] = useState<Conversation | null>(null);
   const [localHighlightSeq, setLocalHighlightSeq] = useState<number | undefined>(undefined);
+  const [mobilePane, setMobilePane] = useState<'list' | 'chat'>('list');
   const [showCabinet, setShowCabinet] = useStoredState('glb.showCabinet', false, sessionStorage);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pendingScroll = useRef<PendingScroll | null>(null);
@@ -75,6 +76,9 @@ export function ChatsPage({
 
   useEffect(() => {
     setLocalHighlightSeq(target?.seq);
+    if (target?.seq !== undefined) {
+      setMobilePane('chat');
+    }
     if (!target) {
       setConversation(null);
       return;
@@ -280,13 +284,16 @@ export function ChatsPage({
     : [];
   const mediaCount = conversation?.messages.filter((m) => m.media).length ?? 0;
   return (
-    <div className="chats-shell">
+    <div className={`chats-shell mobile-show-${mobilePane}`}>
       <ChatList
         chats={chats}
         selectedChatId={target?.chatId ?? null}
-        onSelect={(chatId) => openChat(chatId)}
+        onSelect={(chatId) => {
+          setMobilePane('chat');
+          openChat(chatId);
+        }}
       />
-      <div className="chat-view-pane">
+      <div className="chat-view-pane" style={{ position: 'relative' }}>
         {conversation ? (
           <>
             <ChatToolbar
@@ -296,6 +303,7 @@ export function ChatsPage({
               cabinetOpen={showCabinet}
               onToggleCabinet={() => setShowCabinet((open) => !open)}
               onAttach={() => pickAttachments()}
+              onMobileBack={() => setMobilePane('list')}
               onJumpToSeq={(seq) => {
                 setLocalHighlightSeq(seq);
                 scrollToMessage(seq, 'start');

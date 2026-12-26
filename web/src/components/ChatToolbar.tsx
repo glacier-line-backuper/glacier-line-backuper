@@ -13,6 +13,7 @@ interface ChatToolbarProps {
   onToggleCabinet: () => void;
   onAttach: () => void;
   onJumpToSeq: (seq: number) => void;
+  onMobileBack?: () => void;
 }
 
 export function ChatToolbar({
@@ -23,6 +24,7 @@ export function ChatToolbar({
   onToggleCabinet,
   onAttach,
   onJumpToSeq,
+  onMobileBack,
 }: ChatToolbarProps) {
   const { t, download } = useApp();
   const selfName = selfNames.selfFor(info.chat_id);
@@ -44,17 +46,28 @@ export function ChatToolbar({
 
   return (
     <div className="chat-view-header">
-      <div>
-        <div style={{ fontWeight: 700, fontSize: 16 }}>{info.title}</div>
-        <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-          {info.members.length} {t.membersUnit}
-          {info.previous_titles && info.previous_titles.length > 0 && (
-            <span>
-              {' · '}
-              {t.previousTitlesPrefix}
-              {info.previous_titles.join('、')}
-            </span>
-          )}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        {onMobileBack && (
+          <button
+            type="button"
+            className="btn btn-sm mobile-only-back"
+            onClick={onMobileBack}
+          >
+            {t.mobileBackToList}
+          </button>
+        )}
+        <div>
+          <div style={{ fontWeight: 700, fontSize: 16 }}>{info.title}</div>
+          <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+            {info.members.length} {t.membersUnit}
+            {info.previous_titles && info.previous_titles.length > 0 && (
+              <span>
+                {' · '}
+                {t.previousTitlesPrefix}
+                {info.previous_titles.join('、')}
+              </span>
+            )}
+          </div>
         </div>
       </div>
 

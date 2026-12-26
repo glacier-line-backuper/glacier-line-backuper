@@ -1,4 +1,4 @@
-# Glacier LINE Backuper — 專業版（Server / Docker）
+# Glacier Line Backuper — 專業版（Server / Docker）
 
 適合有 Linux 主機、VPS、Synology / QNAP / Unraid NAS 的進階使用者，支援 **24 小時持續備份**。
 
@@ -24,6 +24,15 @@ docker compose up -d --build
 - `glb-server` 綁定非本機位址（如 `0.0.0.0:8080`）時**強制要求設定至少 8 碼之 `GLB_AUTH_PASSWORD`**，未設定或使用範例弱密碼時將直接拒絕啟動。
 - `docker-compose.yml` 預設將 `:8080` 與 noVNC（`:5800`）皆僅綁定於 `127.0.0.1`。
 - 建議透過 **Tailscale / WireGuard** 存取，或置於啟用 HTTPS（TLS）與雙重驗證的反向代理（Caddy / Nginx / Cloudflare Tunnel）後方。
+
+## 跨裝置網頁介面與手機／平板 PWA 隨時查看
+- `glb-server` 內建與桌面版 100% 同步的完整響應式網頁介面（RWD）與 **PWA（漸進式網頁應用）**。
+- **手機 / 平板當成原生 App 使用**：
+  1. 透過 **Tailscale**（於 `.env` 設定 `GLB_HOST_BIND=<主機的 Tailscale IP>`）或 **Cloudflare Tunnel / Caddy HTTPS 反向代理** 安全連線至您的伺服器網址。
+  2. 在 iPhone Safari 點擊「分享 → **加入主畫面**」（或 Android Chrome 點選「**安裝應用程式**」），即可以獨立全螢幕圖示隨時搜尋多年對話、瀏覽原畫質照片／影片與已收回訊息，且完全不會觸發 LINE 已讀。
+
+## AI 對話分析（本機 MCP Server）
+- 可於網頁介面「設定 → AI 對話分析整合（本機 MCP Server）」一鍵開啟，或執行 `glb-server --mcp`（搭配 `GLB_MCP_ENABLED=1`）供 Claude Desktop、Cursor、Claude Code、Codex 等 AI 工具唯讀查詢聊天記錄。
 
 ## 與大眾版 Desktop 互相遷移
 只要將大眾版的 `~/Documents/GLB/` 資料夾完整複製到伺服器的 `./backup/` 目錄，啟動容器時 `glb-server` 會自動從 `messages.jsonl` 重建 SQLite 全文搜尋索引；反之亦然。

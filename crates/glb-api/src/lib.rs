@@ -10,7 +10,7 @@ mod handlers;
 #[cfg(test)]
 mod tests;
 
-pub use accounts::AccountManager;
+pub use accounts::{AccountManager, is_mcp_enabled_in_dir};
 
 use crate::error::ApiError;
 use anyhow::{Context, Result, bail};
@@ -20,7 +20,9 @@ use axum::routing::{delete, get, post};
 use axum::{Router, middleware};
 use glb_collector_chrome::CollectorManager;
 use glb_store::BackupStore;
-use handlers::{accounts as account_handlers, chats, collector, encryption, media, public, system};
+use handlers::{
+    accounts as account_handlers, chats, collector, encryption, mcp, media, public, system,
+};
 use serde::Serialize;
 use std::io::Read;
 use std::net::SocketAddr;
@@ -225,6 +227,9 @@ fn protected_routes(state: &AppState) -> Router<AppState> {
         .route("/encryption/unlock", post(encryption::unlock))
         .route("/encryption/enable", post(encryption::enable))
         .route("/encryption/disable", post(encryption::disable))
+        .route("/mcp/status", get(mcp::status))
+        .route("/mcp/config", post(mcp::set_config))
+        .route("/mcp", post(mcp::jsonrpc))
         .route("/index/rebuild", post(system::rebuild_index))
         .route("/integrity/verify", post(system::verify_integrity))
         .route("/diagnostics", get(system::diagnostics))

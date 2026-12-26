@@ -1671,6 +1671,7 @@ dependencies = [
  "glb-collector-bot",
  "glb-collector-chrome",
  "glb-collector-txt",
+ "glb-mcp",
  "glb-model",
  "glb-store",
  "http-body-util",
@@ -1756,6 +1757,7 @@ dependencies = [
  "chrono",
  "glb-api",
  "glb-collector-chrome",
+ "glb-mcp",
  "glb-model",
  "glb-store",
  "rand 0.9.5",
@@ -1773,6 +1775,19 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "glb-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "glb-model",
+ "glb-store",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1806,6 +1821,7 @@ dependencies = [
  "clap",
  "glb-api",
  "glb-collector-chrome",
+ "glb-mcp",
  "glb-model",
  "glb-store",
  "reqwest 0.12.28",

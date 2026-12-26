@@ -7,6 +7,7 @@ members = [
     "crates/glb-collector-chrome",
     "crates/glb-collector-bot",
     "crates/glb-store",
+    "crates/glb-mcp",
     "crates/glb-api",
     "crates/glb-server",
     "crates/glb-poc",
@@ -42,4 +43,5 @@ glb-collector-txt = { path = "crates/glb-collector-txt" }
 glb-collector-chrome = { path = "crates/glb-collector-chrome" }
 glb-collector-bot = { path = "crates/glb-collector-bot" }
 glb-store = { path = "crates/glb-store" }
+glb-mcp = { path = "crates/glb-mcp" }
 glb-api = { path = "crates/glb-api" }

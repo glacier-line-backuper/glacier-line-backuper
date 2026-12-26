@@ -46,6 +46,10 @@ struct Cli {
     /// Explicit opt-out allowing unauthenticated non-loopback binding (only for isolated VPN/proxy)
     #[arg(long, env = "GLB_ALLOW_INSECURE_NO_AUTH", default_value_t = false)]
     allow_insecure_no_auth: bool,
+
+    /// Run as a local read-only Model Context Protocol (MCP) server over stdio instead of HTTP
+    #[arg(long, default_value_t = false)]
+    mcp: bool,
 }
 
 const MIN_AUTH_PASSWORD_LEN: usize = 8;
@@ -95,6 +99,31 @@ fn validate_bind_auth(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    if cli.mcp {
+        let data_root = cli
+            .index_path
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("./.glb-index"));
+        if !glb_api::is_mcp_enabled_in_dir(&data_root) {
+            bail!(
+                "本機 MCP Server 目前為關閉狀態。請於網頁「設定」頁面開啟，或設定環境變數 GLB_MCP_ENABLED=1"
+            );
+        }
+        let store = BackupStore::open(cli.backup_dir, cli.index_path, Edition::Server)?;
+        if store.is_locked() {
+            if let Ok(pw) = std::env::var("GLB_VAULT_PASSWORD")
+                && !pw.is_empty()
+            {
+                store.unlock_encryption(&pw)?;
+            } else {
+                bail!("備份資料庫已加密，請設定 GLB_VAULT_PASSWORD 環境變數");
+            }
+        }
+        return glb_mcp::run_stdio_loop(&store);
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -103,7 +132,6 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let cli = Cli::parse();
     validate_bind_auth(
         cli.bind,
         cli.auth_password.as_deref(),

@@ -13,6 +13,7 @@ anyhow.workspace = true
 clap.workspace = true
 glb-api.workspace = true
 glb-collector-chrome.workspace = true
+glb-mcp.workspace = true
 glb-model.workspace = true
 glb-store.workspace = true
 reqwest.workspace = true

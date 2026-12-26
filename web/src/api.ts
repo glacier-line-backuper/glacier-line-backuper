@@ -262,6 +262,13 @@ export interface AutostartStatus {
   enabled: boolean;
 }
 
+export interface McpStatus {
+  enabled: boolean;
+  executable_path: string;
+  backup_dir: string;
+  vault_encrypted: boolean;
+}
+
 export interface RulePackMeta {
   rule_version: number;
   min_app_version: string;
@@ -537,6 +544,12 @@ export const api = {
     apiFetch<AutostartStatus>('/api/system/autostart'),
   setAutostart: (enabled: boolean) =>
     apiFetch<AutostartStatus>('/api/system/autostart', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
+  getMcpStatus: () => apiFetch<McpStatus>('/api/mcp/status'),
+  setMcpConfig: (enabled: boolean) =>
+    apiFetch<McpStatus>('/api/mcp/config', {
       method: 'POST',
       body: JSON.stringify({ enabled }),
     }),

@@ -218,6 +218,13 @@ const zhTW = {
   encryptionMismatchErr: '兩次輸入的密碼不一致',
   encryptionEnabledMsg: '已將整個備份資料庫轉為 AES-256-GCM 加密存放！下次啟動程式時將要求輸入密碼。',
   encryptionDisabledMsg: '已解除資料庫加密並還原為明文存放。',
+  mcpTitle: 'AI 對話分析整合（本機 MCP Server）',
+  mcpDesc: '啟用後可讓 Claude Desktop、Cursor、Claude Code、Codex 或 Antigravity 在純本機唯讀搜尋與摘要您的 LINE 備份對話，所有資料皆不會離開您的電腦。',
+  mcpEnableLabel: '啟用本機 MCP Server 存取（唯讀模式）',
+  mcpCopyBtn: '複製 MCP 設定 JSON',
+  mcpCopiedMsg: '已複製 MCP 設定 JSON！可貼入 Claude Desktop (claude_desktop_config.json) 或 Cursor MCP 設定。',
+  mcpHintPaths: '• Claude Desktop 設定檔位置：macOS 為 ~/Library/Application Support/Claude/claude_desktop_config.json；Windows 為 %APPDATA%\\Claude\\claude_desktop_config.json',
+  mobileBackToList: '← 聊天室',
 };
 
 export type MessageDict = typeof zhTW;
@@ -447,6 +454,13 @@ const en: MessageDict = {
   encryptionMismatchErr: 'Passwords do not match',
   encryptionEnabledMsg: 'Entire backup database encrypted with AES-256-GCM!',
   encryptionDisabledMsg: 'Database decrypted back to plaintext.',
+  mcpTitle: 'Local AI Integration (MCP Server)',
+  mcpDesc: 'Allow Claude Desktop, Cursor, Claude Code, Codex, or Antigravity to search and summarize your backed-up LINE chats locally in read-only mode — zero cloud upload.',
+  mcpEnableLabel: 'Enable Local MCP Server (Read-Only)',
+  mcpCopyBtn: 'Copy MCP Config JSON',
+  mcpCopiedMsg: 'Copied MCP configuration JSON to clipboard!',
+  mcpHintPaths: '• Paste into Claude Desktop (claude_desktop_config.json) or Cursor / Claude Code MCP settings.',
+  mobileBackToList: '← Chats',
 };
 
 const ja: MessageDict = {

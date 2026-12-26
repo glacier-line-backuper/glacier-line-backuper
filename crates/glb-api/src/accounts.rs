@@ -17,7 +17,27 @@ use std::sync::{Arc, PoisonError, RwLock};
 use tracing::{info, warn};
 
 const REGISTRY_FILE: &str = "accounts.json";
+const MCP_SETTINGS_FILE: &str = "mcp_settings.json";
 pub const DEFAULT_ACCOUNT_ID: &str = "default";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedMcpSettings {
+    enabled: bool,
+}
+
+/// Check whether local MCP access has been enabled under `data_root` (or via `GLB_MCP_ENABLED=1`).
+pub fn is_mcp_enabled_in_dir(data_root: &Path) -> bool {
+    if std::env::var("GLB_MCP_ENABLED")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+    {
+        return true;
+    }
+    fs::read(data_root.join(MCP_SETTINGS_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<PersistedMcpSettings>(&raw).ok())
+        .is_some_and(|s| s.enabled)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedAccountEntry {
@@ -43,6 +63,7 @@ struct LoadedAccount {
 struct Inner {
     registry: PersistedRegistry,
     loaded: HashMap<String, LoadedAccount>,
+    mcp_enabled: bool,
 }
 
 pub struct AccountManager {
@@ -81,6 +102,7 @@ impl AccountManager {
                     accounts: vec![entry],
                 },
                 loaded,
+                mcp_enabled: false,
             }),
         })
     }
@@ -168,11 +190,16 @@ impl AccountManager {
             }
         }
 
+        let mcp_enabled = is_mcp_enabled_in_dir(&data_root);
         let mgr = Arc::new(Self {
             data_root: Some(data_root),
             shared_runtime_dir: Some(shared_runtime_dir),
             edition,
-            inner: RwLock::new(Inner { registry, loaded }),
+            inner: RwLock::new(Inner {
+                registry,
+                loaded,
+                mcp_enabled,
+            }),
         });
         mgr.persist_registry();
         Ok(mgr)
@@ -207,6 +234,25 @@ impl AccountManager {
             .registry
             .active_id
             .clone()
+    }
+
+    pub fn mcp_enabled(&self) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mcp_enabled
+    }
+
+    pub fn set_mcp_enabled(&self, enabled: bool) {
+        self.inner
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mcp_enabled = enabled;
+        if let Some(ref data_root) = self.data_root
+            && let Ok(raw) = serde_json::to_vec_pretty(&PersistedMcpSettings { enabled })
+        {
+            let _ = atomic_write(&data_root.join(MCP_SETTINGS_FILE), &raw);
+        }
     }
 
     pub fn list_profiles(&self) -> Vec<AccountProfile> {

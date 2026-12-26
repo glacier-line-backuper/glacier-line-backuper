@@ -7,6 +7,7 @@ import {
   AutostartCard,
   DiagnosticsCard,
   IntegrityCard,
+  McpCard,
   RebuildIndexCard,
   RulePackCard,
   UpdaterCard,
@@ -185,6 +186,8 @@ export function SettingsPage({
           </form>
         )}
       </div>
+
+      <McpCard backupDir={status?.backup_dir} />
 
       <AutostartCard />
 

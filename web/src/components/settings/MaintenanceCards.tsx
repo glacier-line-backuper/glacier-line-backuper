@@ -1,14 +1,124 @@
-import { Download, FolderArchive, RefreshCw, ShieldCheck } from 'lucide-react';
+import { Bot, Copy, Download, FolderArchive, RefreshCw, ShieldCheck } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import {
   api,
   AppUpdateCheckResult,
   AutostartStatus,
   IntegrityReport,
+  McpStatus,
   RulePackMeta,
 } from '../../api';
 import { useApp } from '../../AppContext';
 import { saveText } from '../../lib/download';
+
+export function McpCard({ backupDir }: { backupDir?: string }) {
+  const { t, run, load, showInfo } = useApp();
+  const [mcp, setMcp] = useState<McpStatus | null>(null);
+
+  useEffect(() => {
+    void load(async () => setMcp(await api.getMcpStatus()));
+  }, [load, backupDir]);
+
+  if (!mcp) return null;
+
+  const snippetObj: Record<string, unknown> = {
+    mcpServers: {
+      'glacier-line-backuper': {
+        command: mcp.executable_path,
+        args: ['--mcp', '--backup-dir', mcp.backup_dir],
+        ...(mcp.vault_encrypted
+          ? { env: { GLB_VAULT_PASSWORD: '請填入您的備份庫加密密碼' } }
+          : {}),
+      },
+    },
+  };
+  const snippetJson = JSON.stringify(snippetObj, null, 2);
+
+  const copyConfig = async () => {
+    await navigator.clipboard.writeText(snippetJson);
+    showInfo(t.mcpCopiedMsg);
+  };
+
+  return (
+    <div className="card" style={{ marginBottom: 16 }}>
+      <h3
+        style={{
+          marginTop: 0,
+          marginBottom: 6,
+          display: 'flex',
+          alignItems: 'center',
+          gap: 8,
+        }}
+      >
+        <Bot size={18} color="#38bdf8" />
+        {t.mcpTitle}
+      </h3>
+      <p style={{ fontSize: 13, color: 'var(--text-muted)', marginTop: 0, lineHeight: 1.55 }}>
+        {t.mcpDesc}
+      </p>
+
+      <label
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 8,
+          fontSize: 14,
+          cursor: 'pointer',
+        }}
+      >
+        <input
+          type="checkbox"
+          checked={mcp.enabled}
+          onChange={(e) => {
+            const { checked } = e.target;
+            void run(async () => setMcp(await api.setMcpConfig(checked)));
+          }}
+        />
+        <span>{t.mcpEnableLabel}</span>
+      </label>
+
+      {mcp.enabled && (
+        <div style={{ marginTop: 12 }}>
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              marginBottom: 6,
+              gap: 8,
+              flexWrap: 'wrap',
+            }}
+          >
+            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+              {t.mcpHintPaths}
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => void copyConfig()}
+            >
+              <Copy size={13} />
+              {t.mcpCopyBtn}
+            </button>
+          </div>
+          <pre
+            style={{
+              margin: 0,
+              padding: '10px 12px',
+              borderRadius: 8,
+              background: 'var(--bg-hover)',
+              fontSize: 12,
+              overflowX: 'auto',
+              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+            }}
+          >
+            {snippetJson}
+          </pre>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function AutostartCard() {
   const { t, run, load } = useApp();

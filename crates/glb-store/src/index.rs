@@ -58,6 +58,7 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = FULL;
+         PRAGMA busy_timeout = 5000;
 
          CREATE TABLE IF NOT EXISTS meta (
              key TEXT PRIMARY KEY,
