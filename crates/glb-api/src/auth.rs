@@ -7,23 +7,60 @@ use axum::extract::{Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::sync::PoisonError;
+use std::time::{Duration, Instant};
 
 pub(crate) const TOKEN_HEADER: &str = "x-glb-token";
 const FAILED_LOGIN_DELAY: Duration = Duration::from_millis(500);
+/// Wrong passwords in a row that are answered normally before logins are blocked for a while.
+const FREE_LOGIN_ATTEMPTS: u32 = 5;
+const FIRST_LOCKOUT: Duration = Duration::from_secs(30);
+const LONGEST_LOCKOUT: Duration = Duration::from_secs(15 * 60);
 
-/// Derive the bearer token from the password, so browser sessions survive server restarts.
-pub(crate) fn derive_session_token(password: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"glb-session-v1:");
-    hasher.update(Sha256::digest(password));
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+/// Create the session token of a password-protected server. It is random and lives only as long
+/// as the process: a token derived from the password would let anyone who sees one (in a URL, a
+/// log or a browser history) test password guesses offline, and it could never be revoked.
+pub(crate) fn random_session_token() -> String {
+    let mut bytes = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .expect("the operating system provides random bytes");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Slows down password guessing: after a few wrong passwords, every login is refused for a
+/// period that doubles with each further wrong one. It counts all clients together, because
+/// behind a reverse proxy they share one address and an attacker can use many addresses.
+#[derive(Default)]
+pub(crate) struct LoginThrottle {
+    failures: u32,
+    locked_until: Option<Instant>,
+}
+
+impl LoginThrottle {
+    /// How long logins are still refused, if they are.
+    fn locked_for(&self, now: Instant) -> Option<Duration> {
+        self.locked_until
+            .and_then(|until| until.checked_duration_since(now))
+            .filter(|left| !left.is_zero())
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        self.failures = self.failures.saturating_add(1);
+        if let Some(extra) = self.failures.checked_sub(FREE_LOGIN_ATTEMPTS) {
+            let lockout = FIRST_LOCKOUT
+                .saturating_mul(1u32.checked_shl(extra).unwrap_or(u32::MAX))
+                .min(LONGEST_LOCKOUT);
+            self.locked_until = Some(now + lockout);
+        }
+    }
+
+    fn record_success(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// Compare secrets without revealing through timing how much of them matches.
@@ -140,14 +177,56 @@ pub(crate) async fn post_auth_login(
 ) -> Result<Json<AuthLoginResponse>, ApiError> {
     // The desktop app has a token but no password. It must not hand the token out here, where any
     // local program could ask for it.
-    let (Some(password), Some(token)) = (state.auth_password, state.session_token) else {
+    let (Some(password), Some(token)) = (state.auth_password.clone(), state.session_token.clone())
+    else {
         return Err(ApiError::bad_request("此環境未啟用密碼登入"));
     };
+    let locked_for = state.login_throttle().locked_for(Instant::now());
+    if let Some(left) = locked_for {
+        // Refused without looking at the password, so that waiting is the only way forward.
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("密碼錯誤次數過多，請於 {} 秒後再試", left.as_secs().max(1)),
+        ));
+    }
     if !is_same_secret(&password, &payload.password) {
+        state.login_throttle().record_failure(Instant::now());
         tokio::time::sleep(FAILED_LOGIN_DELAY).await;
         return Err(ApiError::unauthorized("密碼錯誤"));
     }
+    state.login_throttle().record_success();
     Ok(Json(AuthLoginResponse { token }))
+}
+
+/// Guard for `/metrics`: open when the API needs no token at all, otherwise the session token or
+/// the dedicated metrics token (for a Prometheus scraper) is required.
+pub(crate) async fn require_metrics_access(
+    State(state): State<AppState>,
+    Query(query): Query<TokenQuery>,
+    req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if let Some(session_token) = &state.session_token {
+        let provided = token_from_headers(req.headers()).or(query.token.as_deref());
+        let allowed = provided.is_some_and(|token| {
+            [Some(session_token), state.metrics_token.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|expected| is_same_secret(token, expected))
+        });
+        if !allowed {
+            return Err(ApiError::unauthorized("Unauthorized metrics token"));
+        }
+    }
+    Ok(next.run(req).await)
+}
+
+impl AppState {
+    fn login_throttle(&self) -> std::sync::MutexGuard<'_, LoginThrottle> {
+        self.login_throttle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[cfg(test)]

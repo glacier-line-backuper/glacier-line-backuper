@@ -44,6 +44,9 @@ docker compose up -d --build
 
 ## Prometheus 監控指標
 `GET /metrics` 提供標準 Prometheus Exposition 格式指標：
+
+設定 `GLB_AUTH_PASSWORD` 後，`/metrics` 也需要認證：請另外設定 `GLB_METRICS_TOKEN`（一段夠長的隨機字串），並讓 Prometheus 以 `Authorization: Bearer <權杖>` 讀取。這個權杖只能讀取指標，無法存取其他 API。
+
 - `glb_chats_total` / `glb_messages_total`
 - `glb_collector_up`
 - `glb_last_sync_timestamp_seconds`

@@ -140,6 +140,7 @@ fn start(app: &App, log_buffer: RingLogBuffer) -> Result<()> {
             auth_password: None,
             loopback_host_guard: true,
             static_web_dir: None,
+            metrics_token: None,
         };
         let addr = spawn_server(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), config).await?;
         Ok::<_, anyhow::Error>((addr, accounts))

@@ -105,13 +105,15 @@ pub struct ApiConfig {
     pub collector: Arc<CollectorManager>,
     pub accounts: Option<Arc<AccountManager>>,
     pub host: Option<Arc<dyn HostControls>>,
-    /// Token required for API access; derived from `auth_password` if only that is set.
+    /// Token required for API access; a random one is created if only `auth_password` is set.
     pub session_token: Option<String>,
     /// Optional password for Server Edition web UI login (`GLB_AUTH_PASSWORD`).
     pub auth_password: Option<String>,
     /// Only accept requests addressed to this machine; protects against DNS rebinding.
     pub loopback_host_guard: bool,
     pub static_web_dir: Option<PathBuf>,
+    /// Extra token accepted only by `/metrics`, for a Prometheus scraper (`GLB_METRICS_TOKEN`).
+    pub metrics_token: Option<String>,
 }
 
 #[derive(Clone)]
@@ -120,6 +122,8 @@ struct AppState {
     host: Option<Arc<dyn HostControls>>,
     session_token: Option<String>,
     auth_password: Option<String>,
+    metrics_token: Option<String>,
+    login_throttle: Arc<std::sync::Mutex<auth::LoginThrottle>>,
     loopback_host_guard: bool,
 }
 
@@ -172,8 +176,10 @@ pub fn build_router(cfg: ApiConfig) -> Router {
         host: cfg.host,
         session_token: cfg
             .session_token
-            .or_else(|| auth_password.as_deref().map(auth::derive_session_token)),
+            .or_else(|| auth_password.as_ref().map(|_| auth::random_session_token())),
         auth_password,
+        metrics_token: cfg.metrics_token.filter(|token| !token.trim().is_empty()),
+        login_throttle: Arc::default(),
         loopback_host_guard: cfg.loopback_host_guard,
     };
 
@@ -193,7 +199,13 @@ pub fn build_router(cfg: ApiConfig) -> Router {
         .route("/auth/login", post(auth::post_auth_login));
 
     let mut app = Router::new()
-        .route("/metrics", get(public::prometheus_metrics))
+        .route(
+            "/metrics",
+            get(public::prometheus_metrics).layer(middleware::from_fn_with_state(
+                state.clone(),
+                auth::require_metrics_access,
+            )),
+        )
         .nest("/api", login_routes.merge(protected_routes(&state)));
     if let Some(web_dir) = cfg.static_web_dir.filter(|dir| dir.exists()) {
         app = app.fallback_service(ServeDir::new(web_dir));

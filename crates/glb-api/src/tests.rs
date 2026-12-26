@@ -18,6 +18,18 @@ struct TestApp {
 
 impl TestApp {
     fn new(session_token: Option<&str>, auth_password: Option<&str>) -> Self {
+        Self::build(session_token, auth_password, None)
+    }
+
+    fn with_metrics_token(session_token: Option<&str>, metrics_token: &str) -> Self {
+        Self::build(session_token, None, Some(metrics_token))
+    }
+
+    fn build(
+        session_token: Option<&str>,
+        auth_password: Option<&str>,
+        metrics_token: Option<&str>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = BackupStore::open(
             dir.path().join("backup"),
@@ -43,6 +55,7 @@ impl TestApp {
             auth_password: auth_password.map(str::to_string),
             loopback_host_guard: true,
             static_web_dir: None,
+            metrics_token: metrics_token.map(str::to_string),
         });
         Self {
             router,
@@ -157,10 +170,62 @@ async fn login_hands_out_the_token_only_for_the_password() {
         .send("POST", "/api/auth/login", &[], Some(right))
         .await;
     let login: Value = parse(resp).await;
-    let bearer = format!("Bearer {}", login["token"].as_str().unwrap());
+    let token = login["token"].as_str().unwrap().to_string();
+    let bearer = format!("Bearer {token}");
     let headers = [("Authorization", bearer.as_str())];
     let resp = server.send("GET", "/api/status", &headers, None).await;
     assert_eq!(resp.status(), StatusCode::OK);
+
+    // The token is random: another server with the same password hands out a different one, so
+    // a leaked token says nothing about the password.
+    let other = TestApp::new(None, Some("hunter2"));
+    let right = json!({ "password": "hunter2" });
+    let resp = other
+        .send("POST", "/api/auth/login", &[], Some(right))
+        .await;
+    let other_login: Value = parse(resp).await;
+    assert_eq!(token.len(), 64);
+    assert_ne!(other_login["token"].as_str().unwrap(), token);
+    let resp = other.send("GET", "/api/status", &headers, None).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_wrong_passwords_lock_the_login_for_a_while() {
+    let server = TestApp::new(None, Some("hunter2"));
+    let login = |password: &'static str| {
+        let body = json!({ "password": password });
+        server.send("POST", "/api/auth/login", &[], Some(body))
+    };
+    for _ in 0..5 {
+        assert_eq!(login("guess").await.status(), StatusCode::UNAUTHORIZED);
+    }
+    // Locked: even the right password is refused, without being checked.
+    let resp = login("hunter2").await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(String::from_utf8_lossy(&bytes(resp).await).contains("秒後再試"));
+    assert_eq!(login("guess").await.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn metrics_need_a_token_once_the_api_is_protected() {
+    // No password and no token: metrics stay open, as the whole API is.
+    let open = TestApp::new(None, None);
+    assert_eq!(
+        open.send("GET", "/metrics", &[], None).await.status(),
+        StatusCode::OK
+    );
+
+    let protected = TestApp::with_metrics_token(Some(TOKEN), "scraper-secret");
+    let resp = protected.send("GET", "/metrics", &[], None).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(protected.get("/metrics").await.status(), StatusCode::OK);
+    let scraper = [("Authorization", "Bearer scraper-secret")];
+    let resp = protected.send("GET", "/metrics", &scraper, None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    // The metrics token opens nothing else.
+    let resp = protected.send("GET", "/api/status", &scraper, None).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

@@ -1675,6 +1675,7 @@ dependencies = [
  "glb-model",
  "glb-store",
  "http-body-util",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",

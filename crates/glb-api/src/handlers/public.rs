@@ -1,4 +1,4 @@
-//! Endpoints without session token: LINE webhook and Prometheus metrics.
+//! Endpoints outside the session-token routes: LINE webhook and Prometheus metrics.
 
 use crate::AppState;
 use crate::error::ApiError;

@@ -43,6 +43,10 @@ struct Cli {
     #[arg(long, env = "GLB_AUTH_PASSWORD")]
     auth_password: Option<String>,
 
+    /// Token a Prometheus scraper sends as `Authorization: Bearer ...` to read `/metrics`
+    #[arg(long, env = "GLB_METRICS_TOKEN")]
+    metrics_token: Option<String>,
+
     /// Explicit opt-out allowing unauthenticated non-loopback binding (only for isolated VPN/proxy)
     #[arg(long, env = "GLB_ALLOW_INSECURE_NO_AUTH", default_value_t = false)]
     allow_insecure_no_auth: bool,
@@ -175,6 +179,7 @@ async fn main() -> Result<()> {
             auth_password: cli.auth_password,
             loopback_host_guard: cli.bind.ip().is_loopback(),
             static_web_dir: Some(cli.web_dir),
+            metrics_token: cli.metrics_token,
         },
         shutdown_signal(accounts_for_exit),
     )
