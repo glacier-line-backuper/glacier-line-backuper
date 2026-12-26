@@ -29,6 +29,8 @@ pub(crate) async fn save_settings(
     let overview = state
         .with_store(move |store| {
             store.set_archive_settings(req.target_dir, req.auto)?;
+            // Turning it on archives what is due now, not at the next round of housekeeping.
+            store.archive_due_months()?;
             store.archive_overview()
         })
         .await

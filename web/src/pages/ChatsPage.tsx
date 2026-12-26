@@ -25,6 +25,8 @@ interface Conversation {
   info: ChatInfo;
   messages: MessageRecord[];
   hasNewer: boolean;
+  /** A request for earlier messages came back empty: sequence numbers can start above 1. */
+  noEarlier?: boolean;
 }
 
 /** Scroll position to establish once the next messages are rendered. */
@@ -48,6 +50,8 @@ interface ChatsPageProps {
   selfNames: SelfNames;
   /** Called after the open chat was moved to the trash. */
   onChatDeleted: () => Promise<void>;
+  /** A message went to the trash: the chat list shows counts and previews. */
+  onMessageDeleted: () => Promise<void>;
 }
 
 export function ChatsPage({
@@ -63,6 +67,7 @@ export function ChatsPage({
   refreshKey,
   selfNames,
   onChatDeleted,
+  onMessageDeleted,
 }: ChatsPageProps) {
   const { t, run, load, openChat } = useApp();
   const [conversation, setConversation] = useState<Conversation | null>(null);
@@ -177,7 +182,11 @@ export function ChatsPage({
       if (direction === 'earlier') {
         const previousHeight = scrollRef.current?.scrollHeight ?? 0;
         pendingScroll.current = { to: 'same-message', previousHeight };
-        setConversation({ ...shown, messages: [...page, ...shown.messages] });
+        setConversation({
+          ...shown,
+          messages: [...page, ...shown.messages],
+          noEarlier: page.length === 0,
+        });
       } else {
         setConversation({
           ...shown,
@@ -299,6 +308,7 @@ export function ChatsPage({
           ? { ...prev, messages: prev.messages.filter((m) => m.id !== messageId) }
           : prev
       );
+      await onMessageDeleted();
     });
 
   const latestGap = gaps.at(-1);
@@ -396,7 +406,7 @@ export function ChatsPage({
             />
             <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
               <div className="chat-messages-scroll" ref={scrollRef}>
-                {(conversation.messages[0]?.seq ?? 1) > 1 && (
+                {(conversation.messages[0]?.seq ?? 1) > 1 && !conversation.noEarlier && (
                   <div className="load-more">
                     <button type="button" className="btn" onClick={() => loadMore('earlier')}>
                       {t.loadEarlier}

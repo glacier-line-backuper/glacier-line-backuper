@@ -733,6 +733,11 @@ async fn a_month_is_archived_removed_and_imported_back_through_the_api() {
     assert_eq!(overview["months"][0]["local_messages"], 2);
     assert_eq!(overview["months"][0]["finished"], true);
 
+    // Turning automatic archiving on archives the finished months at once.
+    let auto = json!({ "target_dir": cold.to_string_lossy(), "auto": true });
+    let overview: Value = parse(app.post("/api/archive/settings", auto).await).await;
+    assert_eq!(overview["months"][0]["file_present"], true);
+
     let entry: Value = parse(app.post("/api/archive/months/2025-10", json!({})).await).await;
     assert_eq!(entry["messages"], 2);
     assert!(cold.join("GLB-archive-2025-10.zip").is_file());

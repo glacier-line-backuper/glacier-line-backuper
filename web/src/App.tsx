@@ -298,6 +298,7 @@ export function App() {
               onOpenImport={() => setTab('import')}
               refreshKey={refreshKey}
               selfNames={selfNames}
+              onMessageDeleted={refreshCoreData}
               onChatDeleted={async () => {
                 setChatTarget(null);
                 await refreshCoreData();
