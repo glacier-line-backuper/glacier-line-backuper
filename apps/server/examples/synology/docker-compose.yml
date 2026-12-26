@@ -24,6 +24,9 @@ services:
     volumes:
       - /volume1/docker/glb/backup:/backup
       - /volume1/docker/glb/config:/config
+      # Optional, for cold storage: create the folder and type /archive as the archive folder
+      # in Settings. Point it at another disk or a cloud-sync folder if you have one.
+      # - /volume1/docker/glb/archive:/archive
     environment:
       # The user and group that own the folders above. `id <your user>` over SSH shows them;
       # 1026 / 100 is the first user created on most Synology systems.

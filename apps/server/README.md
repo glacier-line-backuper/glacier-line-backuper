@@ -5,7 +5,7 @@
 > Synology 與 QNAP 的逐步教學與現成的 compose 範本見 [NAS 部署範本](../../docs/nas.md)。發布版的映像檔位於 `ghcr.io/glacier-line-backuper/glacier-line-backuper`（僅 x86-64）。
 
 ## 打包模式
-- 基底映像檔：`jlesage/docker-baseimage-gui:ubuntu-24.04-v4`（內建 Xvnc + Openbox + noVNC）
+- 基底映像檔：`jlesage/baseimage-gui:ubuntu-24.04-v4`（內建 Xvnc + Openbox + noVNC）
 - 啟動時自動下載官方 Chrome for Testing 與 LINE 擴充功能至 `/config/collector/runtime/`，映像檔本身**不重新散布**第三方程式。
 - 與大眾版 Desktop 共用 100% 相同的核心程式碼、網頁介面與備份正本格式。
 

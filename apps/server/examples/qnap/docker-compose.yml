@@ -25,6 +25,9 @@ services:
     volumes:
       - /share/Container/glb/backup:/backup
       - /share/Container/glb/config:/config
+      # Optional, for cold storage: create the folder and type /archive as the archive folder
+      # in Settings. Point it at another disk or a cloud-sync folder if you have one.
+      # - /share/Container/glb/archive:/archive
     environment:
       # The user and group that own the folders above; `id <your user>` over SSH shows them.
       - USER_ID=1000

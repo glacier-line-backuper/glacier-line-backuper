@@ -16,6 +16,8 @@ services:
       - ./backup:/backup
       # Persistent SQLite index, Chrome for Testing runtime, LINE profile & collector settings
       - ./config:/config
+      # Optional, for cold storage: type /archive as the archive folder in Settings
+      # - ./archive:/archive
     environment:
       - USER_ID=1000
       - GROUP_ID=1000

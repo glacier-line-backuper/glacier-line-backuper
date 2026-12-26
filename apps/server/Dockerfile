@@ -1,5 +1,5 @@
 # Glacier LINE Backuper (GLB) — Server Edition Dockerfile
-# Pattern: jlesage/docker-baseimage-gui (Xvnc + Openbox + noVNC + /config persistence)
+# Pattern: jlesage/baseimage-gui (Xvnc + Openbox + noVNC + /config persistence)
 # Runtime downloads Chrome for Testing + official LINE extension into /config on first login
 # without redistributing third-party binaries inside this image.
 
@@ -22,7 +22,7 @@ RUN sed -i '/"apps\/desktop"/d' Cargo.toml \
     && cargo build --release -p glb-server
 
 # ---------- Stage 3: Minimal GUI-capable runtime (jlesage base) ----------
-FROM jlesage/docker-baseimage-gui:ubuntu-24.04-v4
+FROM jlesage/baseimage-gui:ubuntu-24.04-v4
 
 ENV APP_NAME="Glacier LINE Backuper" \
     GLB_BIND="0.0.0.0:8080" \
