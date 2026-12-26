@@ -271,9 +271,22 @@ pub(crate) fn focus_main_window(app: &AppHandle) {
             let _ = window.set_focus();
         }
         None => {
-            if let Err(err) = create_main_window(app) {
-                error!("Could not open the main window: {err}");
-            }
+            // Not from here: this runs inside an event of the main thread (a tray click, a
+            // second launch, a click on the Dock), and on Windows a web view built there waits
+            // for that very thread and never appears.
+            let app = app.clone();
+            std::thread::spawn(move || {
+                // Two clicks in a row must not build two windows.
+                static BUILDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                let _one_at_a_time = BUILDING.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+                    let _ = window.set_focus();
+                    return;
+                }
+                if let Err(err) = create_main_window(&app) {
+                    error!("Could not open the main window: {err}");
+                }
+            });
         }
     }
 }

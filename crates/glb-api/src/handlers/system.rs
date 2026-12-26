@@ -371,7 +371,47 @@ fn current_process_rss_bytes() -> Option<u64> {
     None
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+fn current_process_rss_bytes() -> Option<u64> {
+    use std::ffi::c_void;
+
+    /// `PROCESS_MEMORY_COUNTERS` of the Windows API.
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            counters: *mut ProcessMemoryCounters,
+            size: u32,
+        ) -> i32;
+    }
+    let size = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+    let mut counters = std::mem::MaybeUninit::<ProcessMemoryCounters>::zeroed();
+    // SAFETY: both are kernel32 functions present since Windows 7; `GetCurrentProcess` returns
+    // a pseudo handle that needs no closing, and `counters` is a buffer of the size passed.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), counters.as_mut_ptr(), size) };
+    if ok != 0 {
+        // SAFETY: the call succeeded and filled `counters`.
+        Some(unsafe { counters.assume_init() }.working_set_size as u64)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn current_process_rss_bytes() -> Option<u64> {
     None
 }
