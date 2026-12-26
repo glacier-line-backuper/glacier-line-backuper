@@ -1299,3 +1299,39 @@ mark.hl {
   color: var(--text-muted);
   border: 1px solid var(--border);
 }
+
+/* Picking messages for deletion */
+.msg-row.selecting {
+  cursor: pointer;
+  border-radius: 8px;
+}
+
+.msg-row.selecting:hover {
+  background: rgba(127, 127, 127, 0.08);
+}
+
+.msg-row.selected {
+  background: rgba(56, 189, 248, 0.14);
+}
+
+.msg-select-box {
+  align-self: center;
+  margin: 0 8px 0 2px;
+  flex-shrink: 0;
+  pointer-events: none;
+}
+
+.select-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  font-size: 13px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-card, transparent);
+}
+
+.select-bar > span {
+  margin-right: auto;
+}

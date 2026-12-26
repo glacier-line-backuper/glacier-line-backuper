@@ -18,6 +18,12 @@ export function LoginCard({ collectorCtl }: { collectorCtl: CollectorController 
         collector?.phase === 'session_expired' ||
         collector?.phase === 'error') && (
         <>
+          {collector.phase === 'session_expired' && (
+            <div className="cloud-warning" style={{ marginBottom: 12 }}>
+              <strong>{t.sessionExpiredMsg}</strong>
+              <div style={{ marginTop: 6 }}>{t.sessionExpiredWhy}</div>
+            </div>
+          )}
           <TermsConsent
             agreed={collector.config.agreed_terms}
             onChange={(agreed) => void updateConfig({ agreed_terms: agreed })}

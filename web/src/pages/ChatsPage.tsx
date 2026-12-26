@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, BackupGap, ChatInfo, ChatSummary, HistoryGap, MessageRecord } from '../api';
+import { Trash2 } from 'lucide-react';
 import { useApp } from '../AppContext';
 import { Cabinet } from '../components/Cabinet';
 import { ChatList } from '../components/ChatList';
@@ -74,6 +75,10 @@ export function ChatsPage({
   const [localHighlightSeq, setLocalHighlightSeq] = useState<number | undefined>(undefined);
   const [mobilePane, setMobilePane] = useState<'list' | 'chat'>('list');
   const [showCabinet, setShowCabinet] = useStoredState('glb.showCabinet', false, sessionStorage);
+  /** The messages ticked for deletion; `null` when messages are not being picked. */
+  const [selectedIds, setSelectedIds] = useState<ReadonlySet<string> | null>(null);
+  const openChatId = conversation?.info.chat_id;
+  useEffect(() => setSelectedIds(null), [openChatId]);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pendingScroll = useRef<PendingScroll | null>(null);
   const attachInputRef = useRef<HTMLInputElement | null>(null);
@@ -298,18 +303,28 @@ export function ChatsPage({
     });
 
   /** To the trash at once: it can be brought back from there, so no question is asked. */
-  const deleteMessage = (messageId: string) =>
+  const deleteMessages = (messageIds: string[]) =>
     run(async () => {
-      if (!conversation) return;
+      if (!conversation || messageIds.length === 0) return;
       const chatId = conversation.info.chat_id;
-      await api.deleteMessages(chatId, [messageId]);
+      await api.deleteMessages(chatId, messageIds);
+      const gone = new Set(messageIds);
       setConversation((prev) =>
         prev?.info.chat_id === chatId
-          ? { ...prev, messages: prev.messages.filter((m) => m.id !== messageId) }
+          ? { ...prev, messages: prev.messages.filter((m) => !gone.has(m.id)) }
           : prev
       );
+      setSelectedIds(null);
       await onMessageDeleted();
     });
+  const deleteMessage = (messageId: string) => deleteMessages([messageId]);
+  const toggleSelected = useCallback((messageId: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev ?? []);
+      if (!next.delete(messageId)) next.add(messageId);
+      return next;
+    });
+  }, []);
 
   const latestGap = gaps.at(-1);
   const chatHistoryGaps = conversation
@@ -337,6 +352,8 @@ export function ChatsPage({
               onToggleCabinet={() => setShowCabinet((open) => !open)}
               onAttach={() => pickAttachments()}
               onDelete={deleteChat}
+              selecting={selectedIds !== null}
+              onToggleSelecting={() => setSelectedIds((prev) => (prev ? null : new Set()))}
               onMobileBack={() => setMobilePane('list')}
               onJumpToSeq={(seq) => {
                 setLocalHighlightSeq(seq);
@@ -404,6 +421,32 @@ export function ChatsPage({
               style={{ display: 'none' }}
               onChange={(e) => void attachFiles(Array.from(e.target.files ?? []))}
             />
+            {selectedIds && (
+              <div className="select-bar">
+                <span>{t.selectedCount.replace('{count}', String(selectedIds.size))}</span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() =>
+                    setSelectedIds(new Set(conversation.messages.map((m) => m.id)))
+                  }
+                >
+                  {t.selectAllLoaded}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger"
+                  disabled={selectedIds.size === 0}
+                  onClick={() => void deleteMessages([...selectedIds])}
+                >
+                  <Trash2 size={13} />
+                  {t.deleteSelected}
+                </button>
+                <button type="button" className="btn btn-sm" onClick={() => setSelectedIds(null)}>
+                  {t.cancelBtn}
+                </button>
+              </div>
+            )}
             <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
               <div className="chat-messages-scroll" ref={scrollRef}>
                 {(conversation.messages[0]?.seq ?? 1) > 1 && !conversation.noEarlier && (
@@ -421,6 +464,8 @@ export function ChatsPage({
                   onAttach={pickAttachments}
                   onDelete={deleteMessage}
                   onJumpToReply={handleJumpToReply}
+                  selectedIds={selectedIds}
+                  onToggleSelect={toggleSelected}
                 />
                 {conversation.hasNewer && (
                   <div className="load-more">

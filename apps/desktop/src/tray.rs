@@ -146,7 +146,7 @@ async fn observe_status(app: AppHandle, accounts: Arc<AccountManager>) {
             notify(
                 &app,
                 "Glacier Line Backuper：需要重新登入",
-                "LINE 工作階段已登出，請開啟 Glacier Line Backuper 重新掃碼以繼續自動備份。",
+                "LINE 工作階段已登出，請開啟 Glacier Line Backuper 重新掃碼以繼續自動備份。同一帳號若在別處以 Chrome 版 LINE 登入，會把這裡擠下線。",
             );
         } else if phase == CollectorPhase::Error
             && let Some(message) = &status.error_message

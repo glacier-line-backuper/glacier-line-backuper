@@ -23,6 +23,9 @@ interface MessageListProps {
   onAttach: (messageId: string) => void;
   onDelete: (messageId: string) => void;
   onJumpToReply: (target: ReplyJumpTarget) => void;
+  /** Set while messages are being picked for deletion: a click on a message then ticks it. */
+  selectedIds?: ReadonlySet<string> | null;
+  onToggleSelect?: (messageId: string) => void;
 }
 
 export const MessageList = memo(function MessageList({
@@ -33,6 +36,8 @@ export const MessageList = memo(function MessageList({
   onAttach,
   onDelete,
   onJumpToReply,
+  selectedIds,
+  onToggleSelect,
 }: MessageListProps) {
   const self = selfName.trim();
   const byId = new Map(messages.map((m) => [m.id, m]));
@@ -80,6 +85,8 @@ export const MessageList = memo(function MessageList({
           onAttach={onAttach}
           onDelete={onDelete}
           onJumpToReply={onJumpToReply}
+          selected={selectedIds ? selectedIds.has(m.id) : undefined}
+          onToggleSelect={onToggleSelect}
         />
       )
     );
@@ -167,6 +174,9 @@ interface MessageRowProps {
   onAttach: (messageId: string) => void;
   onDelete: (messageId: string) => void;
   onJumpToReply: (target: ReplyJumpTarget) => void;
+  /** `undefined` outside selection mode. */
+  selected?: boolean;
+  onToggleSelect?: (messageId: string) => void;
 }
 
 function MessageRow({
@@ -179,6 +189,8 @@ function MessageRow({
   onAttach,
   onDelete,
   onJumpToReply,
+  selected,
+  onToggleSelect,
 }: MessageRowProps) {
   const { t } = useApp();
   const [avatarFailed, setAvatarFailed] = useState(false);
@@ -186,10 +198,35 @@ function MessageRow({
   if (isSelf) classes.push('self');
   if (isGrouped) classes.push('grouped');
   if (isHighlighted) classes.push('highlighted');
+  const selecting = selected !== undefined;
+  if (selecting) classes.push('selecting');
+  if (selected) classes.push('selected');
   const [initial = '?'] = m.sender.display_name.trim();
 
   return (
-    <div id={`msg-seq-${m.seq}`} className={classes.join(' ')}>
+    <div
+      id={`msg-seq-${m.seq}`}
+      className={classes.join(' ')}
+      // In selection mode the whole row is the tick box; what is inside it does not react.
+      onClickCapture={
+        selecting
+          ? (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onToggleSelect?.(m.id);
+            }
+          : undefined
+      }
+    >
+      {selecting && (
+        <input
+          type="checkbox"
+          className="msg-select-box"
+          checked={selected}
+          readOnly
+          aria-label={t.selectMessage}
+        />
+      )}
       {!isSelf &&
         (isGrouped ? (
           <div className="avatar-spacer" />
@@ -244,6 +281,7 @@ function MessageRow({
             <div>{formatTimeOnly(m.timestamp)}</div>
             <div style={{ opacity: 0.65 }}>#{m.seq}</div>
           </div>
+          {!selecting && (
           <button
             type="button"
             className="msg-delete-btn"
@@ -253,6 +291,7 @@ function MessageRow({
           >
             <Trash2 size={13} />
           </button>
+          )}
         </div>
         {m.unsent && <div className="unsent-pill">{t.unsentBadge}</div>}
       </div>

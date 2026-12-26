@@ -1,4 +1,12 @@
-import { Archive, Download, PanelRight, Paperclip, Trash2, UserCheck } from 'lucide-react';
+import {
+  Archive,
+  Download,
+  ListChecks,
+  PanelRight,
+  Paperclip,
+  Trash2,
+  UserCheck,
+} from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { api, ChatInfo, MessageRecord } from '../api';
 import { useApp } from '../AppContext';
@@ -18,6 +26,9 @@ interface ChatToolbarProps {
   onMobileBack?: () => void;
   /** Move the chat to the trash; `stopBackup` also takes it out of the automatic backup. */
   onDelete: (stopBackup: boolean) => void;
+  /** Messages are being picked for deletion. */
+  selecting: boolean;
+  onToggleSelecting: () => void;
 }
 
 export function ChatToolbar({
@@ -30,6 +41,8 @@ export function ChatToolbar({
   onJumpToSeq,
   onMobileBack,
   onDelete,
+  selecting,
+  onToggleSelecting,
 }: ChatToolbarProps) {
   const { t, download } = useApp();
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -137,6 +150,14 @@ export function ChatToolbar({
         >
           <PanelRight size={14} />
           {t.cabinetBtn}
+        </button>
+        <button
+          type="button"
+          className={`btn ${selecting ? 'btn-primary' : ''}`}
+          onClick={onToggleSelecting}
+        >
+          <ListChecks size={14} />
+          {t.selectMessagesBtn}
         </button>
         <button
           type="button"
