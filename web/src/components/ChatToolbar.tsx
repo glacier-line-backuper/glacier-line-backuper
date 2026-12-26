@@ -3,6 +3,7 @@ import { useMemo } from 'react';
 import { api, ChatInfo, MessageRecord } from '../api';
 import { useApp } from '../AppContext';
 import { SelfNames } from '../hooks/useSelfNames';
+import { DataExportMenu } from './DataExportMenu';
 import { saveChatZip, saveText } from '../lib/download';
 
 interface ChatToolbarProps {
@@ -122,6 +123,7 @@ export function ChatToolbar({
           <Archive size={14} />
           {t.exportZip}
         </button>
+        <DataExportMenu key={info.chat_id} chatId={info.chat_id} />
         <button
           type="button"
           className={`btn ${cabinetOpen ? 'btn-primary' : ''}`}

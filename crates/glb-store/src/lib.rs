@@ -3,6 +3,7 @@
 
 mod canonical;
 mod crypto;
+mod data_export;
 mod export;
 mod html_export;
 mod index;
@@ -11,6 +12,7 @@ mod media;
 mod query;
 
 pub use canonical::{atomic_write, sanitize_filename, sanitize_path_segment};
+pub use data_export::{DataExportFormat, DateRange};
 pub use media::MediaUpload;
 pub use query::{MessageWindow, SearchFilter};
 

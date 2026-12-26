@@ -9,9 +9,10 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
+use chrono::NaiveDate;
 use glb_collector_txt::{ParseOptions, parse_line_txt};
 use glb_model::{ChatInfo, ChatLinkItem, ChatSummary, ImportResult, MessageRecord, SearchHit};
-use glb_store::{BackupStore, MessageWindow, SearchFilter};
+use glb_store::{BackupStore, DataExportFormat, DateRange, MessageWindow, SearchFilter};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
@@ -191,6 +192,53 @@ pub(crate) async fn export_html(
         .with_store(move |store| store.export_chat_html(&chat_id, opts.self_sender.as_deref()))
         .await?
         .map(|(filename, html)| Json(HtmlExport { filename, html }))
+        .ok_or_else(ApiError::chat_not_found)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DataExportQuery {
+    /// `csv` or `json`.
+    format: String,
+    /// Inclusive `YYYY-MM-DD` bounds; blank or missing means unbounded.
+    date_from: Option<String>,
+    date_to: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct DataExport {
+    filename: String,
+    content: String,
+}
+
+fn parse_export_date(value: Option<String>) -> Result<Option<NaiveDate>, ApiError> {
+    non_blank(value)
+        .map(|text| {
+            NaiveDate::parse_from_str(&text, "%Y-%m-%d")
+                .map_err(|_| ApiError::bad_request(format!("日期格式須為 YYYY-MM-DD：{text}")))
+        })
+        .transpose()
+}
+
+pub(crate) async fn export_data(
+    State(state): State<AppState>,
+    Path(chat_id): Path<String>,
+    Query(q): Query<DataExportQuery>,
+) -> Result<Json<DataExport>, ApiError> {
+    let format = DataExportFormat::from_name(&q.format)
+        .ok_or_else(|| ApiError::bad_request("匯出格式須為 csv 或 json"))?;
+    let range = DateRange {
+        from: parse_export_date(q.date_from)?,
+        to: parse_export_date(q.date_to)?,
+    };
+    if let (Some(from), Some(to)) = (range.from, range.to)
+        && from > to
+    {
+        return Err(ApiError::bad_request("起始日期不可晚於結束日期"));
+    }
+    state
+        .with_store(move |store| store.export_chat_data(&chat_id, format, range))
+        .await?
+        .map(|(filename, content)| Json(DataExport { filename, content }))
         .ok_or_else(ApiError::chat_not_found)
 }
 

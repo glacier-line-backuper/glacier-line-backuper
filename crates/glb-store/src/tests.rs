@@ -902,3 +902,47 @@ fn encrypts_vault_at_rest_locks_on_reopen_dedups_stickers_across_chats_and_repai
     let restored_raw = fs::read(dir.path().join("backup/chats/chat_1/messages.jsonl")).unwrap();
     assert!(!restored_raw.starts_with(b"GLBE1"));
 }
+
+#[test]
+fn data_export_escapes_csv_fields_and_filters_by_local_date() {
+    let dir = tempdir().unwrap();
+    let store = open_temp(dir.path());
+    let mut quoted = msg("c", 1, "he said \"hi\",\nthen left");
+    quoted.reply_to = Some("msg_0".into());
+    let mut late = msg("c", 2, "-1 next day");
+    // 23:30 UTC on the 15th is already the 16th for the +08:00 sender.
+    late.timestamp = DateTime::parse_from_rfc3339("2026-12-16T07:30:00+08:00").unwrap();
+    store
+        .ingest_chat_messages(chat("c"), vec![quoted, late])
+        .unwrap();
+
+    let all = DateRange::default();
+    let (name, csv) = store
+        .export_chat_data("c", DataExportFormat::Csv, all)
+        .unwrap()
+        .unwrap();
+    assert_eq!(name, "c.csv");
+    assert!(csv.contains("\"he said \"\"hi\"\",\nthen left\""));
+    assert!(csv.contains(",\"msg_0\",false,false,txt-import,\"msg_1\"\r\n"));
+    assert!(csv.contains("\"'-1 next day\""));
+
+    let only_16th = DateRange {
+        from: chrono::NaiveDate::from_ymd_opt(2026, 12, 16),
+        to: None,
+    };
+    let (name, json) = store
+        .export_chat_data("c", DataExportFormat::Json, only_16th)
+        .unwrap()
+        .unwrap();
+    assert_eq!(name, "c_2026-12-16_.json");
+    let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(doc["message_count"], 1);
+    assert_eq!(doc["messages"][0]["text"], "-1 next day");
+
+    assert!(
+        store
+            .export_chat_data("missing", DataExportFormat::Csv, all)
+            .unwrap()
+            .is_none()
+    );
+}

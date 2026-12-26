@@ -458,3 +458,45 @@ async fn multi_account_switching_encryption_avatars_and_shared_stickers_work_end
             .contains("專案群組")
     );
 }
+
+#[tokio::test]
+async fn data_export_returns_csv_and_json_limited_to_the_date_range() {
+    let app = TestApp::new(Some(TOKEN), None);
+    let chat_id = app
+        .import(
+            "2026.12.20 星期日\n10:00 王小明 第一則\n2026.12.24 星期四\n10:30 王小明 =SUM(A1)\n",
+        )
+        .await;
+    let base = format!("/api/chats/{chat_id}/export/data");
+
+    let csv: Value = parse(app.get(&format!("{base}?format=csv")).await).await;
+    assert_eq!(csv["filename"], "專案群組.csv");
+    let content = csv["content"].as_str().unwrap();
+    assert!(content.starts_with("\u{feff}seq,timestamp,date,time,sender,"));
+    assert_eq!(content.lines().count(), 3);
+    assert!(content.contains(",2026-12-20,10:00:00,\"王小明\","));
+    // Text that a spreadsheet would run as a formula is neutralised.
+    assert!(content.contains(",\"'=SUM(A1)\","));
+
+    let uri = format!("{base}?format=json&date_from=2026-12-24&date_to=2026-12-24");
+    let json_export: Value = parse(app.get(&uri).await).await;
+    assert_eq!(
+        json_export["filename"],
+        "專案群組_2026-12-24_2026-12-24.json"
+    );
+    let doc: Value = serde_json::from_str(json_export["content"].as_str().unwrap()).unwrap();
+    assert_eq!(doc["message_count"], 1);
+    assert_eq!(doc["chat"]["title"], "專案群組");
+    assert_eq!(doc["messages"][0]["text"], "=SUM(A1)");
+
+    for bad in [
+        "format=xml",
+        "format=csv&date_from=2026-13-40",
+        "format=csv&date_from=2026-12-25&date_to=2026-12-24",
+    ] {
+        let resp = app.get(&format!("{base}?{bad}")).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let resp = app.get("/api/chats/missing/export/data?format=csv").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}

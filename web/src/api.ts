@@ -101,6 +101,8 @@ export type MessageType =
   | 'system'
   | 'unknown';
 
+export type DataExportFormat = 'csv' | 'json';
+
 export interface MediaAttachment {
   path: string;
   mime: string | null;
@@ -518,6 +520,14 @@ export const api = {
     const qs = params.toString();
     return apiFetch<{ filename: string; html: string }>(
       `/api/chats/${encodeURIComponent(chatId)}/export/html${qs ? `?${qs}` : ''}`
+    );
+  },
+  exportData: (chatId: string, format: DataExportFormat, dateFrom?: string, dateTo?: string) => {
+    const params = new URLSearchParams({ format });
+    if (dateFrom) params.set('date_from', dateFrom);
+    if (dateTo) params.set('date_to', dateTo);
+    return apiFetch<{ filename: string; content: string }>(
+      `/api/chats/${encodeURIComponent(chatId)}/export/data?${params.toString()}`
     );
   },
   saveChatZipToDownloads: (chatId: string, selfSender?: string) =>
