@@ -117,6 +117,33 @@ export interface TrashListing {
   messages: TrashedMessage[];
 }
 
+export interface ArchiveEntry {
+  month: string;
+  file: string;
+  created_at: string;
+  chats: number;
+  messages: number;
+  media_files: number;
+  bytes: number;
+  removed_local: boolean;
+}
+
+export interface ArchiveMonth {
+  month: string;
+  local_messages: number;
+  finished: boolean;
+  archive: ArchiveEntry | null;
+  file_present: boolean;
+}
+
+export interface ArchiveOverview {
+  target_dir: string | null;
+  auto: boolean;
+  available: boolean;
+  months: ArchiveMonth[];
+  files: string[];
+}
+
 export interface ChatSummary {
   chat_id: string;
   title: string;
@@ -509,6 +536,26 @@ export const api = {
     apiFetch<{ messages: number }>(`/api/chats/${encodeURIComponent(chatId)}/messages/delete`, {
       method: 'POST',
       body: JSON.stringify({ ids }),
+    }),
+  getArchiveOverview: () => apiFetch<ArchiveOverview>('/api/archive'),
+  saveArchiveSettings: (targetDir: string, auto: boolean) =>
+    apiFetch<ArchiveOverview>('/api/archive/settings', {
+      method: 'POST',
+      body: JSON.stringify({ target_dir: targetDir, auto }),
+    }),
+  archiveMonth: (month: string) =>
+    apiFetch<ArchiveEntry>(`/api/archive/months/${encodeURIComponent(month)}`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  removeArchivedMonth: (month: string) =>
+    apiFetch<{ messages: number }>(`/api/archive/months/${encodeURIComponent(month)}/local`, {
+      method: 'DELETE',
+    }),
+  importArchive: (file: string) =>
+    apiFetch<{ chats: number; messages_added: number }>('/api/archive/import', {
+      method: 'POST',
+      body: JSON.stringify({ file }),
     }),
   listTrash: () => apiFetch<TrashListing>('/api/trash'),
   emptyTrash: () => apiFetch<unknown>('/api/trash', { method: 'DELETE' }),

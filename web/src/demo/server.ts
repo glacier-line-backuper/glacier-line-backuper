@@ -194,6 +194,22 @@ function status() {
   };
 }
 
+function archiveMonths() {
+  const counts = new Map<string, number>();
+  for (const m of chats.flatMap(visible)) {
+    const month = m.timestamp.slice(0, 7);
+    counts.set(month, (counts.get(month) ?? 0) + 1);
+  }
+  const thisMonth = new Date().toISOString().slice(0, 7);
+  return Array.from(counts, ([month, local_messages]) => ({
+    month,
+    local_messages,
+    finished: month < thisMonth,
+    archive: null,
+    file_present: false,
+  })).sort((a, b) => b.month.localeCompare(a.month));
+}
+
 const purgeAt = (deletedAt: string) =>
   new Date(new Date(deletedAt).getTime() + RETENTION_DAYS * DAY_MS).toISOString();
 
@@ -274,6 +290,8 @@ export function demoRequest(pathWithQuery: string, method: string, body: unknown
       return mediaItems(query.get('chat_id'));
     case 'GET /search':
       return search(query);
+    case 'GET /archive':
+      return { target_dir: null, auto: false, available: true, months: archiveMonths(), files: [] };
     case 'GET /trash':
       return trash();
     case 'DELETE /trash':

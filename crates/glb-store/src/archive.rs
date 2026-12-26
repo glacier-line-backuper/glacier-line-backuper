@@ -235,7 +235,7 @@ impl BackupStore {
                 .or_insert_with(|| ArchiveMonth {
                     month: entry.month.clone(),
                     local_messages: 0,
-                    finished: true,
+                    finished: entry.month < this_month,
                     archive: None,
                     file_present: false,
                 });

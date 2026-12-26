@@ -1,3 +1,4 @@
+import { ArchiveCard } from '../components/settings/ArchiveCard';
 import { Lock, Unlock } from 'lucide-react';
 import { FormEvent, useState } from 'react';
 import { api, Capabilities, EncryptionStatus, SystemStatus } from '../api';
@@ -257,6 +258,7 @@ export function SettingsPage({
         </div>
       </div>
 
+      <ArchiveCard canBrowse={caps?.edition === 'desktop'} onChanged={onIndexRebuilt} />
       <IntegrityCard />
       <RebuildIndexCard onRebuilt={onIndexRebuilt} />
       <RulePackCard />
