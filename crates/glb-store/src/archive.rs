@@ -170,9 +170,7 @@ fn numbered_entry(number: usize) -> String {
 fn needs_password(path: &Path, cipher: &VaultCipher) -> bool {
     let header = (|| -> Option<ArchiveKeyHeader> {
         let mut zip = zip::ZipArchive::new(fs::File::open(path).ok()?).ok()?;
-        let mut bytes = Vec::new();
-        zip.by_name(KEY_ENTRY).ok()?.read_to_end(&mut bytes).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        serde_json::from_slice(&read_entry(&mut zip, KEY_ENTRY).ok()?).ok()
     })();
     header.is_some_and(|header| cipher.open_archive_key(&header, None).is_err())
 }
@@ -522,7 +520,13 @@ impl BackupStore {
                 path.display()
             );
         }
-        let archived = read_archive(&path, month, &self.cipher, None)
+        // Opens the archive and reads every entry of it to its end, one at a time.
+        let archived = ArchiveReader::open(&path, &self.cipher, None)
+            .and_then(|mut reader| {
+                let archived = reader.contents(month)?;
+                reader.check_every_entry()?;
+                Ok(archived)
+            })
             .with_context(|| format!("無法確認封存檔 {} 的內容，因此不移除本機資料", entry.file))?;
         let by_chat: HashMap<&str, &ArchivedChat> = archived
             .chats
@@ -587,24 +591,33 @@ impl BackupStore {
         if !path.is_file() {
             bail!("找不到封存檔 {}", path.display());
         }
-        let archived = read_archive(&path, "", &self.cipher, password)?;
+        let mut reader = ArchiveReader::open(&path, &self.cipher, password)?;
+        let archived = reader.contents("")?;
         let backup_dir = self.backup_dir();
         let mut result = ArchiveImport::default();
 
         {
+            // One file at a time goes from the archive to the backup; a file that is here
+            // already is not read.
             let _write = self.write_guard();
-            for (name, bytes) in &archived.stickers {
-                let dest = backup_dir.join(name);
+            for name in &archived.stickers {
+                let Some(rel) = plain_relative(name) else {
+                    continue;
+                };
+                let dest = backup_dir.join(rel);
                 if !dest.exists() {
-                    self.cipher.write_file(&dest, bytes)?;
+                    self.cipher.write_file(&dest, &reader.read(name)?)?;
                 }
             }
             for chat in &archived.chats {
                 let chat_dir = self.chat_dir(&chat.info.chat_id);
-                for (rel, bytes) in &chat.media {
+                for name in &chat.media {
+                    let Some(rel) = name.strip_prefix(&chat.base).and_then(plain_relative) else {
+                        continue;
+                    };
                     let dest = chat_dir.join(rel);
                     if !dest.exists() {
-                        self.cipher.write_file(&dest, bytes)?;
+                        self.cipher.write_file(&dest, &reader.read(name)?)?;
                     }
                 }
                 forget_purged(&chat_dir, &self.cipher, &chat.records)?;
@@ -632,125 +645,177 @@ struct ArchivedChat {
     info: ChatInfo,
     records: Vec<MessageRecord>,
     ids: HashSet<String>,
+    /// `chats/<folder>/`, the start of the names of this chat's entries.
+    base: String,
     /// Chat-relative paths (`media/...`, `stickers/...`) of the files the archive holds.
     files: HashSet<String>,
-    /// `media/...` path -> content.
-    media: Vec<(PathBuf, Vec<u8>)>,
+    /// The names of this chat's `media/...` entries.
+    media: Vec<String>,
 }
 
+/// What an archive holds, without the content of its media files.
 struct Archived {
     month: String,
     chats: Vec<ArchivedChat>,
-    stickers: Vec<(PathBuf, Vec<u8>)>,
+    /// The names of the `stickers/...` entries.
+    stickers: Vec<String>,
 }
 
-/// Read a whole archive. Every entry is read to its end, which checks its checksum, so an
-/// archive that comes back from here is complete and undamaged. `month` must match unless empty.
-fn read_archive(
-    path: &Path,
-    month: &str,
-    cipher: &VaultCipher,
-    password: Option<&str>,
-) -> Result<Archived> {
-    let file = fs::File::open(path).with_context(|| format!("無法開啟 {}", path.display()))?;
-    let mut zip = zip::ZipArchive::new(file).context("封存檔已損毀或不是 GLB 封存檔")?;
-    let mut entries: HashMap<String, Vec<u8>> = HashMap::new();
-    for index in 0..zip.len() {
-        let mut entry = zip.by_index(index).context("封存檔已損毀")?;
-        if entry.is_dir() {
-            continue;
+/// Reads an archive one entry at a time, so that a month with gigabytes of videos needs no
+/// more memory than its largest file.
+struct ArchiveReader {
+    zip: zip::ZipArchive<fs::File>,
+    key: Option<LessSafeKey>,
+    /// The name of each entry as the archive format knows it -> its name in the ZIP file.
+    /// The two differ in an encrypted archive.
+    entries: HashMap<String, String>,
+}
+
+impl ArchiveReader {
+    fn open(path: &Path, cipher: &VaultCipher, password: Option<&str>) -> Result<Self> {
+        let file = fs::File::open(path).with_context(|| format!("無法開啟 {}", path.display()))?;
+        let mut zip = zip::ZipArchive::new(file).context("封存檔已損毀或不是 GLB 封存檔")?;
+        let stored: Vec<String> = zip.file_names().map(str::to_string).collect();
+
+        if !stored.iter().any(|name| name == KEY_ENTRY) {
+            let entries = stored
+                .into_iter()
+                .filter(|name| !name.ends_with('/'))
+                .map(|name| (name.replace('\\', "/"), name))
+                .collect();
+            return Ok(Self {
+                zip,
+                key: None,
+                entries,
+            });
         }
-        let name = entry.name().replace('\\', "/");
-        let mut bytes = Vec::with_capacity(entry.size() as usize);
-        entry
-            .read_to_end(&mut bytes)
-            .with_context(|| format!("封存檔中的 {name} 已損毀"))?;
-        entries.insert(name, bytes);
-    }
-    if let Some(header) = entries.remove(KEY_ENTRY) {
-        let header: ArchiveKeyHeader =
-            serde_json::from_slice(&header).context("封存檔的金鑰資訊已損毀")?;
+        let header: ArchiveKeyHeader = serde_json::from_slice(&read_entry(&mut zip, KEY_ENTRY)?)
+            .context("封存檔的金鑰資訊已損毀")?;
         let key = cipher.open_archive_key(&header, password)?;
-        let index = entries.remove(INDEX_ENTRY).context("加密封存檔缺少索引")?;
+        let index = read_entry(&mut zip, INDEX_ENTRY).context("加密封存檔缺少索引")?;
         let names: Vec<String> = serde_json::from_slice(&decrypt_strict(&key, &index)?)
             .context("加密封存檔的索引已損毀")?;
-        let mut opened = HashMap::with_capacity(names.len());
-        for (number, name) in names.into_iter().enumerate() {
-            let sealed = entries
-                .remove(&numbered_entry(number))
-                .with_context(|| format!("加密封存檔缺少 {name}"))?;
-            opened.insert(name, decrypt_strict(&key, &sealed)?);
-        }
-        entries = opened;
-    }
-    let manifest: Manifest = entries
-        .get(MANIFEST)
-        .and_then(|bytes| serde_json::from_slice(bytes).ok())
-        .context("這不是 GLB 封存檔（缺少 archive.json）")?;
-    if manifest.format != FORMAT {
-        bail!("這不是 GLB 封存檔");
-    }
-    if !month.is_empty() && manifest.month != month {
-        bail!("封存檔的月份是 {}，不是 {month}", manifest.month);
+        let entries = names
+            .into_iter()
+            .enumerate()
+            .map(|(number, name)| (name, numbered_entry(number)))
+            .collect();
+        Ok(Self {
+            zip,
+            key: Some(key),
+            entries,
+        })
     }
 
-    let stickers: Vec<(PathBuf, Vec<u8>)> = entries
-        .iter()
-        .filter(|(name, _)| name.starts_with("stickers/"))
-        .filter_map(|(name, bytes)| Some((plain_relative(name)?, bytes.clone())))
-        .collect();
-    let sticker_names: HashSet<String> = entries
-        .keys()
-        .filter(|name| name.starts_with("stickers/"))
-        .cloned()
-        .collect();
-
-    let mut chats = Vec::new();
-    for chat in &manifest.chats {
-        if sanitize_path_segment(&chat.folder) != chat.folder {
-            bail!("封存檔中的資料夾名稱無效");
+    /// The content of one entry. Reading it to its end checks it: its checksum, and in an
+    /// encrypted archive that it is what was encrypted.
+    fn read(&mut self, name: &str) -> Result<Vec<u8>> {
+        let stored = self
+            .entries
+            .get(name)
+            .with_context(|| format!("封存檔缺少 {name}"))?;
+        let bytes = read_entry(&mut self.zip, stored)
+            .with_context(|| format!("封存檔中的 {name} 已損毀"))?;
+        match &self.key {
+            Some(key) => {
+                decrypt_strict(key, &bytes).with_context(|| format!("封存檔中的 {name} 已損毀"))
+            }
+            None => Ok(bytes),
         }
-        let base = format!("chats/{}/", chat.folder);
-        let info: ChatInfo = entries
-            .get(&format!("{base}chat.json"))
-            .and_then(|bytes| serde_json::from_slice(bytes).ok())
-            .with_context(|| format!("封存檔缺少聊天室 {} 的資料", chat.title))?;
-        let jsonl = entries
-            .get(&format!("{base}messages.jsonl"))
-            .with_context(|| format!("封存檔缺少聊天室 {} 的訊息", chat.title))?;
-        let records: Vec<MessageRecord> = jsonl
-            .split(|b| *b == b'\n')
-            .filter(|line| !line.trim_ascii().is_empty())
-            .map(serde_json::from_slice)
-            .collect::<std::result::Result<_, _>>()
-            .with_context(|| format!("封存檔中聊天室 {} 的訊息已損毀", chat.title))?;
-        if records.len() != chat.messages {
-            bail!("封存檔中聊天室 {} 的訊息數量不符", chat.title);
-        }
-        let media: Vec<(PathBuf, Vec<u8>)> = entries
-            .iter()
-            .filter_map(|(name, bytes)| {
-                let rel = name.strip_prefix(&base)?;
-                rel.starts_with("media/")
-                    .then(|| Some((plain_relative(rel)?, bytes.clone())))?
-            })
-            .collect();
-        let mut files: HashSet<String> = media
-            .iter()
-            .map(|(rel, _)| rel.to_string_lossy().replace('\\', "/"))
-            .collect();
-        files.extend(sticker_names.iter().cloned());
-        chats.push(ArchivedChat {
-            ids: records.iter().map(|m| m.id.clone()).collect(),
-            info,
-            records,
-            files,
-            media,
-        });
     }
-    Ok(Archived {
-        month: manifest.month,
-        chats,
-        stickers,
-    })
+
+    /// Read every entry to its end and keep none: the archive is complete and undamaged if
+    /// this returns.
+    fn check_every_entry(&mut self) -> Result<()> {
+        let names: Vec<String> = self.entries.keys().cloned().collect();
+        for name in names {
+            if self.key.is_some() {
+                self.read(&name)?;
+                continue;
+            }
+            // Nothing to decrypt, so the content need not be held at all.
+            let stored = &self.entries[&name];
+            let mut entry = self.zip.by_name(stored).context("封存檔已損毀")?;
+            std::io::copy(&mut entry, &mut std::io::sink())
+                .with_context(|| format!("封存檔中的 {name} 已損毀"))?;
+        }
+        Ok(())
+    }
+
+    /// The chats and messages of the archive and the names of its files. `month` must be the
+    /// month of the archive unless it is empty.
+    fn contents(&mut self, month: &str) -> Result<Archived> {
+        if !self.entries.contains_key(MANIFEST) {
+            bail!("這不是 GLB 封存檔（缺少 archive.json）");
+        }
+        let manifest: Manifest = serde_json::from_slice(&self.read(MANIFEST)?)
+            .context("封存檔的 archive.json 已損毀")?;
+        if manifest.format != FORMAT {
+            bail!("這不是 GLB 封存檔");
+        }
+        if !month.is_empty() && manifest.month != month {
+            bail!("封存檔的月份是 {}，不是 {month}", manifest.month);
+        }
+        let stickers: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|name| name.starts_with("stickers/"))
+            .cloned()
+            .collect();
+
+        let mut chats = Vec::new();
+        for chat in &manifest.chats {
+            if sanitize_path_segment(&chat.folder) != chat.folder {
+                bail!("封存檔中的資料夾名稱無效");
+            }
+            let base = format!("chats/{}/", chat.folder);
+            let info: ChatInfo =
+                serde_json::from_slice(&self.read(&format!("{base}chat.json"))?)
+                    .with_context(|| format!("封存檔中聊天室 {} 的資料已損毀", chat.title))?;
+            let records: Vec<MessageRecord> = self
+                .read(&format!("{base}messages.jsonl"))?
+                .split(|b| *b == b'\n')
+                .filter(|line| !line.trim_ascii().is_empty())
+                .map(serde_json::from_slice)
+                .collect::<std::result::Result<_, _>>()
+                .with_context(|| format!("封存檔中聊天室 {} 的訊息已損毀", chat.title))?;
+            if records.len() != chat.messages {
+                bail!("封存檔中聊天室 {} 的訊息數量不符", chat.title);
+            }
+            let media: Vec<String> = self
+                .entries
+                .keys()
+                .filter(|name| {
+                    name.strip_prefix(&base)
+                        .is_some_and(|rel| rel.starts_with("media/"))
+                })
+                .cloned()
+                .collect();
+            let mut files: HashSet<String> = media
+                .iter()
+                .map(|name| name[base.len()..].to_string())
+                .collect();
+            files.extend(stickers.iter().cloned());
+            chats.push(ArchivedChat {
+                ids: records.iter().map(|m| m.id.clone()).collect(),
+                info,
+                records,
+                base,
+                files,
+                media,
+            });
+        }
+        Ok(Archived {
+            month: manifest.month,
+            chats,
+            stickers,
+        })
+    }
+}
+
+fn read_entry(zip: &mut zip::ZipArchive<fs::File>, stored: &str) -> Result<Vec<u8>> {
+    let mut entry = zip.by_name(stored).context("封存檔已損毀")?;
+    let mut bytes = Vec::with_capacity(entry.size().min(1 << 30) as usize);
+    entry.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
