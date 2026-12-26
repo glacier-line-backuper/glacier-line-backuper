@@ -1017,7 +1017,7 @@ mark.hl {
     right: 0;
     z-index: 45;
     flex-direction: row;
-    justify-content: space-around;
+    gap: 2px;
     background: var(--bg-sidebar);
     border-top: 1px solid rgba(255, 255, 255, 0.1);
     padding: 4px 4px calc(4px + env(safe-area-inset-bottom));
@@ -1029,11 +1029,14 @@ mark.hl {
     justify-content: center;
     align-items: center;
     gap: 3px;
-    padding: 6px 4px;
+    /* As wide as its label, sharing spare room; the bar scrolls when the labels are long. */
+    flex: 1 0 auto;
+    width: auto;
+    padding: 6px 2px;
     margin-bottom: 0;
     font-size: 10px;
     text-align: center;
-    min-width: 50px;
+    min-width: 42px;
     position: relative;
   }
 
@@ -1227,14 +1230,15 @@ mark.hl {
 
 .trash-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 8px 12px;
   padding: 10px 0;
   border-top: 1px solid var(--border);
 }
 
 .trash-row-main {
-  flex: 1;
+  flex: 1 1 180px;
   min-width: 0;
 }
 
@@ -1252,8 +1256,9 @@ mark.hl {
 
 .trash-row-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
-  flex-shrink: 0;
+  margin-left: auto;
 }
 
 .demo-badge {
