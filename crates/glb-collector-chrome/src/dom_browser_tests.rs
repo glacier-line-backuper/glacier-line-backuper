@@ -36,7 +36,12 @@ async fn page_scripts_work_on_fixture() {
 
     // The list is virtualised: most entries only exist after scrolling.
     let chats = line.chat_list().await.unwrap();
-    assert_eq!(chats.len(), 300);
+    // Two of the 300 entries share the title "Chat 149": listed once, flagged as not unique.
+    assert_eq!(chats.len(), 299);
+    for chat in &chats {
+        let expected = if chat.title == "Chat 149" { 2 } else { 1 };
+        assert_eq!(chat.same_title_count, expected, "{}", chat.title);
+    }
     assert_eq!(
         (chats[1].title.as_str(), chats[1].unread_count),
         ("Chat 1", 3)

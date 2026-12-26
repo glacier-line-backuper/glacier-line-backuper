@@ -51,6 +51,19 @@ pub struct BackupStore {
     conn: Mutex<Connection>,
 }
 
+/// Which stored chat a room seen in LINE corresponds to, see [`BackupStore::identify_chat`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatIdentity {
+    /// The room is this stored chat.
+    Known(String),
+    /// Nothing stored matches: a chat to be created.
+    New,
+    /// Chats with this title exist, but all of them are known to be other rooms.
+    SameTitleOtherRoom,
+    /// Several stored chats could be this room and nothing tells them apart.
+    Ambiguous,
+}
+
 /// Lock file inside the backup folder; holding its lock is the right to change canonical files.
 const WRITE_LOCK_FILE: &str = ".glb-write.lock";
 
@@ -324,39 +337,80 @@ impl BackupStore {
         ids
     }
 
-    /// Locate an existing `chat_id` by permanent `line_room_mid` first, then current `title`,
-    /// then `previous_titles` (so group or friend renames continue seamlessly in the same folder).
-    pub fn find_chat_by_room_mid_or_title(
-        &self,
-        room_mid: Option<&str>,
-        title: &str,
-    ) -> Result<Option<String>> {
+    /// The stored chat that is bound to this permanent LINE room ID, if any.
+    pub fn chat_id_for_room_mid(&self, room_mid: &str) -> Result<Option<String>> {
+        self.ensure_unlocked()?;
+        let wanted = room_mid.trim();
+        if wanted.is_empty() {
+            return Ok(None);
+        }
+        for dir in chat_dirs(&self.backup_dir())? {
+            if let Some(info) = read_chat_info(&dir, &self.cipher)?
+                && info.line_room_mid.as_deref().map(str::trim) == Some(wanted)
+            {
+                return Ok(Some(info.chat_id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Decide which stored chat a room seen in LINE is.
+    ///
+    /// The permanent room ID decides whenever both sides have one. The title is only used to
+    /// adopt a chat that has no room ID yet (a TXT import, or an older backup), never to merge
+    /// into a chat that is known to be a different room. Two rooms can share one title.
+    pub fn identify_chat(&self, room_mid: Option<&str>, title: &str) -> Result<ChatIdentity> {
         self.ensure_unlocked()?;
         let wanted_mid = room_mid.map(str::trim).filter(|s| !s.is_empty());
         let wanted_title = title.trim();
-        let mut by_title = None;
-        let mut by_prev_title = None;
+        // Chats carrying this title now, and chats that carried it before a rename.
+        let mut by_title: Vec<ChatInfo> = Vec::new();
+        let mut by_previous_title: Vec<ChatInfo> = Vec::new();
 
         for dir in chat_dirs(&self.backup_dir())? {
             let Some(info) = read_chat_info(&dir, &self.cipher)? else {
                 continue;
             };
             if let Some(mid) = wanted_mid
-                && info.line_room_mid.as_deref() == Some(mid)
+                && info.line_room_mid.as_deref().map(str::trim) == Some(mid)
             {
-                return Ok(Some(info.chat_id));
+                return Ok(ChatIdentity::Known(info.chat_id));
             }
             if info.title.trim() == wanted_title {
-                by_title = Some(info.chat_id.clone());
+                by_title.push(info);
             } else if info
                 .previous_titles
                 .iter()
                 .any(|p| p.trim() == wanted_title)
             {
-                by_prev_title = Some(info.chat_id.clone());
+                by_previous_title.push(info);
             }
         }
-        Ok(by_title.or(by_prev_title))
+
+        let has_mid = |info: &ChatInfo| {
+            info.line_room_mid
+                .as_deref()
+                .is_some_and(|mid| !mid.trim().is_empty())
+        };
+        for candidates in [by_title, by_previous_title] {
+            if candidates.is_empty() {
+                continue;
+            }
+            if wanted_mid.is_some() {
+                // Every chat with a room ID was compared above and is a different room.
+                let mut adoptable = candidates.into_iter().filter(|info| !has_mid(info));
+                return Ok(match (adoptable.next(), adoptable.next()) {
+                    (Some(only), None) => ChatIdentity::Known(only.chat_id),
+                    (None, _) => ChatIdentity::SameTitleOtherRoom,
+                    (Some(_), Some(_)) => ChatIdentity::Ambiguous,
+                });
+            }
+            return Ok(match candidates.as_slice() {
+                [only] => ChatIdentity::Known(only.chat_id.clone()),
+                _ => ChatIdentity::Ambiguous,
+            });
+        }
+        Ok(ChatIdentity::New)
     }
 
     /// Compute detailed disk space usage across canonical JSONL, chat media, shared stickers,

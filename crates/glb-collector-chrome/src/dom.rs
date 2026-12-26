@@ -60,6 +60,14 @@ pub(crate) struct RemoteChat {
     pub preview: String,
     pub date_label: String,
     pub unread_count: u32,
+    /// How many chats in the list carry this title. Above one, the title does not identify the
+    /// chat and only the room ID can.
+    #[serde(default = "one")]
+    pub same_title_count: u32,
+}
+
+fn one() -> u32 {
+    1
 }
 
 #[derive(Debug, Deserialize)]

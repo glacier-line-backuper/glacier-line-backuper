@@ -1067,3 +1067,78 @@ fn concurrent_atomic_writes_to_one_file_do_not_collide() {
     assert!(content.len() == 64 && content.iter().all(|b| *b == content[0]));
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn rooms_with_the_same_title_are_never_taken_for_one_another() {
+    let dir = tempdir().unwrap();
+    let store = open_temp(dir.path());
+    let titled = |id: &str, title: &str, mid: Option<&str>| ChatInfo {
+        title: title.into(),
+        line_room_mid: mid.map(str::to_string),
+        ..chat(id)
+    };
+    let known = |id: &str| ChatIdentity::Known(id.to_string());
+
+    // A room with an ID and a chat that only ever came from a TXT import.
+    store
+        .ingest_chat_messages(
+            titled("family_a", "家人", Some("c111")),
+            vec![msg("family_a", 1, "a")],
+        )
+        .unwrap();
+    store
+        .ingest_chat_messages(
+            titled("imported", "同事", None),
+            vec![msg("imported", 2, "b")],
+        )
+        .unwrap();
+
+    assert_eq!(
+        store.identify_chat(Some("c111"), "家人").unwrap(),
+        known("family_a")
+    );
+    // Renamed in LINE: the room ID still finds it.
+    assert_eq!(
+        store.identify_chat(Some("c111"), "新名字").unwrap(),
+        known("family_a")
+    );
+    // Another room that happens to be called the same must not be merged into it.
+    assert_eq!(
+        store.identify_chat(Some("c222"), "家人").unwrap(),
+        ChatIdentity::SameTitleOtherRoom
+    );
+    // A chat without a room ID is adopted by title, and a title nobody has is a new chat.
+    assert_eq!(
+        store.identify_chat(Some("c333"), "同事").unwrap(),
+        known("imported")
+    );
+    assert_eq!(
+        store.identify_chat(None, "同事").unwrap(),
+        known("imported")
+    );
+    assert_eq!(
+        store.identify_chat(Some("c444"), "陌生人").unwrap(),
+        ChatIdentity::New
+    );
+
+    // Once two stored chats share the title, a room without an ID cannot be told apart.
+    store
+        .ingest_chat_messages(
+            titled("family_b", "家人", Some("c222")),
+            vec![msg("family_b", 3, "c")],
+        )
+        .unwrap();
+    assert_eq!(
+        store.identify_chat(None, "家人").unwrap(),
+        ChatIdentity::Ambiguous
+    );
+    assert_eq!(
+        store.identify_chat(Some("c222"), "家人").unwrap(),
+        known("family_b")
+    );
+    assert_eq!(
+        store.chat_id_for_room_mid("c222").unwrap().as_deref(),
+        Some("family_b")
+    );
+    assert_eq!(store.chat_id_for_room_mid("c999").unwrap(), None);
+}

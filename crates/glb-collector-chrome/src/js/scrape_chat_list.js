@@ -22,17 +22,27 @@ async (S) => {
 
     const out = [];
     const seen = new Set();
+    // Two chats can have the same title. They are counted, so the caller knows that the title
+    // alone does not say which chat it is: by how many are on screen at once, and by how many
+    // different preview lines were seen under one title while scrolling.
+    const onScreenAtOnce = new Map();
+    const variants = new Map();
 
     function collectVisible() {
         let added = 0;
         const items = Array.from(document.querySelectorAll(S.chatlist_item));
+        const visible = new Map();
         for (const item of items) {
             const titleEl = item.querySelector(S.chatlist_item_title);
             const title = titleEl ? titleEl.innerText.trim() : '';
-            if (!title || seen.has(title)) continue;
-            seen.add(title);
+            if (!title) continue;
             const prevEl = item.querySelector(S.chatlist_item_preview);
             const dateEl = item.querySelector(S.chatlist_item_date);
+            visible.set(title, (visible.get(title) || 0) + 1);
+            if (!variants.has(title)) variants.set(title, new Set());
+            variants.get(title).add((prevEl ? prevEl.innerText.trim() : '') + '\u0000' + (dateEl ? dateEl.innerText.trim() : ''));
+            if (seen.has(title)) continue;
+            seen.add(title);
             const unreadEl = item.querySelector(S.chatlist_item_unread);
             const unreadRaw = unreadEl ? parseInt(unreadEl.innerText.replace(/[^0-9]/g, ''), 10) : 0;
             out.push({
@@ -42,6 +52,9 @@ async (S) => {
                 unread_count: Number.isFinite(unreadRaw) ? unreadRaw : 0,
             });
             added++;
+        }
+        for (const [title, count] of visible) {
+            onScreenAtOnce.set(title, Math.max(onScreenAtOnce.get(title) || 0, count));
         }
         return added;
     }
@@ -73,5 +86,8 @@ async (S) => {
         scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
     }
 
+    for (const chat of out) {
+        chat.same_title_count = Math.max(onScreenAtOnce.get(chat.title) || 1, variants.get(chat.title).size);
+    }
     return out;
 }

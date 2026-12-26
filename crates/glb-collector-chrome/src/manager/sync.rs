@@ -13,7 +13,7 @@ use glb_model::{
     ChatSummary, CollectorConfig, CollectorPhase, HistoryGap, MessageRecord, MessageType, Sender,
     SyncSummary, ext_for_mime, sniff_mime_from_bytes, strip_file_size_suffix,
 };
-use glb_store::{BackupStore, IngestOutcome, MediaUpload, MessageWindow};
+use glb_store::{BackupStore, ChatIdentity, IngestOutcome, MediaUpload, MessageWindow};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -257,8 +257,12 @@ impl CollectorManager {
             return Ok((ChatOutcome::DeferredUnread, None));
         }
 
+        // With several chats of one title, the list entry and the stored snapshot may belong to
+        // different chats, so nothing is concluded from comparing them.
+        let title_is_unique = remote.same_title_count <= 1;
         let unchanged = snapshot.filter(|s| {
-            remote.unread_count == 0
+            title_is_unique
+                && remote.unread_count == 0
                 && s.preview == remote.preview
                 && s.date_label == remote.date_label
         });
@@ -338,7 +342,7 @@ impl CollectorManager {
             unsent,
             gap_detected,
         };
-        Ok((outcome, Some(snapshot)))
+        Ok((outcome, title_is_unique.then_some(snapshot)))
     }
 
     /// Explicitly retry bridging an unanchored `HistoryGap` for `chat_id` by opening the chat in
@@ -431,11 +435,49 @@ impl CollectorManager {
         }
         let page = self.open_logged_in_page(sess).await?;
         // Switch from the default Friends tab to the Chats tab before looking up `target_title`:
-        let _ = page.chat_list().await?;
+        let listed = page.chat_list().await?;
         if !page.open_chat(target_title).await? {
             bail!("在 LINE 聊天室列表中找不到「{target_title}」");
         }
         pause_between(1150, 1500).await;
+
+        // The chat is opened by its title, but the messages go into `chat_id`: make sure the room
+        // on screen really is that chat before anything is written.
+        let first_room = page
+            .extract_room_with_opts(target_title, media_opts)
+            .await?;
+        let opened_mid = first_room
+            .room_mid
+            .as_deref()
+            .map(str::trim)
+            .filter(|mid| !mid.is_empty())
+            .map(str::to_string);
+        let title_count = listed
+            .iter()
+            .find(|c| c.title.trim() == target_title.trim())
+            .map_or(1, |c| c.same_title_count);
+        let lookup_title = target_title.to_string();
+        let lookup_mid = opened_mid.clone();
+        let wanted = ChatIdentity::Known(chat_id.to_string());
+        let is_target = self
+            .with_store(move |store| {
+                let by_title = store.identify_chat(lookup_mid.as_deref(), &lookup_title)?;
+                if title_count <= 1 {
+                    return Ok(by_title == wanted);
+                }
+                // Several chats share the title: only the room ID can confirm which one this is.
+                Ok(by_title == wanted
+                    && lookup_mid.is_some_and(|mid| {
+                        store.chat_id_for_room_mid(&mid).ok().flatten().as_deref()
+                            == Some(chat_id_of(&wanted))
+                    }))
+            })
+            .await?;
+        if !is_target {
+            bail!(
+                "無法確認畫面上開啟的「{target_title}」就是要補齊的聊天室（可能有同名聊天室），為避免寫入錯誤的聊天室，已取消"
+            );
+        }
 
         let cid = chat_id.to_string();
         let to_records = |room: ExtractedRoom| {
@@ -462,10 +504,7 @@ impl CollectorManager {
                 })
         };
 
-        let (mut records, mut avatars) = to_records(
-            page.extract_room_with_opts(target_title, media_opts)
-                .await?,
-        );
+        let (mut records, mut avatars) = to_records(first_room);
         for _ in 0..DEEP_RETRY_SCROLL_PAGES {
             if self.phase() != CollectorPhase::Syncing {
                 bail!("備份已中止");
@@ -543,16 +582,32 @@ impl CollectorManager {
             "" => remote.title.trim().to_string(),
             t => t.to_string(),
         };
-        let room_mid_lookup = initial_room.room_mid.clone();
+        let room_mid = initial_room
+            .room_mid
+            .as_deref()
+            .map(str::trim)
+            .filter(|mid| !mid.is_empty())
+            .map(str::to_string);
+        if remote.same_title_count > 1 && room_mid.is_none() {
+            bail!(
+                "列表中有 {} 個名稱相同的聊天室，且無法取得聊天室識別碼；為避免把不同聊天室的訊息混在一起，本次略過",
+                remote.same_title_count
+            );
+        }
+        let room_mid_lookup = room_mid.clone();
         let title_lookup = resolved_title.clone();
-        let found_id = self
-            .with_store(move |store| {
-                store.find_chat_by_room_mid_or_title(room_mid_lookup.as_deref(), &title_lookup)
-            })
+        let identity = self
+            .with_store(move |store| store.identify_chat(room_mid_lookup.as_deref(), &title_lookup))
             .await?;
-        let chat_id = found_id
-            .or_else(|| ctx.chat_id_for(&resolved_title))
-            .unwrap_or_else(|| derive_txt_chat_id(&resolved_title));
+        let chat_id = match (identity, &room_mid) {
+            (ChatIdentity::Known(id), _) => id,
+            (ChatIdentity::New, _) => derive_txt_chat_id(&resolved_title),
+            // Another room already uses the ID derived from this title.
+            (ChatIdentity::SameTitleOtherRoom, Some(mid)) => derive_room_chat_id(mid),
+            (ChatIdentity::SameTitleOtherRoom | ChatIdentity::Ambiguous, _) => bail!(
+                "備份中已有多個名為「{resolved_title}」的聊天室，無法確定這是哪一個；為避免混入其他聊天室，本次略過"
+            ),
+        };
 
         let to_records = |room: ExtractedRoom| {
             let title = match room.title.trim() {
@@ -848,6 +903,21 @@ impl SyncContext {
             .find(|c| c.title.trim() == title.trim())
             .map(|c| c.chat_id.clone())
     }
+}
+
+fn chat_id_of(identity: &ChatIdentity) -> &str {
+    match identity {
+        ChatIdentity::Known(id) => id,
+        _ => "",
+    }
+}
+
+/// Chat ID for a room whose title-derived ID belongs to another room of the same name.
+fn derive_room_chat_id(room_mid: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(room_mid.trim().as_bytes());
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("chat_room_{hex}")
 }
 
 async fn pause_between(min_ms: u64, max_ms: u64) {

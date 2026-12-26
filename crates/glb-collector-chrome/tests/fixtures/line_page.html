@@ -62,7 +62,7 @@
       item.className = 'chatlistItem-module__chatlist_item__x';
       item.style.top = `${i * 60}px`;
       item.innerHTML = `<button class="chatlistItem-module__button_chatlist_item__x">
-        <span class="chatlistItem-module__text__x">Chat ${i}</span>
+        <span class="chatlistItem-module__text__x">Chat ${i === 150 ? 149 : i}</span>
         <span class="chatlistItem-module__description__x">preview ${i}</span>
         <span class="chatlistItem-module__date__x">17:40</span>
         ${i === 1 ? '<span class="chatlistItem-module__message_count__x">3</span>' : ''}
