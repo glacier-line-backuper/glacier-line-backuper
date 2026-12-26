@@ -132,6 +132,22 @@ impl LinePage {
         Ok(LoginState::Unknown)
     }
 
+    /// Sign out through LINE's own menu, so that LINE ends the session on its side too.
+    /// Returns whether the page went back to the login form.
+    pub(crate) async fn sign_out(&self) -> Result<bool> {
+        let outcome: String = self.call(include_str!("js/sign_out.js"), &[]).await?;
+        if outcome != "clicked" {
+            anyhow::bail!("LINE's sign-out menu was not found ({outcome})");
+        }
+        for _ in 0..30 {
+            sleep(Duration::from_millis(500)).await;
+            if !matches!(self.probe_login().await, Ok(LoginProbe::LoggedIn)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) async fn own_profile_name(&self) -> Result<Option<String>> {
         self.call(include_str!("js/own_profile_name.js"), &[]).await
     }

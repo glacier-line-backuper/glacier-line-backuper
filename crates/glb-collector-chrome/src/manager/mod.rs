@@ -33,6 +33,8 @@ use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
+/// Signing out at LINE must not keep the user from removing the local login.
+const REMOTE_SIGN_OUT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Chat list entry as of the last successful backup of that chat.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -527,6 +529,21 @@ impl CollectorManager {
         }
         // A running sync notices the phase change and releases the session.
         let sess = self.session.lock().await.take();
+        // Tell LINE first: deleting the local login alone would leave the session valid on
+        // LINE's side and this computer listed among the signed-in devices.
+        match &sess {
+            Some(sess) => {
+                match tokio::time::timeout(REMOTE_SIGN_OUT_TIMEOUT, self.sign_out_at_line(sess))
+                    .await
+                {
+                    Ok(Ok(true)) => info!("LINE ended the session on its side"),
+                    Ok(Ok(false)) => info!("No LINE session was signed in"),
+                    Ok(Err(err)) => warn!("Could not sign out at LINE: {err:#}"),
+                    Err(_) => warn!("Signing out at LINE timed out"),
+                }
+            }
+            None => warn!("No browser is running, so LINE was not told about the sign-out"),
+        }
         remove_if_exists(&self.paths.cookies).context("無法刪除已儲存的 LINE 登入資訊")?;
         if let Some(sess) = sess {
             sess.close().await;
@@ -540,6 +557,18 @@ impl CollectorManager {
         }
         info!("Signed out of LINE: saved login and browser profile removed");
         Ok(())
+    }
+
+    /// Returns whether a signed-in session was ended.
+    async fn sign_out_at_line(&self, sess: &LineBrowserSession) -> Result<bool> {
+        let page = self.line_page(sess).await?;
+        if page.login_state().await? != LoginState::LoggedIn {
+            return Ok(false);
+        }
+        if !page.sign_out().await? {
+            bail!("LINE still shows the account as signed in");
+        }
+        Ok(true)
     }
 
     /// Graceful app exit: saves session cookies before closing headless Chrome so reopening the
