@@ -200,6 +200,7 @@ export interface IntegrityReport {
   chats_checked: number;
   messages_checked: number;
   media_files_verified: number;
+  media_without_checksum?: number;
   media_missing: string[];
   media_hash_mismatch: string[];
   malformed_lines: string[];

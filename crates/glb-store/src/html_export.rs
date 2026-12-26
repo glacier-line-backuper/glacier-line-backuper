@@ -363,7 +363,11 @@ fn render_media_tag(
         .unwrap_or_else(|| guess_mime_from_filename(&att.path));
     let read_media = match mode {
         HtmlMediaMode::InlineBase64 { read_media } => read_media,
-        HtmlMediaMode::RelativePaths => return Some(link_media(att, mime, msg_type)),
+        // A path that leaves the archive (from a tampered backup) must not become a link.
+        HtmlMediaMode::RelativePaths => {
+            return crate::integrity::is_safe_relative_media_path(&att.path)
+                .then(|| link_media(att, mime, msg_type));
+        }
     };
     if !mime.starts_with("image/") {
         return None;

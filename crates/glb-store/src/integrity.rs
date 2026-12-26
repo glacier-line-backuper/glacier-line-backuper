@@ -18,6 +18,7 @@ impl BackupStore {
             chats_checked: 0,
             messages_checked: 0,
             media_files_verified: 0,
+            media_without_checksum: 0,
             media_missing: Vec::new(),
             media_hash_mismatch: Vec::new(),
             malformed_lines: Vec::new(),
@@ -74,13 +75,14 @@ fn verify_chat(
             (Some(actual), Some(expected)) if actual != expected => {
                 report.media_hash_mismatch.push(label);
             }
-            _ => report.media_files_verified += 1,
+            (Some(_), Some(_)) => report.media_files_verified += 1,
+            (Some(_), None) => report.media_without_checksum += 1,
         }
     }
     Ok(())
 }
 
-fn is_safe_relative_media_path(rel: &str) -> bool {
+pub(crate) fn is_safe_relative_media_path(rel: &str) -> bool {
     let p = Path::new(rel);
     !rel.trim().is_empty()
         && !p.is_absolute()

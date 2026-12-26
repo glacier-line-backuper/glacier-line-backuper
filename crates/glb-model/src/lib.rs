@@ -306,6 +306,9 @@ pub struct IntegrityReport {
     pub chats_checked: usize,
     pub messages_checked: usize,
     pub media_files_verified: usize,
+    /// Files that exist but were stored without a checksum, so their content cannot be checked.
+    #[serde(default)]
+    pub media_without_checksum: usize,
     pub media_missing: Vec<String>,
     pub media_hash_mismatch: Vec<String>,
     pub malformed_lines: Vec<String>,

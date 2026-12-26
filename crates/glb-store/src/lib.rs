@@ -195,6 +195,11 @@ impl BackupStore {
     /// Safe to run again after an interruption: files that are already encrypted are left alone.
     fn finish_encryption(&self, backup_dir: &Path) -> Result<()> {
         for file in collect_encryptable_files(backup_dir)? {
+            // Left over from an interrupted write: a plaintext copy nobody reads any more.
+            if is_temporary_file(&file) {
+                fs::remove_file(&file)?;
+                continue;
+            }
             let raw = fs::read(&file)?;
             let encrypted = self.cipher.encrypt_bytes(&raw)?;
             if encrypted != raw {
@@ -220,6 +225,10 @@ impl BackupStore {
         // the mark makes the next unlock encrypt them again instead of leaving them exposed.
         self.cipher.set_conversion_pending(&backup_dir, true)?;
         for file in collect_encryptable_files(&backup_dir)? {
+            if is_temporary_file(&file) {
+                fs::remove_file(&file)?;
+                continue;
+            }
             let raw = fs::read(&file)?;
             let plain = self.cipher.decrypt_bytes(&raw)?;
             if plain != raw {
@@ -944,6 +953,12 @@ fn collect_encryptable_files(backup_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+fn is_temporary_file(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "tmp")
+}
+
+/// All regular files below `dir`, including kept copies of damaged files (`.damaged-*`) and
+/// leftover temporary files: they hold chat content too and must not stay behind in plaintext.
 fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     if !dir.is_dir() {
         return Ok(());
@@ -951,10 +966,6 @@ fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if name.ends_with(".tmp") || name.contains(".damaged-") {
-            continue;
-        }
         // `file_type` does not follow symlinks: a link could point outside the backup folder,
         // and rewriting its target would change a file that is not part of the backup.
         let file_type = entry.file_type()?;

@@ -294,6 +294,9 @@ export function IntegrityCard() {
             Chats: {report.chats_checked} · Messages:{' '}
             {report.messages_checked.toLocaleString()} · Verified SHA-256 Media:{' '}
             {report.media_files_verified.toLocaleString()}
+            {report.media_without_checksum
+              ? ` · No checksum: ${report.media_without_checksum.toLocaleString()}`
+              : ''}
           </div>
           {!report.healthy && (
             <div style={{ fontSize: 12, marginTop: 6 }}>

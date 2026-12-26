@@ -191,6 +191,7 @@ fn stores_dedups_searches_cjk_and_rebuilds_index() {
     assert_eq!(integrity.chats_checked, 1);
     assert_eq!(integrity.messages_checked, 4);
     assert_eq!(integrity.media_files_verified, 2);
+    assert_eq!(integrity.media_without_checksum, 0);
 
     // Drop store, delete index.db, reopen -> auto-rebuilds index from messages.jsonl!
     drop(store);
@@ -986,6 +987,22 @@ fn interrupted_encryption_is_finished_on_the_next_unlock() {
     }
     let meta = fs::read_to_string(backup_dir.join(ENCRYPTION_META_FILE)).unwrap();
     assert!(!meta.contains("pending"));
+
+    // Kept copies of damaged files are encrypted too, and leftover temporary files are removed.
+    let chat_b = backup_dir.join("chats/b");
+    fs::write(chat_b.join("messages.jsonl.damaged-1"), "old plaintext").unwrap();
+    fs::write(
+        chat_b.join("messages.jsonl.99.tmp"),
+        "half-written plaintext",
+    )
+    .unwrap();
+    reopened.finish_encryption(&backup_dir).unwrap();
+    assert!(
+        fs::read(chat_b.join("messages.jsonl.damaged-1"))
+            .unwrap()
+            .starts_with(b"GLBE1")
+    );
+    assert!(!chat_b.join("messages.jsonl.99.tmp").exists());
 
     // Turning encryption off again restores readable files and removes the key material.
     reopened.disable_encryption("correct horse").unwrap();
