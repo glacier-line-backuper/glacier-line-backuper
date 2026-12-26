@@ -15,8 +15,9 @@ use logging::RingLogBuffer;
 use rand::Rng;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
-use tauri::{App, AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::time::Duration;
+use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tracing::{error, info};
@@ -62,17 +63,7 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .setup(move |app| {
-            if let Err(err) = start(app, log_buffer) {
-                // Typically an external backup drive that is not connected. Falling back to
-                // another folder would split the backup, so let the user fix the cause.
-                error!("Startup failed: {err:#}");
-                let handle = app.handle().clone();
-                app.dialog()
-                    .message(format!("{err:#}"))
-                    .title("Glacier Line Backuper 無法啟動")
-                    .kind(MessageDialogKind::Error)
-                    .show(move |_| handle.exit(1));
-            }
+            start_when_backup_folder_is_reachable(app.handle(), log_buffer);
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -87,14 +78,23 @@ fn main() {
     });
 }
 
-/// Open the backup, start the API with a fresh token, and show window and tray icon.
-fn start(app: &App, log_buffer: RingLogBuffer) -> Result<()> {
+/// How long the backup folder may take to answer before the user is told what is being waited for.
+const FOLDER_ACCESS_GRACE: Duration = Duration::from_millis(1500);
+const WAITING_WINDOW: &str = "waiting";
+
+/// Start the app once the backup folder can be read.
+///
+/// Reading it can block for as long as the operating system shows a permission prompt (macOS
+/// asks again after an update of an app that is not signed with a developer certificate), or
+/// while a network drive does not answer. Blocking the main thread on that would leave the app
+/// without any window, so the folder is tried on another thread and, if it takes long, a small
+/// window explains what is going on until it answers.
+fn start_when_backup_folder_is_reachable(app: &AppHandle, log_buffer: RingLogBuffer) {
     let app_data_dir = app
         .path()
         .app_local_data_dir()
         .unwrap_or_else(|_| PathBuf::from(".glb-index"));
     log_buffer.attach_file(&app_data_dir.join("logs").join("glb.log"));
-
     let settings_path = app_data_dir.join("app_settings.json");
     let backup_dir = host::load_backup_dir(&settings_path).unwrap_or_else(|| {
         app.path()
@@ -102,6 +102,82 @@ fn start(app: &App, log_buffer: RingLogBuffer) -> Result<()> {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join("GLB")
     });
+
+    let (answered_tx, answered_rx) = mpsc::channel();
+    let probe_dir = backup_dir.clone();
+    std::thread::spawn(move || {
+        // Whether it succeeds does not matter here; opening the backup reports errors properly.
+        let _ = std::fs::read_dir(&probe_dir).map(|mut entries| entries.next().is_some());
+        let _ = answered_tx.send(());
+    });
+
+    let startup = Startup {
+        app_data_dir,
+        settings_path,
+        backup_dir,
+        log_buffer,
+    };
+    if answered_rx.recv_timeout(FOLDER_ACCESS_GRACE).is_ok() {
+        finish_startup(app, startup);
+        return;
+    }
+
+    info!(
+        "Backup folder {} does not answer yet; waiting for it",
+        startup.backup_dir.display()
+    );
+    let waiting =
+        WebviewWindowBuilder::new(app, WAITING_WINDOW, WebviewUrl::App("waiting.html".into()))
+            .title("Glacier Line Backuper")
+            .inner_size(520.0, 250.0)
+            .resizable(false)
+            .center()
+            .build();
+    if let Err(err) = &waiting {
+        error!("Could not show the waiting window: {err}");
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let _ = answered_rx.recv();
+        let on_main = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            if let Some(window) = on_main.get_webview_window(WAITING_WINDOW) {
+                let _ = window.destroy();
+            }
+            finish_startup(&on_main, startup);
+        });
+    });
+}
+
+struct Startup {
+    app_data_dir: PathBuf,
+    settings_path: PathBuf,
+    backup_dir: PathBuf,
+    log_buffer: RingLogBuffer,
+}
+
+fn finish_startup(app: &AppHandle, startup: Startup) {
+    if let Err(err) = start(app, startup) {
+        // Typically an external backup drive that is not connected, or access that was refused.
+        // Falling back to another folder would split the backup, so let the user fix the cause.
+        error!("Startup failed: {err:#}");
+        let handle = app.clone();
+        app.dialog()
+            .message(format!("{err:#}"))
+            .title("Glacier Line Backuper 無法啟動")
+            .kind(MessageDialogKind::Error)
+            .show(move |_| handle.exit(1));
+    }
+}
+
+/// Open the backup, start the API with a fresh token, and show window and tray icon.
+fn start(app: &AppHandle, startup: Startup) -> Result<()> {
+    let Startup {
+        app_data_dir,
+        settings_path,
+        backup_dir,
+        log_buffer,
+    } = startup;
     info!("Opening BackupStore at {}", backup_dir.display());
     let store = BackupStore::open(
         backup_dir.clone(),
@@ -110,7 +186,7 @@ fn start(app: &App, log_buffer: RingLogBuffer) -> Result<()> {
     )
     .with_context(|| {
         format!(
-            "無法開啟備份資料夾 {}。若位於外接硬碟，請確認已連接後再重新開啟 Glacier Line Backuper",
+            "無法開啟備份資料夾 {}。若位於外接硬碟，請確認已連接；若系統曾詢問是否允許存取而被拒絕，請到「系統設定 → 隱私權與安全性 → 檔案與檔案夾」允許 Glacier Line Backuper，然後重新開啟",
             backup_dir.display()
         )
     })?;
@@ -118,7 +194,7 @@ fn start(app: &App, log_buffer: RingLogBuffer) -> Result<()> {
 
     let token = generate_session_token();
     let host_controls = Arc::new(DesktopHostControls {
-        app: app.handle().clone(),
+        app: app.clone(),
         settings_path,
         log_buffer,
     });
@@ -156,7 +232,7 @@ fn start(app: &App, log_buffer: RingLogBuffer) -> Result<()> {
     Ok(())
 }
 
-fn create_main_window(app: &App, bootstrap: &serde_json::Value) -> tauri::Result<()> {
+fn create_main_window(app: &AppHandle, bootstrap: &serde_json::Value) -> tauri::Result<()> {
     let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("Glacier Line Backuper")
         .inner_size(1120.0, 760.0)

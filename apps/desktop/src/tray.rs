@@ -7,15 +7,15 @@ use glb_api::AccountManager;
 use glb_model::{CollectorPhase, CollectorStatus, PauseMode};
 use std::sync::Arc;
 use std::time::Duration;
+use tauri::AppHandle;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{App, AppHandle};
 use tauri_plugin_notification::NotificationExt;
 use tracing::warn;
 
 const TRAY_ID: &str = "glb-tray";
 
-pub fn create(app: &App, accounts: &Arc<AccountManager>) -> tauri::Result<()> {
+pub fn create(app: &AppHandle, accounts: &Arc<AccountManager>) -> tauri::Result<()> {
     let item = |id: &str, label: &str| MenuItem::with_id(app, id, label, true, None::<&str>);
     let menu = Menu::with_items(
         app,
@@ -50,7 +50,7 @@ pub fn create(app: &App, accounts: &Arc<AccountManager>) -> tauri::Result<()> {
         })
         .build(app)?;
 
-    tauri::async_runtime::spawn(observe_status(app.handle().clone(), Arc::clone(accounts)));
+    tauri::async_runtime::spawn(observe_status(app.clone(), Arc::clone(accounts)));
     Ok(())
 }
 
