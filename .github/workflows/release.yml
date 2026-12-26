@@ -47,23 +47,11 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2
 
-      - name: Enable signed updater artifacts when TAURI_SIGNING_PRIVATE_KEY is present
-        id: updater_cfg
-        shell: bash
-        env:
-          HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
-        run: |
-          if [[ "$HAS_KEY" == "true" ]]; then
-            echo 'extra_args=--config {"bundle":{"createUpdaterArtifacts":true}}' >> "$GITHUB_OUTPUT"
-          else
-            echo 'extra_args=' >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Build and bundle Glacier Line Backuper (Tauri v2 + latest.json)
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Tauri v2 Ed25519 in-app updater signing key (`npx @tauri-apps/cli signer generate -w ~/.tauri/glb.key`)
+          # Tauri v2 Ed25519 in-app updater signing key
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           # Optional macOS Developer ID signing & Apple notarization
@@ -75,10 +63,10 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           projectPath: apps/desktop
-          tagName: ${{ github.ref_name }}
-          releaseName: "Glacier Line Backuper ${{ github.ref_name }}"
+          tagName: v__VERSION__
+          releaseName: "Glacier Line Backuper v__VERSION__"
           releaseBody: "Glacier Line Backuper Desktop installers (macOS Universal .dmg & Windows x64 .exe / .msi) and signed auto-update manifest (`latest.json`)."
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true
-          args: ${{ matrix.args }} ${{ steps.updater_cfg.outputs.extra_args }}
+          args: ${{ matrix.args }}
