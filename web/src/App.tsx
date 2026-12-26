@@ -7,6 +7,7 @@ import {
   EncryptionStatus,
   hasInjectedDesktopToken,
   hasServerSessionToken,
+  IS_DEMO,
   onUnauthorized,
   setServerSessionToken,
   SystemStatus,
@@ -328,7 +329,16 @@ export function App() {
               }}
               selfNames={selfNames}
               locale={locale}
-              onLocaleChange={setLocale}
+              onLocaleChange={(next) => {
+                setLocale(next);
+                // The made-up chats of the demo are in the language chosen when it loads.
+                if (IS_DEMO) {
+                  localStorage.setItem('glb.locale', next);
+                  const url = new URL(location.href);
+                  url.searchParams.delete('lang');
+                  location.replace(url);
+                }
+              }}
               themeMode={themeMode}
               onThemeModeChange={setThemeMode}
               onBackupDirChanged={handleBackupDirChanged}

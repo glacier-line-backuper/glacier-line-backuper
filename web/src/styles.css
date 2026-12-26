@@ -1366,3 +1366,8 @@ mark.hl {
 .archive-remote-grid > select.input {
   flex: 0 1 200px;
 }
+
+/* Tick boxes line up on the left, also beside one's own messages on the right. */
+.msg-row.self .msg-select-box {
+  margin-right: auto;
+}

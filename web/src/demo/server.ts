@@ -11,7 +11,14 @@ import {
   SearchHit,
   TrashedChat,
 } from '../api';
-import { buildDemoChats, DemoChat, demoMedia, demoRemoteChats, SELF_NAME } from './data';
+import {
+  buildDemoChats,
+  DemoChat,
+  DemoLocale,
+  demoMedia,
+  demoRemoteChats,
+  SELF_NAMES,
+} from './data';
 
 const BACKUP_DIR = '~/Documents/GLB';
 const RETENTION_DAYS = 30;
@@ -22,7 +29,33 @@ interface TrashedDemoChat {
   chat: DemoChat;
 }
 
-let chats = buildDemoChats();
+/** The language the made-up chats are in: `?lang=`, else the chosen one, else the browser's. */
+function demoLocale(): DemoLocale {
+  const known = (value: string | null): DemoLocale | null => {
+    const lower = (value ?? '').toLowerCase();
+    if (lower.startsWith('zh')) return 'zh-TW';
+    if (lower.startsWith('en')) return 'en';
+    if (lower.startsWith('ja')) return 'ja';
+    if (lower.startsWith('th')) return 'th';
+    return null;
+  };
+  const asked = known(new URLSearchParams(location.search).get('lang'));
+  if (asked) localStorage.setItem('glb.locale', asked);
+  const chosen = asked ?? known(localStorage.getItem('glb.locale')) ?? known(navigator.language) ?? 'en';
+  // A first visit opens in the visitor's language, like the chats.
+  if (localStorage.getItem('glb.locale') === null) localStorage.setItem('glb.locale', chosen);
+  return chosen;
+}
+
+const LOCALE = demoLocale();
+const SELF_NAME = SELF_NAMES[LOCALE];
+const ACCOUNT_LABELS = {
+  'zh-TW': '主要 LINE 帳號',
+  en: 'Main LINE account',
+  ja: 'メイン LINE',
+  th: 'บัญชี LINE หลัก',
+} as const;
+let chats = buildDemoChats(LOCALE);
 const trashedChats: TrashedDemoChat[] = [];
 /** Message id -> when it was moved to the trash. */
 const trashedAt = new Map<string, string>();
@@ -65,8 +98,15 @@ const collector: CollectorStatus = {
 
 export class DemoError extends Error {}
 
+const UNAVAILABLE = {
+  'zh-TW': '展示版使用模擬資料，不提供這項功能。',
+  en: 'The demo runs on made-up data and does not offer this.',
+  ja: 'デモ版は架空のデータで動いているため、この機能は使えません。',
+  th: 'เวอร์ชันสาธิตใช้ข้อมูลสมมติ จึงไม่มีฟังก์ชันนี้',
+} as const;
+
 const unavailable = () =>
-  new DemoError('展示版使用模擬資料，不提供這項功能。(Not available in the demo.)');
+  new DemoError(UNAVAILABLE[LOCALE]);
 
 const visible = (chat: DemoChat) => chat.messages.filter((m) => !trashedAt.has(m.id));
 
@@ -278,7 +318,7 @@ export function demoRequest(pathWithQuery: string, method: string, body: unknown
       return status();
     case 'GET /accounts':
       return [
-        { id: 'default', label: '主要 LINE 帳號', account_name: SELF_NAME, backup_dir: BACKUP_DIR, active: true },
+        { id: 'default', label: ACCOUNT_LABELS[LOCALE], account_name: SELF_NAME, backup_dir: BACKUP_DIR, active: true },
       ];
     case 'GET /encryption/status':
       return { encrypted: false, locked: false };
@@ -426,7 +466,9 @@ export function demoRequest(pathWithQuery: string, method: string, body: unknown
 
 /** Show the made-up owner's messages on the right from the first visit. */
 export function seedDemoPreferences(): void {
-  if (localStorage.getItem('glb.defaultSelfName') === null) {
+  const stored = localStorage.getItem('glb.defaultSelfName');
+  // Follows the language, unless the visitor typed a name of their own.
+  if (stored === null || (Object.values(SELF_NAMES) as string[]).includes(stored)) {
     localStorage.setItem('glb.defaultSelfName', SELF_NAME);
   }
 }
