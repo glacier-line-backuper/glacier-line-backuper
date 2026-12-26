@@ -1675,6 +1675,7 @@ dependencies = [
  "glb-model",
  "glb-store",
  "http-body-util",
+ "reqwest 0.12.28",
  "ring",
  "serde",
  "serde_json",

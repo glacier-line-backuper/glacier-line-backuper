@@ -127,7 +127,31 @@ export interface ArchiveEntry {
   bytes: number;
   removed_local: boolean;
   encrypted: boolean;
+  uploaded_at: string | null;
 }
+
+/** Where copies of the archives are uploaded, without the secret. */
+export interface RemoteSummary {
+  kind: 'webdav' | 's3';
+  location: string;
+  region: string;
+  bucket: string;
+  prefix: string;
+  account: string;
+}
+
+export type RemoteSettings =
+  | { kind: 'none' }
+  | { kind: 'webdav'; url: string; username: string; password: string }
+  | {
+      kind: 's3';
+      endpoint: string;
+      region: string;
+      bucket: string;
+      prefix: string;
+      access_key: string;
+      secret_key: string;
+    };
 
 export interface ArchiveMonth {
   month: string;
@@ -144,6 +168,7 @@ export interface ArchiveOverview {
   months: ArchiveMonth[];
   files: string[];
   needs_password: string[];
+  remote: RemoteSummary | null;
 }
 
 export interface ChatSummary {
@@ -544,6 +569,20 @@ export const api = {
     apiFetch<ArchiveOverview>('/api/archive/settings', {
       method: 'POST',
       body: JSON.stringify({ target_dir: targetDir, auto }),
+    }),
+  saveArchiveRemote: (remote: RemoteSettings) =>
+    apiFetch<ArchiveOverview>('/api/archive/remote', {
+      method: 'POST',
+      body: JSON.stringify(remote),
+    }),
+  uploadArchive: (month: string) =>
+    apiFetch<ArchiveOverview>(`/api/archive/months/${encodeURIComponent(month)}/upload`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  deleteArchiveFile: (month: string) =>
+    apiFetch<ArchiveOverview>(`/api/archive/months/${encodeURIComponent(month)}/file`, {
+      method: 'DELETE',
     }),
   archiveMonth: (month: string) =>
     apiFetch<ArchiveEntry>(`/api/archive/months/${encodeURIComponent(month)}`, {

@@ -13,7 +13,10 @@ mod media;
 mod query;
 mod trash;
 
-pub use archive::{ArchiveEntry, ArchiveImport, ArchiveMonth, ArchiveOverview};
+pub use archive::{
+    ArchiveEntry, ArchiveImport, ArchiveMonth, ArchiveOverview, RemoteSummary, RemoteTarget,
+    file_sha256,
+};
 pub use canonical::{atomic_write, sanitize_filename, sanitize_path_segment};
 pub use data_export::{DataExportFormat, DateRange};
 pub use media::MediaUpload;

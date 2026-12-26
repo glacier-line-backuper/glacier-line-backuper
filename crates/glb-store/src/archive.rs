@@ -54,6 +54,93 @@ struct ArchiveState {
     auto: bool,
     #[serde(default)]
     entries: Vec<ArchiveEntry>,
+    /// Where a copy of every archive is uploaded, if anywhere.
+    #[serde(default)]
+    remote: Option<RemoteTarget>,
+}
+
+/// A place outside this computer that archives are uploaded to. It holds the secret needed to
+/// write there, so it is kept in the backup folder (encrypted with it) and never sent to the
+/// web interface: that gets a [`RemoteSummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemoteTarget {
+    /// A WebDAV folder (Nextcloud, a NAS, ...).
+    Webdav {
+        /// The folder's address, e.g. `https://nas.example/dav/glb`.
+        url: String,
+        username: String,
+        password: String,
+    },
+    /// A bucket of S3 or of a service that speaks its protocol (MinIO, R2, B2, ...).
+    S3 {
+        /// e.g. `https://s3.ap-northeast-1.amazonaws.com`.
+        endpoint: String,
+        region: String,
+        bucket: String,
+        /// Put before every file name, e.g. `glb/`.
+        #[serde(default)]
+        prefix: String,
+        access_key: String,
+        secret_key: String,
+    },
+}
+
+/// A [`RemoteTarget`] without its secret.
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteSummary {
+    pub kind: &'static str,
+    /// The folder address or the endpoint.
+    pub location: String,
+    pub region: String,
+    pub bucket: String,
+    pub prefix: String,
+    /// The user name or the access key.
+    pub account: String,
+}
+
+impl RemoteTarget {
+    pub fn summary(&self) -> RemoteSummary {
+        match self {
+            Self::Webdav { url, username, .. } => RemoteSummary {
+                kind: "webdav",
+                location: url.clone(),
+                region: String::new(),
+                bucket: String::new(),
+                prefix: String::new(),
+                account: username.clone(),
+            },
+            Self::S3 {
+                endpoint,
+                region,
+                bucket,
+                prefix,
+                access_key,
+                ..
+            } => RemoteSummary {
+                kind: "s3",
+                location: endpoint.clone(),
+                region: region.clone(),
+                bucket: bucket.clone(),
+                prefix: prefix.clone(),
+                account: access_key.clone(),
+            },
+        }
+    }
+
+    fn secret(&self) -> &str {
+        match self {
+            Self::Webdav { password, .. } => password,
+            Self::S3 { secret_key, .. } => secret_key,
+        }
+    }
+
+    fn secret_mut(&mut self) -> &mut String {
+        match self {
+            Self::Webdav { password, .. } => password,
+            Self::S3 { secret_key, .. } => secret_key,
+        }
+    }
 }
 
 /// One month that has been archived.
@@ -74,6 +161,13 @@ pub struct ArchiveEntry {
     /// The archive is encrypted with the backup's password.
     #[serde(default)]
     pub encrypted: bool,
+    /// SHA-256 of the archive file, in hex. Compared with the uploaded copy before the file
+    /// here is deleted.
+    #[serde(default)]
+    pub sha256: Option<String>,
+    /// When this very file was uploaded to the remote target.
+    #[serde(default)]
+    pub uploaded_at: Option<DateTime<FixedOffset>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -101,6 +195,8 @@ pub struct ArchiveOverview {
     /// Archive files that the key of this backup does not open: importing one needs the
     /// password the backup had when the archive was made.
     pub needs_password: Vec<String>,
+    /// Where copies of the archives are uploaded.
+    pub remote: Option<RemoteSummary>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -145,6 +241,31 @@ fn is_month(text: &str) -> bool {
 
 fn archive_file_name(month: &str) -> String {
     format!("GLB-archive-{month}.zip")
+}
+
+/// Whether this is how an archive file is named. Names come from the web interface and are
+/// joined to the archive folder and to remote addresses.
+fn is_archive_file_name(file: &str) -> bool {
+    file.starts_with("GLB-archive-")
+        && file.ends_with(".zip")
+        && file.len() <= 64
+        && file
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        && !file.contains("..")
+}
+
+/// SHA-256 of a file in hex, read in pieces.
+pub fn file_sha256(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut file = fs::File::open(path).with_context(|| format!("無法開啟 {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 fn archive_files(dir: &Path) -> Vec<String> {
@@ -250,7 +371,16 @@ impl BackupStore {
     }
 
     fn save_archive_state(&self, state: &ArchiveState) -> Result<()> {
-        self.write_sidecar_file(STATE_FILE, serde_json::to_string_pretty(state)?.as_bytes())
+        self.write_sidecar_file(STATE_FILE, serde_json::to_string_pretty(state)?.as_bytes())?;
+        // It may hold the secret of the remote target: of an unencrypted backup it is readable
+        // as it stands, so at least keep other accounts of this computer out.
+        #[cfg(unix)]
+        if state.remote.is_some() {
+            use std::os::unix::fs::PermissionsExt;
+            let path = self.backup_dir().join(STATE_FILE);
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
     }
 
     fn archive_dir(&self, state: &ArchiveState) -> Result<PathBuf> {
@@ -283,6 +413,86 @@ impl BackupStore {
         state.target_dir = target_dir;
         state.auto = auto;
         self.save_archive_state(&state)
+    }
+
+    /// Where archives are uploaded, with its secret. For the code that uploads.
+    pub fn archive_remote(&self) -> Option<RemoteTarget> {
+        self.archive_state().remote
+    }
+
+    /// Set or clear where archives are uploaded. An empty secret keeps the stored one, so that
+    /// the settings can be changed without typing it again.
+    pub fn set_archive_remote(&self, remote: Option<RemoteTarget>) -> Result<()> {
+        self.ensure_unlocked()?;
+        let mut state = self.archive_state();
+        let remote = remote.map(|mut next| {
+            if next.secret().is_empty()
+                && let Some(old) = &state.remote
+                && std::mem::discriminant(old) == std::mem::discriminant(&next)
+            {
+                *next.secret_mut() = old.secret().to_string();
+            }
+            next
+        });
+        if state.remote != remote {
+            // Another place: nothing has been uploaded there yet.
+            for entry in &mut state.entries {
+                entry.uploaded_at = None;
+            }
+        }
+        state.remote = remote;
+        self.save_archive_state(&state)
+    }
+
+    /// The archive of a month and where its file is, or would be, in the archive folder.
+    pub fn archive_file(&self, month: &str) -> Result<(ArchiveEntry, PathBuf)> {
+        self.ensure_unlocked()?;
+        let state = self.archive_state();
+        let Some(entry) = state.entries.iter().find(|e| e.month == month).cloned() else {
+            bail!("{month} 尚未封存");
+        };
+        let path = self.archive_dir(&state)?.join(&entry.file);
+        Ok((entry, path))
+    }
+
+    /// Where a file of this name is, or would be, in the archive folder.
+    pub fn archive_folder_file(&self, file: &str) -> Result<PathBuf> {
+        self.ensure_unlocked()?;
+        if !is_archive_file_name(file) {
+            bail!("封存檔名稱無效");
+        }
+        Ok(self.archive_dir(&self.archive_state())?.join(file))
+    }
+
+    /// Record that the archive file of a month, as it is now, was uploaded.
+    pub fn mark_archive_uploaded(&self, month: &str, sha256: &str) -> Result<()> {
+        let mut state = self.archive_state();
+        let Some(entry) = state.entries.iter_mut().find(|e| e.month == month) else {
+            bail!("{month} 尚未封存");
+        };
+        // Archived again while the upload ran: what was uploaded is the older file.
+        if entry.sha256.as_deref() != Some(sha256) {
+            bail!("{month} 在上傳期間重新封存了，請再上傳一次");
+        }
+        entry.uploaded_at = Some(Local::now().fixed_offset());
+        self.save_archive_state(&state)
+    }
+
+    /// The months whose archive file is here and has not been uploaded yet.
+    pub fn archives_to_upload(&self) -> Result<Vec<String>> {
+        if self.is_locked() {
+            return Ok(Vec::new());
+        }
+        let state = self.archive_state();
+        let (Some(_), Ok(dir)) = (&state.remote, self.archive_dir(&state)) else {
+            return Ok(Vec::new());
+        };
+        Ok(state
+            .entries
+            .iter()
+            .filter(|e| e.uploaded_at.is_none() && dir.join(&e.file).is_file())
+            .map(|e| e.month.clone())
+            .collect())
     }
 
     /// The months of the backup and what has been archived of them.
@@ -338,6 +548,7 @@ impl BackupStore {
             target_dir: state.target_dir,
             auto: state.auto,
             encrypted: self.cipher.is_encrypted(),
+            remote: state.remote.as_ref().map(RemoteTarget::summary),
             months: months.into_values().rev().collect(),
             needs_password: files
                 .iter()
@@ -390,6 +601,8 @@ impl BackupStore {
             bytes: fs::metadata(&dest).map(|meta| meta.len()).unwrap_or(0),
             removed_local: false,
             encrypted: self.cipher.is_encrypted(),
+            sha256: Some(file_sha256(&dest)?),
+            uploaded_at: None,
         };
         state.entries.retain(|e| e.month != month);
         state.entries.push(entry.clone());
@@ -583,7 +796,7 @@ impl BackupStore {
     /// the password the backup had when the archive was made.
     pub fn import_archive(&self, file: &str, password: Option<&str>) -> Result<ArchiveImport> {
         self.ensure_unlocked()?;
-        if sanitize_path_segment(file) != file || file.starts_with('.') {
+        if !is_archive_file_name(file) {
             bail!("封存檔名稱無效");
         }
         let mut state = self.archive_state();

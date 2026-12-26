@@ -291,7 +291,7 @@ export function demoRequest(pathWithQuery: string, method: string, body: unknown
     case 'GET /search':
       return search(query);
     case 'GET /archive':
-      return { target_dir: null, auto: false, encrypted: false, months: archiveMonths(), files: [], needs_password: [] };
+      return { target_dir: null, auto: false, encrypted: false, months: archiveMonths(), files: [], needs_password: [], remote: null };
     case 'GET /trash':
       return trash();
     case 'DELETE /trash':

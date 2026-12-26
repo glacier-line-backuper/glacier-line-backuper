@@ -1483,6 +1483,82 @@ fn a_month_is_archived_removed_only_when_the_archive_is_whole_and_imported_back(
 }
 
 #[test]
+fn the_remote_target_keeps_its_secret_and_knows_what_was_uploaded() {
+    let dir = tempdir().unwrap();
+    let store = open_temp(dir.path());
+    let cold = dir.path().join("cold");
+    store
+        .set_archive_settings(Some(cold.to_str().unwrap().to_string()), false)
+        .unwrap();
+    store
+        .ingest_chat_messages(chat("c"), vec![msg_on("c", "2025-10-03", 1, "october")])
+        .unwrap();
+    let webdav = |password: &str| RemoteTarget::Webdav {
+        url: "https://dav.example/glb".to_string(),
+        username: "me".to_string(),
+        password: password.to_string(),
+    };
+
+    // Nothing is uploaded anywhere until a target is set.
+    let entry = store.archive_month("2025-10").unwrap();
+    let sha256 = entry.sha256.clone().unwrap();
+    assert_eq!(sha256, file_sha256(&cold.join(&entry.file)).unwrap());
+    assert!(store.archives_to_upload().unwrap().is_empty());
+
+    store.set_archive_remote(Some(webdav("s3cret"))).unwrap();
+    assert_eq!(store.archives_to_upload().unwrap(), ["2025-10"]);
+    // The web interface is told where, never the secret.
+    let overview = serde_json::to_string(&store.archive_overview().unwrap()).unwrap();
+    assert!(overview.contains("dav.example") && !overview.contains("s3cret"));
+    // An empty secret keeps the stored one.
+    store.set_archive_remote(Some(webdav(""))).unwrap();
+    assert_eq!(store.archive_remote(), Some(webdav("s3cret")));
+
+    // An upload of an older file does not count for the newer one.
+    assert!(store.mark_archive_uploaded("2025-10", "0000").is_err());
+    store.mark_archive_uploaded("2025-10", &sha256).unwrap();
+    assert!(store.archives_to_upload().unwrap().is_empty());
+    assert!(
+        store
+            .archive_file("2025-10")
+            .unwrap()
+            .0
+            .uploaded_at
+            .is_some()
+    );
+
+    // Archived again, or pointed elsewhere: it has to be uploaded again.
+    store
+        .ingest_chat_messages(chat("c"), vec![msg_on("c", "2025-10-04", 2, "more")])
+        .unwrap();
+    store.archive_month("2025-10").unwrap();
+    assert_eq!(store.archives_to_upload().unwrap(), ["2025-10"]);
+    let (entry, _) = store.archive_file("2025-10").unwrap();
+    store
+        .mark_archive_uploaded("2025-10", entry.sha256.as_deref().unwrap())
+        .unwrap();
+    store
+        .set_archive_remote(Some(RemoteTarget::S3 {
+            endpoint: "https://s3.example".to_string(),
+            region: "auto".to_string(),
+            bucket: "b".to_string(),
+            prefix: String::new(),
+            access_key: "k".to_string(),
+            // Another kind of target: the old secret is not carried over.
+            secret_key: String::new(),
+        }))
+        .unwrap();
+    assert_eq!(store.archives_to_upload().unwrap(), ["2025-10"]);
+    assert!(matches!(
+        store.archive_remote(),
+        Some(RemoteTarget::S3 { secret_key, .. }) if secret_key.is_empty()
+    ));
+    store.set_archive_remote(None).unwrap();
+    assert!(store.archives_to_upload().unwrap().is_empty());
+    assert!(store.archive_folder_file("../archives.json").is_err());
+}
+
+#[test]
 fn an_encrypted_backup_makes_encrypted_archives_that_its_password_opens_anywhere() {
     let dir = tempdir().unwrap();
     let store = open_temp(dir.path());

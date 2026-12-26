@@ -7,6 +7,7 @@ mod accounts;
 mod auth;
 mod error;
 mod handlers;
+mod remote;
 #[cfg(test)]
 mod tests;
 
@@ -193,6 +194,7 @@ async fn housekeeping(state: AppState) {
             Err(err) => tracing::warn!("Housekeeping stopped: {err}"),
             Ok(Ok(())) => {}
         }
+        archive::upload_pending(&state.store()).await;
         tokio::time::sleep(HOUSEKEEPING_EVERY).await;
     }
 }
@@ -301,6 +303,9 @@ fn protected_routes(state: &AppState) -> Router<AppState> {
         )
         .route("/archive", get(archive::overview))
         .route("/archive/settings", post(archive::save_settings))
+        .route("/archive/remote", post(archive::save_remote))
+        .route("/archive/months/{month}/upload", post(archive::upload))
+        .route("/archive/months/{month}/file", delete(archive::delete_file))
         .route("/archive/months/{month}", post(archive::archive_month))
         .route(
             "/archive/months/{month}/local",

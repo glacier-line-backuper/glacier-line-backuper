@@ -1,9 +1,10 @@
-import { Archive, Download, Trash2 } from 'lucide-react';
+import { Archive, CloudUpload, Download, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { api, ArchiveMonth, ArchiveOverview } from '../../api';
 import { useApp } from '../../AppContext';
 import { formatBytes } from '../../lib/format';
 import { ConfirmDialog } from '../ConfirmDialog';
+import { ArchiveRemote } from './ArchiveRemote';
 
 interface ArchiveCardProps {
   canBrowse: boolean;
@@ -58,6 +59,18 @@ export function ArchiveCard({ canBrowse, onChanged }: ArchiveCardProps) {
         .replace('{size}', formatBytes(entry.bytes));
     });
 
+  const upload = (month: string) =>
+    act(async () => {
+      show(await api.uploadArchive(month));
+      return t.remoteUploaded.replace('{month}', month);
+    });
+
+  const deleteFile = (month: string) =>
+    act(async () => {
+      show(await api.deleteArchiveFile(month));
+      return t.remoteFileDeleted.replace('{month}', month);
+    });
+
   const removeLocal = (month: string) =>
     act(async () => {
       const { messages } = await api.removeArchivedMonth(month);
@@ -79,6 +92,7 @@ export function ArchiveCard({ canBrowse, onChanged }: ArchiveCardProps) {
   };
 
   const hasFolder = Boolean(overview?.target_dir);
+  const hasRemote = Boolean(overview?.remote);
   const months = overview?.months ?? [];
   const knownFiles = new Set(months.map((m) => m.archive?.file));
   const otherFiles = (overview?.files ?? []).filter((file) => !knownFiles.has(file));
@@ -121,6 +135,17 @@ export function ArchiveCard({ canBrowse, onChanged }: ArchiveCardProps) {
         <span>{t.archiveAuto}</span>
       </label>
 
+      <ArchiveRemote
+        overview={overview}
+        busy={busy}
+        onSave={(remote) =>
+          void act(async () => {
+            show(await api.saveArchiveRemote(remote));
+            return remote.kind === 'none' ? undefined : t.remoteSaved;
+          })
+        }
+      />
+
       {months.length > 0 && (
         <div className="archive-months">
           {months.map((month) => {
@@ -140,7 +165,10 @@ export function ArchiveCard({ canBrowse, onChanged }: ArchiveCardProps) {
                         .replace('{count}', String(entry.messages))
                         .replace('{size}', formatBytes(entry.bytes))}`}
                     {entry?.encrypted && ` · ${t.archiveEncryptedTag}`}
-                    {entry && !month.file_present && ` · ${t.archiveFileMissing}`}
+                    {entry?.uploaded_at && ` · ${t.remoteUploadedTag}`}
+                    {entry &&
+                      !month.file_present &&
+                      ` · ${entry.uploaded_at ? t.remoteOnly : t.archiveFileMissing}`}
                     {stale && ` · ${t.archiveStale}`}
                   </div>
                 </div>
@@ -167,17 +195,41 @@ export function ArchiveCard({ canBrowse, onChanged }: ArchiveCardProps) {
                       {t.archiveRemoveLocal}
                     </button>
                   )}
-                  {entry && month.file_present && (entry.removed_local || stale) && (
+                  {entry && hasRemote && month.file_present && !entry.uploaded_at && (
                     <button
                       type="button"
                       className="btn btn-sm"
                       disabled={busy}
-                      onClick={() => void importFile(entry.file)}
+                      onClick={() => void upload(month.month)}
                     >
-                      <Download size={13} />
-                      {t.archiveImport}
+                      <CloudUpload size={13} />
+                      {t.remoteUpload}
                     </button>
                   )}
+                  {entry && hasRemote && month.file_present && entry.uploaded_at && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={busy}
+                      onClick={() => void deleteFile(month.month)}
+                    >
+                      <Trash2 size={13} />
+                      {t.remoteDeleteFile}
+                    </button>
+                  )}
+                  {entry &&
+                    (month.file_present || (hasRemote && entry.uploaded_at)) &&
+                    (entry.removed_local || stale) && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={busy}
+                        onClick={() => void importFile(entry.file)}
+                      >
+                        <Download size={13} />
+                        {month.file_present ? t.archiveImport : t.remoteDownloadImport}
+                      </button>
+                    )}
                 </div>
               </div>
             );

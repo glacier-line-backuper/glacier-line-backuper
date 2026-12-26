@@ -1335,3 +1335,34 @@ mark.hl {
 .select-bar > span {
   margin-right: auto;
 }
+
+.archive-remote {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.archive-remote-title {
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.archive-remote-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.archive-remote-grid > .input {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.archive-remote-grid > .archive-remote-wide {
+  flex-basis: 100%;
+}
+
+.archive-remote-grid > select.input {
+  flex: 0 1 200px;
+}
