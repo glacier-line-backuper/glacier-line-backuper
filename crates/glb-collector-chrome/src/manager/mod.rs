@@ -264,12 +264,13 @@ impl CollectorManager {
         if slot.is_none() {
             return;
         }
-        let (phase, short_interval) = {
+        let (phase, keep_while_logged_in) = {
             let st = self.read_state();
             (
                 st.phase,
-                st.config.schedule_enabled
-                    && st.config.interval_minutes < BROWSER_RELEASE_MIN_INTERVAL_MINUTES,
+                st.config.keep_browser_running
+                    || (st.config.schedule_enabled
+                        && st.config.interval_minutes < BROWSER_RELEASE_MIN_INTERVAL_MINUTES),
             )
         };
         let unused = self
@@ -277,7 +278,7 @@ impl CollectorManager {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .elapsed();
-        if !browser_may_be_released(phase, short_interval, unused) {
+        if !browser_may_be_released(phase, keep_while_logged_in, unused) {
             return;
         }
         if phase == CollectorPhase::LoggedIn {
@@ -288,7 +289,9 @@ impl CollectorManager {
                 None => return,
             };
             match saved {
-                Ok(count) if count > 0 => {}
+                Ok(count) if count > 0 => {
+                    info!("Saved {count} cookie(s) of the LINE login before closing the browser");
+                }
                 Ok(_) => {
                     warn!("No LINE login to save; the idle browser is kept running");
                     self.touch_session();
@@ -701,7 +704,11 @@ const BROWSER_IDLE_BEFORE_RELEASE: Duration = Duration::from_secs(180);
 /// keeping it.
 const BROWSER_RELEASE_MIN_INTERVAL_MINUTES: u32 = 10;
 
-fn browser_may_be_released(phase: CollectorPhase, short_interval: bool, unused: Duration) -> bool {
+fn browser_may_be_released(
+    phase: CollectorPhase,
+    keep_while_logged_in: bool,
+    unused: Duration,
+) -> bool {
     if unused < BROWSER_IDLE_BEFORE_RELEASE {
         return false;
     }
@@ -711,7 +718,7 @@ fn browser_may_be_released(phase: CollectorPhase, short_interval: bool, unused: 
         | CollectorPhase::WaitingForQr
         | CollectorPhase::WaitingForPin
         | CollectorPhase::Syncing => false,
-        CollectorPhase::LoggedIn => !short_interval,
+        CollectorPhase::LoggedIn => !keep_while_logged_in,
         // Nobody is signed in: the browser has nothing to do.
         CollectorPhase::Stopped | CollectorPhase::SessionExpired | CollectorPhase::Error => true,
     }

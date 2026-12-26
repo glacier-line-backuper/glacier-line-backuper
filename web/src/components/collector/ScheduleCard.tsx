@@ -205,6 +205,26 @@ export function ScheduleCard({
           />
           <span>{t.preserveUnreadBadge}</span>
         </label>
+        <label
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            fontSize: 14,
+            cursor: 'pointer',
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={Boolean(cfg.keep_browser_running)}
+            onChange={(e) =>
+              void updateConfig({
+                keep_browser_running: e.target.checked,
+              })
+            }
+          />
+          <span>{t.keepBrowserRunning}</span>
+        </label>
       </div>
 
       <div

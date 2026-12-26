@@ -1,10 +1,11 @@
-import { LoginCard } from '../components/collector/LoginCard';
-import { RemoteChatsCard } from '../components/collector/RemoteChatsCard';
-import { ScheduleCard } from '../components/collector/ScheduleCard';
-import { SessionCard } from '../components/collector/SessionCard';
-import { useApp } from '../AppContext';
-import { CollectorController } from '../hooks/useCollector';
-import { formatTimestamp } from '../lib/format';
+import { ServiceEndNotice } from "../components/ServiceEndNotice";
+import { LoginCard } from "../components/collector/LoginCard";
+import { RemoteChatsCard } from "../components/collector/RemoteChatsCard";
+import { ScheduleCard } from "../components/collector/ScheduleCard";
+import { SessionCard } from "../components/collector/SessionCard";
+import { useApp } from "../AppContext";
+import { CollectorController } from "../hooks/useCollector";
+import { formatTimestamp } from "../lib/format";
 
 export function AutoBackupPage({
   collectorCtl,
@@ -19,19 +20,22 @@ export function AutoBackupPage({
 }) {
   const { t, openChat } = useApp();
   const { collector } = collectorCtl;
-  const connected = collector?.phase === 'logged_in' || collector?.phase === 'syncing';
+  const connected =
+    collector?.phase === "logged_in" || collector?.phase === "syncing";
   const historyGaps = collector?.history_gaps ?? [];
   return (
     <div className="page-wrap">
       <h1 className="page-title">{t.autoTitle}</h1>
+
+      <ServiceEndNotice />
 
       {collector?.error_message && (
         <div
           className="card"
           style={{
             marginBottom: 16,
-            borderColor: '#f59e0b',
-            background: 'rgba(245, 158, 11, 0.1)',
+            borderColor: "#f59e0b",
+            background: "rgba(245, 158, 11, 0.1)",
             fontSize: 13,
           }}
         >
@@ -44,48 +48,55 @@ export function AutoBackupPage({
           className="card"
           style={{
             marginBottom: 16,
-            borderColor: '#f59e0b',
-            background: 'rgba(245, 158, 11, 0.08)',
+            borderColor: "#f59e0b",
+            background: "rgba(245, 158, 11, 0.08)",
             fontSize: 13,
           }}
         >
-          <div style={{ fontWeight: 700, marginBottom: 6 }}>{t.gapWarningTitle}</div>
+          <div style={{ fontWeight: 700, marginBottom: 6 }}>
+            {t.gapWarningTitle}
+          </div>
           {collector.gaps.slice(-3).map((g) => (
-            <div key={g.detected_at} style={{ color: 'var(--text-muted)', marginTop: 2 }}>
-              • {formatTimestamp(g.detected_at)} →{' '}
+            <div
+              key={g.detected_at}
+              style={{ color: "var(--text-muted)", marginTop: 2 }}
+            >
+              • {formatTimestamp(g.detected_at)} →{" "}
               {g.resumed_at ? formatTimestamp(g.resumed_at) : t.gapOngoing}
             </div>
           ))}
         </div>
       )}
 
-
-
       {historyGaps.length > 0 && (
         <div
           className="card"
           style={{
             marginBottom: 16,
-            borderColor: '#f59e0b',
-            background: 'rgba(245, 158, 11, 0.08)',
+            borderColor: "#f59e0b",
+            background: "rgba(245, 158, 11, 0.08)",
             fontSize: 13,
           }}
         >
-          <div style={{ fontWeight: 700, marginBottom: 4 }}>{t.historyGapTitle}</div>
-          <div style={{ color: 'var(--text-muted)', marginBottom: 10 }}>{t.historyGapDesc}</div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ fontWeight: 700, marginBottom: 4 }}>
+            {t.historyGapTitle}
+          </div>
+          <div style={{ color: "var(--text-muted)", marginBottom: 10 }}>
+            {t.historyGapDesc}
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             {historyGaps.map((g) => (
               <div
                 key={`${g.chat_id}-${g.after_timestamp}`}
                 style={{
-                  display: 'flex',
-                  flexWrap: 'wrap',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
                   gap: 8,
-                  padding: '8px 10px',
+                  padding: "8px 10px",
                   borderRadius: 8,
-                  background: 'rgba(0, 0, 0, 0.14)',
+                  background: "rgba(0, 0, 0, 0.14)",
                 }}
               >
                 <div>
@@ -93,24 +104,25 @@ export function AutoBackupPage({
                     type="button"
                     className="btn-link"
                     style={{
-                      background: 'none',
-                      border: 'none',
+                      background: "none",
+                      border: "none",
                       padding: 0,
-                      color: 'var(--text)',
+                      color: "var(--text)",
                       fontWeight: 700,
-                      cursor: 'pointer',
-                      textDecoration: 'underline',
+                      cursor: "pointer",
+                      textDecoration: "underline",
                     }}
                     onClick={() => openChat(g.chat_id)}
                   >
                     {g.chat_title}
                   </button>
-                  <span style={{ color: 'var(--text-muted)', marginLeft: 8 }}>
-                    {formatTimestamp(g.after_timestamp)} → {formatTimestamp(g.before_timestamp)}
-                    {g.unverified_overlap ? t.historyGapUnverifiedTag : ''}
+                  <span style={{ color: "var(--text-muted)", marginLeft: 8 }}>
+                    {formatTimestamp(g.after_timestamp)} →{" "}
+                    {formatTimestamp(g.before_timestamp)}
+                    {g.unverified_overlap ? t.historyGapUnverifiedTag : ""}
                   </span>
                 </div>
-                <div style={{ display: 'flex', gap: 6 }}>
+                <div style={{ display: "flex", gap: 6 }}>
                   {g.unverified_overlap && (
                     <button
                       type="button"
@@ -124,13 +136,17 @@ export function AutoBackupPage({
                     <button
                       type="button"
                       className="btn"
-                      disabled={collector?.phase === 'syncing'}
+                      disabled={collector?.phase === "syncing"}
                       onClick={() => onRetryGap(g.chat_id)}
                     >
                       {t.historyGapRetryBtn}
                     </button>
                   )}
-                  <button type="button" className="btn btn-primary" onClick={onOpenImport}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={onOpenImport}
+                  >
                     {t.historyGapImportBtn}
                   </button>
                 </div>

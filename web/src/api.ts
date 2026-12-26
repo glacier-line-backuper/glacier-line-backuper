@@ -276,6 +276,7 @@ export interface CollectorConfig {
   auto_download_files?: boolean;
   auto_download_stickers?: boolean;
   preserve_unread_badge?: boolean;
+  keep_browser_running?: boolean;
   paused_until: string | null;
 }
 

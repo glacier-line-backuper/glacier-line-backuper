@@ -6,6 +6,8 @@
 
 ![Chat view](docs/screenshots/chat-en.png)
 
+> **Important: automatic backup works until 26 January 2027.** LINE has [announced](https://help.line.me/line/smartphone?contentId=200001456) that "LINE for Chrome" ends on that day. Automatic backup signs in through it, so it will no longer be able to back up new messages. Let one complete backup finish before then. What is already backed up is not affected: you can still browse, search, export and archive it, and keep adding chats exported from LINE on your phone or computer with "Import TXT".
+
 > **Unofficial software.** This project is not affiliated with, authorized or endorsed by LY Corporation (LINE). Please read [Risks and responsibility](#risks-and-responsibility) before using it.
 
 ## What it does

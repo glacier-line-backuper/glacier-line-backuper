@@ -92,6 +92,7 @@ const collector: CollectorStatus = {
     auto_download_files: true,
     auto_download_stickers: true,
     preserve_unread_badge: true,
+    keep_browser_running: false,
     paused_until: null,
   },
 };

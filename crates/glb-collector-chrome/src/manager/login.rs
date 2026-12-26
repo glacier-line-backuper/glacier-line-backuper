@@ -38,8 +38,10 @@ impl CollectorManager {
             window_mode: WindowMode::HeadlessNew,
         })
         .await?;
-        if let Err(err) = launched.restore_cookies(&self.paths.cookies).await {
-            warn!("Failed to restore saved cookies: {err:#}");
+        match launched.restore_cookies(&self.paths.cookies).await {
+            Ok(0) => {}
+            Ok(count) => info!("Restored {count} cookie(s) of the saved LINE login"),
+            Err(err) => warn!("Failed to restore saved cookies: {err:#}"),
         }
         Ok(slot.insert(launched))
     }

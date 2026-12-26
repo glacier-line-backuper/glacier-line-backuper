@@ -99,6 +99,10 @@ struct OpenChatResult {
     previous_header: Option<String>,
 }
 
+/// How many probes in a row, half a second apart, must show the login form before the saved
+/// login counts as gone.
+const LOGIN_FORM_PROBES_BEFORE_LOGGED_OUT: u32 = 12;
+
 impl LinePage {
     pub(crate) fn new(page: Page, selectors: &RuleSelectors) -> Result<Self> {
         Ok(Self {
@@ -119,15 +123,24 @@ impl LinePage {
     }
 
     /// Wait up to 20 seconds for the page to show either the chats or the login form.
+    ///
+    /// The login form only counts once it has stayed for a few seconds: a saved login that is
+    /// still being restored may show the form first, and calling that a logout throws the login
+    /// away and asks the user for a QR code again.
     pub(crate) async fn login_state(&self) -> Result<LoginState> {
+        let mut login_form_seen = 0;
         for _ in 0..40 {
             match self.probe_login().await? {
                 LoginProbe::LoggedIn => return Ok(LoginState::LoggedIn),
                 LoginProbe::Qr { .. } | LoginProbe::Pin { .. } => {
-                    return Ok(LoginState::LoggedOut);
+                    login_form_seen += 1;
+                    if login_form_seen >= LOGIN_FORM_PROBES_BEFORE_LOGGED_OUT {
+                        return Ok(LoginState::LoggedOut);
+                    }
                 }
-                LoginProbe::Loading => sleep(Duration::from_millis(500)).await,
+                LoginProbe::Loading => login_form_seen = 0,
             }
+            sleep(Duration::from_millis(500)).await;
         }
         Ok(LoginState::Unknown)
     }

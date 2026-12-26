@@ -870,6 +870,12 @@ mark.hl {
   font-size: 12px;
 }
 
+.service-end-notice {
+  margin-bottom: 16px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
 .gap-strip {
   padding: 6px 18px;
   font-size: 12px;

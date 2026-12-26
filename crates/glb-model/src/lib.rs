@@ -362,8 +362,19 @@ pub struct CollectorConfig {
     pub auto_download_stickers: bool,
     #[serde(default)]
     pub preserve_unread_badge: bool,
+    /// Keep the background browser running between backups instead of closing it when idle.
+    /// Costs a few hundred megabytes; for machines where the closed browser does not find its
+    /// LINE login again.
+    #[serde(default = "default_keep_browser_running")]
+    pub keep_browser_running: bool,
     #[serde(default)]
     pub paused_until: Option<DateTime<FixedOffset>>,
+}
+
+/// Closing the idle browser saves memory, but the LINE login has to survive it. That is proven
+/// on macOS only so far, so everywhere else the browser stays unless the user says otherwise.
+fn default_keep_browser_running() -> bool {
+    !cfg!(target_os = "macos")
 }
 
 impl Default for CollectorConfig {
@@ -384,6 +395,7 @@ impl Default for CollectorConfig {
             auto_download_files: true,
             auto_download_stickers: false,
             preserve_unread_badge: false,
+            keep_browser_running: default_keep_browser_running(),
             paused_until: None,
         }
     }

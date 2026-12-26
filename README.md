@@ -6,6 +6,8 @@
 
 ![聊天室畫面](docs/screenshots/chat-zh.png)
 
+> **重要：自動備份只能用到 2027 年 1 月 26 日。** LINE 已[公告](https://help.line.me/line/smartphone?contentId=200001456)「Chrome 版 LINE」將於該日結束服務，而自動備份正是透過它登入，屆時將無法再備份新訊息。請在那之前完成一次完整備份。已備份的資料不受影響：之後仍可瀏覽、搜尋、匯出與封存，並用「匯入 TXT」把手機或電腦版 LINE 匯出的聊天記錄繼續補進來。詳見[常見問題](docs/faq.md#chrome-版-line-結束服務)。
+
 > **非官方軟體**：本專案與 LY Corporation（LINE）沒有任何關係，也未獲其授權或背書。使用前請先閱讀[使用風險與責任](#使用風險與責任)。
 
 ## 可以做什麼

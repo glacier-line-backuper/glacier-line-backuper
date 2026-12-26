@@ -1,9 +1,10 @@
-import { RefreshCw } from 'lucide-react';
-import { ReactNode } from 'react';
-import { api, EncryptionStatus, SystemStatus } from '../api';
-import { useApp } from '../AppContext';
-import { CollectorController } from '../hooks/useCollector';
-import { formatBytes, formatTimestamp } from '../lib/format';
+import { ServiceEndNotice } from "../components/ServiceEndNotice";
+import { RefreshCw } from "lucide-react";
+import { ReactNode } from "react";
+import { api, EncryptionStatus, SystemStatus } from "../api";
+import { useApp } from "../AppContext";
+import { CollectorController } from "../hooks/useCollector";
+import { formatBytes, formatTimestamp } from "../lib/format";
 
 interface OverviewPageProps {
   status: SystemStatus | null;
@@ -41,46 +42,48 @@ export function OverviewPage({
           <div className="stat-value">
             {status?.process_memory_bytes
               ? formatBytes(status.process_memory_bytes)
-              : '—'}
+              : "—"}
           </div>
         </div>
       </div>
 
       <div
         className="stats-grid"
-        style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))' }}
+        style={{ gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))" }}
       >
         <div className="card">
           <div className="stat-label">{t.statMediaCounts}</div>
           <div
             style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(2, 1fr)',
+              display: "grid",
+              gridTemplateColumns: "repeat(2, 1fr)",
               gap: 10,
               marginTop: 10,
               fontSize: 13,
             }}
           >
             <div>
-              <span style={{ color: 'var(--text-muted)' }}>{t.catImage}：</span>
+              <span style={{ color: "var(--text-muted)" }}>{t.catImage}：</span>
               <strong style={{ fontSize: 16 }}>
                 {(status?.image_count ?? 0).toLocaleString()}
               </strong>
             </div>
             <div>
-              <span style={{ color: 'var(--text-muted)' }}>{t.catVideo}：</span>
+              <span style={{ color: "var(--text-muted)" }}>{t.catVideo}：</span>
               <strong style={{ fontSize: 16 }}>
                 {(status?.video_count ?? 0).toLocaleString()}
               </strong>
             </div>
             <div>
-              <span style={{ color: 'var(--text-muted)' }}>{t.catFile}：</span>
+              <span style={{ color: "var(--text-muted)" }}>{t.catFile}：</span>
               <strong style={{ fontSize: 16 }}>
                 {(status?.file_count ?? 0).toLocaleString()}
               </strong>
             </div>
             <div>
-              <span style={{ color: 'var(--text-muted)' }}>{t.catSticker}：</span>
+              <span style={{ color: "var(--text-muted)" }}>
+                {t.catSticker}：
+              </span>
               <strong style={{ fontSize: 16 }}>
                 {(status?.sticker_count ?? 0).toLocaleString()}
               </strong>
@@ -93,37 +96,45 @@ export function OverviewPage({
           <div className="stat-value" style={{ marginBottom: 8 }}>
             {formatBytes(st?.total_bytes ?? 0)}
           </div>
-          <div style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.75 }}>
+          <div
+            style={{
+              fontSize: 12,
+              color: "var(--text-muted)",
+              lineHeight: 1.75,
+            }}
+          >
             <div>
               {t.storageJsonlLabel}
-              <strong style={{ color: 'var(--text-main)' }}>
+              <strong style={{ color: "var(--text-main)" }}>
                 {formatBytes(st?.jsonl_bytes ?? 0)}
               </strong>
             </div>
             <div>
               {t.storageMediaLabel}
-              <strong style={{ color: 'var(--text-main)' }}>
+              <strong style={{ color: "var(--text-main)" }}>
                 {formatBytes(st?.media_bytes ?? 0)}
               </strong>
             </div>
             <div>
               {t.storageStickersLabel}
-              <strong style={{ color: 'var(--text-main)' }}>
+              <strong style={{ color: "var(--text-main)" }}>
                 {formatBytes(st?.sticker_bytes ?? 0)}
               </strong>
             </div>
             <div>
               {t.storageAvatarsLabel}
-              <strong style={{ color: 'var(--text-main)' }}>
+              <strong style={{ color: "var(--text-main)" }}>
                 {formatBytes(st?.avatar_bytes ?? 0)}
               </strong>
             </div>
             <div>
               {t.storageIndexDbLabel}
-              <strong style={{ color: 'var(--text-main)' }}>
+              <strong style={{ color: "var(--text-main)" }}>
                 {formatBytes(st?.index_db_bytes ?? 0)}
               </strong>
-              {encryption?.encrypted && <span>{t.storageEncryptedMemNote}</span>}
+              {encryption?.encrypted && (
+                <span>{t.storageEncryptedMemNote}</span>
+              )}
             </div>
           </div>
           <div
@@ -131,14 +142,16 @@ export function OverviewPage({
             style={{
               marginTop: 8,
               paddingTop: 8,
-              borderTop: '1px solid var(--border)',
+              borderTop: "1px solid var(--border)",
               fontSize: 12,
             }}
           >
-            {status?.backup_dir ?? '...'}
+            {status?.backup_dir ?? "..."}
           </div>
           {status?.free_disk_bytes != null && (
-            <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>
+            <div
+              style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}
+            >
               {t.freeSpaceLabel}
               {formatBytes(status.free_disk_bytes)}
             </div>
@@ -146,14 +159,16 @@ export function OverviewPage({
         </div>
       </div>
 
+      <ServiceEndNotice />
+
       <div
         className="card"
         style={{
           marginBottom: 20,
-          display: 'flex',
-          flexWrap: 'wrap',
-          alignItems: 'center',
-          justifyContent: 'space-between',
+          display: "flex",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
           gap: 12,
         }}
       >
@@ -161,24 +176,24 @@ export function OverviewPage({
           <div style={{ fontWeight: 700, fontSize: 15, marginBottom: 4 }}>
             {t.autoTitle}
           </div>
-          <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
-            {collector?.phase === 'logged_in'
-              ? `${t.connectedAs}：${collector.account_name ?? 'LINE'}${
+          <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
+            {collector?.phase === "logged_in"
+              ? `${t.connectedAs}：${collector.account_name ?? "LINE"}${
                   collector.last_sync
                     ? ` · ${t.lastSyncLabel} ${formatTimestamp(
-                        collector.last_sync.finished_at
+                        collector.last_sync.finished_at,
                       )} (+${collector.last_sync.messages_appended})`
-                    : ''
+                    : ""
                 }`
-              : collector?.phase === 'syncing'
-              ? `${t.syncingMsg} ${collector.current_sync_chat ?? '...'}`
-              : collector?.phase === 'session_expired'
-              ? t.sessionExpiredMsg
-              : t.autoDesc}
+              : collector?.phase === "syncing"
+                ? `${t.syncingMsg} ${collector.current_sync_chat ?? "..."}`
+                : collector?.phase === "session_expired"
+                  ? t.sessionExpiredMsg
+                  : t.autoDesc}
           </div>
         </div>
-        <div style={{ display: 'flex', gap: 8 }}>
-          {collector?.phase === 'logged_in' && (
+        <div style={{ display: "flex", gap: 8 }}>
+          {collector?.phase === "logged_in" && (
             <button
               className="btn btn-primary"
               onClick={() => void runAction(api.triggerCollectorSync)}
