@@ -538,6 +538,7 @@ impl CollectorManager {
         {
             warn!("Could not remove the browser profile after sign-out: {err}");
         }
+        info!("Signed out of LINE: saved login and browser profile removed");
         Ok(())
     }
 
