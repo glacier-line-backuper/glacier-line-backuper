@@ -946,3 +946,107 @@ fn data_export_escapes_csv_fields_and_filters_by_local_date() {
             .is_none()
     );
 }
+
+#[test]
+fn interrupted_encryption_is_finished_on_the_next_unlock() {
+    let dir = tempdir().unwrap();
+    let backup_dir = dir.path().join("backup");
+    let store = open_temp(dir.path());
+    store
+        .ingest_chat_messages(chat("a"), vec![msg("a", 1, "first secret")])
+        .unwrap();
+    store
+        .ingest_chat_messages(chat("b"), vec![msg("b", 2, "second secret")])
+        .unwrap();
+
+    // The key material reaches the disk before any file is encrypted ...
+    store
+        .begin_encryption("correct horse", &backup_dir)
+        .unwrap();
+    let meta = fs::read_to_string(backup_dir.join(ENCRYPTION_META_FILE)).unwrap();
+    assert!(meta.contains("\"pending\": true"));
+    // ... so stopping after only one file was converted loses nothing.
+    let converted = backup_dir.join("chats/a/messages.jsonl");
+    let raw = fs::read(&converted).unwrap();
+    atomic_write(&converted, &store.cipher.encrypt_bytes(&raw).unwrap()).unwrap();
+    drop(store);
+
+    let reopened = open_temp(dir.path());
+    assert!(reopened.is_locked());
+    assert!(reopened.enable_encryption("another password").is_err());
+    assert!(reopened.unlock_encryption("wrong password").is_err());
+    reopened.unlock_encryption("correct horse").unwrap();
+    assert_eq!(reopened.stats().unwrap(), (2, 2));
+    for chat_id in ["a", "b"] {
+        let on_disk = fs::read(backup_dir.join(format!("chats/{chat_id}/messages.jsonl"))).unwrap();
+        assert!(
+            on_disk.starts_with(b"GLBE1"),
+            "{chat_id} is still plaintext"
+        );
+    }
+    let meta = fs::read_to_string(backup_dir.join(ENCRYPTION_META_FILE)).unwrap();
+    assert!(!meta.contains("pending"));
+
+    // Turning encryption off again restores readable files and removes the key material.
+    reopened.disable_encryption("correct horse").unwrap();
+    let plain = fs::read_to_string(backup_dir.join("chats/b/messages.jsonl")).unwrap();
+    assert!(plain.contains("second secret"));
+    assert!(!backup_dir.join(ENCRYPTION_META_FILE).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_inside_the_backup_are_neither_served_nor_rewritten() {
+    let dir = tempdir().unwrap();
+    let backup_dir = dir.path().join("backup");
+    let store = open_temp(dir.path());
+    store
+        .ingest_chat_messages(chat("c"), vec![msg("c", 1, "hello")])
+        .unwrap();
+    store
+        .attach_media_file("c", png_upload(1, "real.png", b"\x89PNG\r\n\x1a\nreal"))
+        .unwrap();
+
+    let outside = dir.path().join("private-key");
+    fs::write(&outside, b"TOP SECRET").unwrap();
+    let media_dir = backup_dir.join("chats/c/media");
+    std::os::unix::fs::symlink(&outside, media_dir.join("link.png")).unwrap();
+    std::os::unix::fs::symlink(dir.path(), media_dir.join("linked-dir")).unwrap();
+
+    assert!(store.resolve_media_file("c", "media/link.png").is_none());
+    assert!(
+        store
+            .read_media_bytes("c", "media/link.png")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .resolve_media_file("c", "media/linked-dir/private-key")
+            .is_none()
+    );
+
+    // Encrypting the backup must not touch what the links point to.
+    store.enable_encryption("correct horse").unwrap();
+    assert_eq!(fs::read(&outside).unwrap(), b"TOP SECRET");
+}
+
+#[test]
+fn concurrent_atomic_writes_to_one_file_do_not_collide() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("shared.json");
+    std::thread::scope(|scope| {
+        for writer in 0..8u8 {
+            let target = &target;
+            scope.spawn(move || {
+                for _ in 0..25 {
+                    atomic_write(target, &[b'0' + writer; 64]).unwrap();
+                }
+            });
+        }
+    });
+    // The file is one writer's complete content, and no temporary file is left behind.
+    let content = fs::read(&target).unwrap();
+    assert!(content.len() == 64 && content.iter().all(|b| *b == content[0]));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}

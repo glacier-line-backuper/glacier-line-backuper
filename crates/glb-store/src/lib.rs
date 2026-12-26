@@ -19,7 +19,7 @@ pub use query::{MessageWindow, SearchFilter};
 use anyhow::{Context, Result, bail};
 use canonical::{MessageLog, read_chat_info, write_chat_info};
 use chrono::Local;
-use crypto::{ENCRYPTION_META_FILE, VaultCipher, build_new_vault_key, encrypt_with_key};
+use crypto::{ENCRYPTION_META_FILE, VaultCipher, build_new_vault_key};
 use glb_dedup::{DedupOutcome, align_and_dedup, merge_history_slice};
 use glb_model::{
     BackupManifest, ChatInfo, Edition, EncryptionStatus, FORMAT_VERSION, ImportResult,
@@ -49,6 +49,16 @@ pub struct BackupStore {
     /// Serialises all changes to canonical files. Always taken before `conn`.
     write_lock: Mutex<()>,
     conn: Mutex<Connection>,
+}
+
+/// Lock file inside the backup folder; holding its lock is the right to change canonical files.
+const WRITE_LOCK_FILE: &str = ".glb-write.lock";
+
+/// Held while canonical files are changed. The folder lock is released when its file is closed,
+/// which happens before the thread lock is released.
+struct WriteGuard<'a> {
+    _folder_lock: Option<fs::File>,
+    _thread_lock: MutexGuard<'a, ()>,
 }
 
 /// Result of an ingest, including where each incoming message ended up.
@@ -135,11 +145,15 @@ impl BackupStore {
     pub fn unlock_encryption(&self, password: &str) -> Result<EncryptionStatus> {
         let _write = self.write_guard();
         self.cipher.unlock(password)?;
+        let dir = self.backup_dir();
+        if self.cipher.conversion_pending() {
+            info!("Finishing an interrupted encryption of the backup folder");
+            self.finish_encryption(&dir)?;
+        }
         let mem_conn = Connection::open_in_memory()?;
         init_schema(&mem_conn)?;
         *self.conn() = mem_conn;
         remove_sqlite_files_on_disk(&self.index_path);
-        let dir = self.backup_dir();
         self.rebuild_index(&dir)?;
         Ok(self.cipher.status())
     }
@@ -148,22 +162,9 @@ impl BackupStore {
     /// the SQLite FTS5 index strictly to memory (wiping plaintext `index.db` from disk).
     pub fn enable_encryption(&self, password: &str) -> Result<EncryptionStatus> {
         let _write = self.write_guard();
-        if self.cipher.is_encrypted() {
-            bail!("此備份資料庫已啟用加密");
-        }
-        let (meta, key) = build_new_vault_key(password)?;
         let backup_dir = self.backup_dir();
-
-        for file in collect_encryptable_files(&backup_dir)? {
-            let raw = fs::read(&file)?;
-            let encrypted = encrypt_with_key(&key, &raw)?;
-            atomic_write(&file, &encrypted)?;
-        }
-        atomic_write(
-            &backup_dir.join(ENCRYPTION_META_FILE),
-            serde_json::to_string_pretty(&meta)?.as_bytes(),
-        )?;
-        self.cipher.set_unlocked(meta, key);
+        self.begin_encryption(password, &backup_dir)?;
+        self.finish_encryption(&backup_dir)?;
 
         let mem_conn = Connection::open_in_memory()?;
         init_schema(&mem_conn)?;
@@ -171,6 +172,36 @@ impl BackupStore {
         remove_sqlite_files_on_disk(&self.index_path);
         self.rebuild_index(&backup_dir)?;
         Ok(self.cipher.status())
+    }
+
+    /// Store the key material (salt and password verifier) on disk, marked as "conversion
+    /// pending", before any file is encrypted. Were it written last, a crash or a full disk during
+    /// the conversion would leave encrypted files whose key can never be derived again.
+    fn begin_encryption(&self, password: &str, backup_dir: &Path) -> Result<()> {
+        if self.cipher.is_encrypted() {
+            bail!("此備份資料庫已啟用加密");
+        }
+        let (mut meta, key) = build_new_vault_key(password)?;
+        meta.pending = true;
+        atomic_write(
+            &backup_dir.join(ENCRYPTION_META_FILE),
+            serde_json::to_string_pretty(&meta)?.as_bytes(),
+        )?;
+        self.cipher.set_unlocked(meta, key);
+        Ok(())
+    }
+
+    /// Encrypt every file that is still plaintext, then clear the "conversion pending" mark.
+    /// Safe to run again after an interruption: files that are already encrypted are left alone.
+    fn finish_encryption(&self, backup_dir: &Path) -> Result<()> {
+        for file in collect_encryptable_files(backup_dir)? {
+            let raw = fs::read(&file)?;
+            let encrypted = self.cipher.encrypt_bytes(&raw)?;
+            if encrypted != raw {
+                atomic_write(&file, &encrypted)?;
+            }
+        }
+        self.cipher.set_conversion_pending(backup_dir, false)
     }
 
     /// Decrypt the entire backup directory back to open plaintext JSONL + media files on disk and
@@ -185,9 +216,15 @@ impl BackupStore {
         self.cipher.unlock(password)?;
         let backup_dir = self.backup_dir();
 
+        // If this stops half-way, the folder stays an encrypted one with some plaintext files;
+        // the mark makes the next unlock encrypt them again instead of leaving them exposed.
+        self.cipher.set_conversion_pending(&backup_dir, true)?;
         for file in collect_encryptable_files(&backup_dir)? {
-            let plain = self.cipher.read_file(&file)?;
-            atomic_write(&file, &plain)?;
+            let raw = fs::read(&file)?;
+            let plain = self.cipher.decrypt_bytes(&raw)?;
+            if plain != raw {
+                atomic_write(&file, &plain)?;
+            }
         }
         let meta_path = backup_dir.join(ENCRYPTION_META_FILE);
         if meta_path.exists() {
@@ -350,10 +387,31 @@ impl BackupStore {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write_guard(&self) -> MutexGuard<'_, ()> {
-        self.write_lock
+    /// Take the right to change canonical files: first among the threads of this process, then
+    /// among all processes using the same backup folder (the desktop app, a server and an MCP
+    /// process may share one), so that two of them never rewrite the same file at once.
+    fn write_guard(&self) -> WriteGuard<'_> {
+        let thread_lock = self
+            .write_lock
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner);
+        let lock_path = self.backup_dir().join(WRITE_LOCK_FILE);
+        let folder_lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .and_then(|file| file.lock().map(|()| file));
+        if let Err(err) = &folder_lock {
+            warn!(
+                "Could not lock {} against other processes: {err}",
+                lock_path.display()
+            );
+        }
+        WriteGuard {
+            _folder_lock: folder_lock.ok(),
+            _thread_lock: thread_lock,
+        }
     }
 
     fn chat_dir(&self, chat_id: &str) -> PathBuf {
@@ -891,14 +949,18 @@ fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         return Ok(());
     }
     for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
+        let entry = entry?;
+        let path = entry.path();
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         if name.ends_with(".tmp") || name.contains(".damaged-") {
             continue;
         }
-        if path.is_dir() {
+        // `file_type` does not follow symlinks: a link could point outside the backup folder,
+        // and rewriting its target would change a file that is not part of the backup.
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
             walk_files(&path, out)?;
-        } else if path.is_file() {
+        } else if file_type.is_file() {
             out.push(path);
         }
     }

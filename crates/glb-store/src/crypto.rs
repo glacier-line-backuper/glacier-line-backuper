@@ -36,6 +36,10 @@ pub(crate) struct EncryptionMeta {
     pub iterations: u32,
     pub salt_b64: String,
     pub verifier_b64: String,
+    /// Set while files are being converted to (or from) ciphertext. If the app stops half-way,
+    /// some files are still plaintext; the next unlock finishes encrypting them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 
 enum VaultState {
@@ -136,6 +140,32 @@ impl VaultCipher {
         };
     }
 
+    /// Whether a conversion of the files on disk was started and has not finished.
+    pub(crate) fn conversion_pending(&self) -> bool {
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        match &*guard {
+            VaultState::Plaintext => false,
+            VaultState::Locked(meta) | VaultState::Unlocked { meta, .. } => meta.pending,
+        }
+    }
+
+    /// Record durably in `encryption.json` whether a conversion is in progress.
+    pub(crate) fn set_conversion_pending(&self, backup_dir: &Path, pending: bool) -> Result<()> {
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let meta = match &mut *guard {
+            VaultState::Plaintext => bail!("目前備份資料庫未啟用加密"),
+            VaultState::Locked(meta) | VaultState::Unlocked { meta, .. } => meta,
+        };
+        let mut updated = meta.clone();
+        updated.pending = pending;
+        atomic_write(
+            &backup_dir.join(ENCRYPTION_META_FILE),
+            serde_json::to_string_pretty(&updated)?.as_bytes(),
+        )?;
+        *meta = updated;
+        Ok(())
+    }
+
     pub(crate) fn set_plaintext(&self) {
         *self.state.write().unwrap_or_else(PoisonError::into_inner) = VaultState::Plaintext;
     }
@@ -207,6 +237,7 @@ pub(crate) fn build_new_vault_key(password: &str) -> Result<(EncryptionMeta, Les
         iterations: DEFAULT_PBKDF2_ITERS,
         salt_b64: BASE64.encode(salt),
         verifier_b64: BASE64.encode(verifier),
+        pending: false,
     };
     Ok((meta, key))
 }

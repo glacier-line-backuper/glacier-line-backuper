@@ -97,13 +97,19 @@ impl BackupStore {
         if !is_plain {
             return None;
         }
-        if rel.starts_with("stickers") {
-            return Some(self.backup_dir().join(rel)).filter(|p| p.is_file());
-        }
-        if rel.starts_with("media") {
-            return Some(self.chat_dir(chat_id).join(rel)).filter(|p| p.is_file());
-        }
-        None
+        let base = if rel.starts_with("stickers") {
+            self.backup_dir()
+        } else if rel.starts_with("media") {
+            self.chat_dir(chat_id)
+        } else {
+            return None;
+        };
+        // The path has no `..`, but a symlink inside the folder could still lead elsewhere (for
+        // example to a private key), so the real location must lie inside the real folder.
+        let full = base.join(rel);
+        let real = full.canonicalize().ok()?;
+        let real_base = base.canonicalize().ok()?;
+        (real.starts_with(&real_base) && real.is_file()).then_some(full)
     }
 
     /// Read (and decrypt when vault encryption is enabled) a stored media or sticker file.

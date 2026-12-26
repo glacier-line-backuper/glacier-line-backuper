@@ -8,6 +8,8 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::warn;
 
 /// Longest attachment file name we create, in bytes (most file systems allow 255).
@@ -25,16 +27,35 @@ fn atomic_write_with(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = with_suffix(path, ".tmp");
-    let mut writer = BufWriter::new(
-        File::create(&tmp).with_context(|| format!("Failed to create {}", tmp.display()))?,
+    // The temporary file gets a name no other writer uses (another process may be writing the
+    // same file) and is created exclusively, so a file or symlink planted there is never opened.
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let unique = format!(
+        ".{}-{}-{:x}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.subsec_nanos())
     );
-    write(&mut writer)?;
-    let file = writer.into_inner().map_err(|e| e.into_error())?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, path).with_context(|| format!("Failed to replace {}", path.display()))?;
-    Ok(())
+    let tmp = with_suffix(path, &unique);
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .with_context(|| format!("Failed to create {}", tmp.display()))?;
+    let written = (|| {
+        let mut writer = BufWriter::new(file);
+        write(&mut writer)?;
+        let file = writer.into_inner().map_err(|e| e.into_error())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path).with_context(|| format!("Failed to replace {}", path.display()))
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
