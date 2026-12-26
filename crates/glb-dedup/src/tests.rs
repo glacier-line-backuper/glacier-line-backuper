@@ -459,3 +459,59 @@ fn txt_backfill_with_self_alias_or_upgraded_authoritative_id_stores_middle_and_n
         start.elapsed()
     );
 }
+
+#[test]
+fn the_same_words_from_another_person_are_not_a_duplicate() {
+    // Stored: Alice and Bob talk, and Alice says "好" at 10:05.
+    let existing = vec![
+        mk_dom_msg(1, "2026-12-15T10:03:00+08:00", "Alice", "要不要去吃飯"),
+        mk_dom_msg(2, "2026-12-15T10:04:00+08:00", "Bob", "幾點"),
+        mk_dom_msg(3, "2026-12-15T10:05:00+08:00", "Alice", "好"),
+        mk_dom_msg(4, "2026-12-15T10:09:00+08:00", "Alice", "走吧"),
+    ];
+    // The export also has Bob's "好" of the same minute, which the backup had missed.
+    let incoming = vec![
+        mk_txt_msg(0, "2026-12-15T10:03:00+08:00", "Alice", "要不要去吃飯"),
+        mk_txt_msg(0, "2026-12-15T10:04:00+08:00", "Bob", "幾點"),
+        mk_txt_msg(0, "2026-12-15T10:05:00+08:00", "Bob", "好"),
+        mk_txt_msg(0, "2026-12-15T10:05:00+08:00", "Alice", "好"),
+        mk_txt_msg(0, "2026-12-15T10:09:00+08:00", "Alice", "走吧"),
+    ];
+    let out = align_and_dedup(&existing, incoming);
+    let added: Vec<_> = out
+        .to_backfill
+        .iter()
+        .map(|(_, m)| (m.sender.display_name.as_str(), m.text.as_deref().unwrap()))
+        .collect();
+    assert_eq!(added, [("Bob", "好")]);
+    assert_eq!(out.duplicate_count, 4);
+
+    // Without Alice's own "好" in the export, Bob's must still not be taken for hers.
+    let incoming = vec![
+        mk_txt_msg(0, "2026-12-15T10:03:00+08:00", "Alice", "要不要去吃飯"),
+        mk_txt_msg(0, "2026-12-15T10:04:00+08:00", "Bob", "幾點"),
+        mk_txt_msg(0, "2026-12-15T10:05:00+08:00", "Bob", "好"),
+        mk_txt_msg(0, "2026-12-15T10:09:00+08:00", "Alice", "走吧"),
+    ];
+    let out = align_and_dedup(&existing, incoming);
+    assert_eq!(out.to_backfill.len(), 1);
+    assert_eq!(out.to_backfill[0].1.sender.display_name, "Bob");
+}
+
+#[test]
+fn one_person_under_two_names_is_still_a_duplicate() {
+    // The collector records the user as "本人", a TXT export under the profile name.
+    let existing = vec![
+        mk_dom_msg(1, "2026-12-15T10:03:00+08:00", "Alice", "要不要去吃飯"),
+        mk_dom_msg(2, "2026-12-15T10:04:00+08:00", "本人", "好"),
+        mk_dom_msg(3, "2026-12-15T10:05:00+08:00", "Alice", "走吧"),
+    ];
+    let incoming = vec![
+        mk_txt_msg(0, "2026-12-15T10:03:00+08:00", "Alice", "要不要去吃飯"),
+        mk_txt_msg(0, "2026-12-15T10:04:00+08:00", "王小明", "好"),
+        mk_txt_msg(0, "2026-12-15T10:05:00+08:00", "Alice", "走吧"),
+    ];
+    let out = align_and_dedup(&existing, incoming);
+    assert!(out.to_append.is_empty() && out.to_backfill.is_empty());
+    assert_eq!(out.duplicate_count, 3);
+}

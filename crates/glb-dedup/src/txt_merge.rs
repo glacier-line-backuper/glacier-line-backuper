@@ -45,9 +45,9 @@ pub(crate) fn merge_txt(existing: &[MessageRecord], incoming: Vec<MessageRecord>
                 // After the last common message: only skip evident re-recordings.
                 !matches.take_equivalent(existing, &msg)
             } else {
-                // Inside the common range a stored message of the same minute without a
-                // counterpart is most likely this one, formatted differently.
-                trusted && !matches.take_any_in_minute(&msg)
+                // Inside the common range a stored message of the same sender and minute
+                // without a counterpart is most likely this one, formatted differently.
+                trusted && !matches.take_any_in_minute(existing, &msg)
             };
         if !is_new {
             out.duplicate_count += 1;

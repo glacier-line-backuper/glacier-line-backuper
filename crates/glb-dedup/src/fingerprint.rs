@@ -3,7 +3,7 @@
 use crate::uses_synthetic_id;
 use glb_model::{MessageRecord, MessageType, strip_file_size_suffix};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) type Fingerprint = [u8; 32];
 
@@ -69,6 +69,42 @@ pub(crate) struct OccurrenceMatch {
     existing_by_incoming: Vec<Option<usize>>,
     unmatched_by_minute: HashMap<i64, Vec<usize>>,
     matched_existing: Vec<bool>,
+    names: SenderNames,
+}
+
+/// The sender names used on each side, to tell a person recorded under two names from two
+/// different people.
+#[derive(Default)]
+struct SenderNames {
+    existing: HashSet<String>,
+    incoming: HashSet<String>,
+}
+
+impl SenderNames {
+    fn new(existing: &[MessageRecord], incoming: &[MessageRecord]) -> Self {
+        let names = |messages: &[MessageRecord]| {
+            messages
+                .iter()
+                .map(|m| m.sender.display_name.trim().to_string())
+                .collect()
+        };
+        Self {
+            existing: names(existing),
+            incoming: names(incoming),
+        }
+    }
+
+    /// Whether a stored message and an incoming one can be from the same person. Different
+    /// names can be one person (`本人` and the profile name, or a renamed contact), but then
+    /// each side knows that person under its own name only. If both sides use both names, they
+    /// are two people, and one must never stand in for the other.
+    fn may_be_same_sender(&self, stored: &MessageRecord, incoming: &MessageRecord) -> bool {
+        let (stored, incoming) = (
+            stored.sender.display_name.trim(),
+            incoming.sender.display_name.trim(),
+        );
+        stored == incoming || !(self.incoming.contains(stored) && self.existing.contains(incoming))
+    }
 }
 
 impl OccurrenceMatch {
@@ -81,6 +117,7 @@ impl OccurrenceMatch {
     pub(crate) fn new(existing: &[MessageRecord], incoming: &[MessageRecord]) -> Self {
         let mut matched_existing = vec![false; existing.len()];
         let mut existing_by_incoming = vec![None; incoming.len()];
+        let names = SenderNames::new(existing, incoming);
 
         // Pass 1: Authoritative server message IDs (`line_*`).
         let mut auth_ids: HashMap<&str, usize> = HashMap::new();
@@ -130,7 +167,15 @@ impl OccurrenceMatch {
         for (inc_idx, msg) in incoming.iter().enumerate() {
             if existing_by_incoming[inc_idx].is_none() {
                 let key = (minute_key(msg), content_key(msg));
-                if let Some(ex_idx) = by_minute_content.get_mut(&key).and_then(Vec::pop) {
+                let Some(candidates) = by_minute_content.get_mut(&key) else {
+                    continue;
+                };
+                // Earliest first, but never a message of somebody else who said the same.
+                let found = candidates
+                    .iter()
+                    .rposition(|&idx| names.may_be_same_sender(&existing[idx], msg));
+                if let Some(pos) = found {
+                    let ex_idx = candidates.remove(pos);
                     matched_existing[ex_idx] = true;
                     existing_by_incoming[inc_idx] = Some(ex_idx);
                 }
@@ -150,6 +195,7 @@ impl OccurrenceMatch {
             existing_by_incoming,
             unmatched_by_minute,
             matched_existing,
+            names,
         }
     }
 
@@ -161,16 +207,28 @@ impl OccurrenceMatch {
         self.matched_existing[existing_idx]
     }
 
-    /// Consume an unmatched stored message from the same minute, whatever its content.
-    pub(crate) fn take_any_in_minute(&mut self, msg: &MessageRecord) -> bool {
-        self.unmatched_by_minute
-            .get_mut(&minute_key(msg))
-            .is_some_and(|candidates| candidates.pop().is_some())
+    /// Consume an unmatched stored message of the same sender from the same minute, whatever its
+    /// content: the same message recorded differently by another source.
+    pub(crate) fn take_any_in_minute(
+        &mut self,
+        existing: &[MessageRecord],
+        msg: &MessageRecord,
+    ) -> bool {
+        let Some(candidates) = self.unmatched_by_minute.get_mut(&minute_key(msg)) else {
+            return false;
+        };
+        let found = candidates
+            .iter()
+            .rposition(|&idx| self.names.may_be_same_sender(&existing[idx], msg));
+        if let Some(pos) = found {
+            candidates.remove(pos);
+        }
+        found.is_some()
     }
 
     /// Consume an unmatched stored message from the same minute that is evidently the same
-    /// message recorded differently: equal content under another sender name (e.g. a renamed
-    /// contact), or the same kind of non-text message.
+    /// message recorded differently: equal content under another name of the same sender (e.g.
+    /// a renamed contact), or the same kind of non-text message.
     pub(crate) fn take_equivalent(
         &mut self,
         existing: &[MessageRecord],
@@ -181,8 +239,9 @@ impl OccurrenceMatch {
         };
         let found = candidates.iter().position(|&idx| {
             let other = &existing[idx];
-            content_key(other) == content_key(msg)
-                || (msg.msg_type != MessageType::Text && other.msg_type == msg.msg_type)
+            self.names.may_be_same_sender(other, msg)
+                && (content_key(other) == content_key(msg)
+                    || (msg.msg_type != MessageType::Text && other.msg_type == msg.msg_type))
         });
         if let Some(pos) = found {
             candidates.remove(pos);
