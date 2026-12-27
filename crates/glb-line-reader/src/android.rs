@@ -11,6 +11,115 @@ use regex::Regex;
 use std::process::Command;
 use std::sync::LazyLock;
 
+/// The helper, as the device runs it: see `android-helper/`.
+const HELPER: &[u8] = include_bytes!("../android-helper/helper.dex");
+const HELPER_PATH: &str = "/data/local/tmp/glb-helper.dex";
+
+/// The helper while it runs on the device. It describes the screen in a fraction of the two
+/// seconds Android's own `uiautomator dump` takes, which is started anew for every look and
+/// then waits a full second for the screen to stand still.
+struct Helper {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    answers: std::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+}
+
+impl Helper {
+    fn start(adb: &str, serial: Option<&str>) -> Result<Self> {
+        use std::io::{BufRead, Read, Write};
+        let command = || {
+            let mut command = Command::new(adb);
+            if let Some(serial) = serial {
+                command.args(["-s", serial]);
+            }
+            command
+        };
+        // The helper goes to where the shell user may write and Android may run from.
+        let mut put = command()
+            .args(["shell", &format!("cat > {HELPER_PATH}")])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        put.stdin
+            .take()
+            .context("no way to the device")?
+            .write_all(HELPER)?;
+        if !put.wait()?.success() {
+            bail!("the helper could not be put on the device");
+        }
+        let mut child = command()
+            .args([
+                "shell",
+                &format!("CLASSPATH={HELPER_PATH} exec app_process / glb.Helper"),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let stdin = child.stdin.take().context("no way to the helper")?;
+        let out = child.stdout.take().context("no way back from the helper")?;
+        // Answers are waited for with a limit, so that a helper that hangs does not hold up
+        // the run: they are read on a thread of their own.
+        let (send, answers) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = std::io::BufReader::new(out);
+            loop {
+                let mut head = String::new();
+                let answer = match out.read_line(&mut head) {
+                    Ok(0) | Err(_) => Err("the helper on the device ended".to_string()),
+                    Ok(_) => match head.trim().strip_prefix("OK ") {
+                        Some(length) => {
+                            let mut bytes = vec![0; length.trim().parse().unwrap_or(0)];
+                            out.read_exact(&mut bytes)
+                                .map(|()| bytes)
+                                .map_err(|error| error.to_string())
+                        }
+                        None => Err(head.trim().trim_start_matches("ERR ").to_string()),
+                    },
+                };
+                let ended = answer.as_ref().is_err_and(|why| why.contains("ended"));
+                if send.send(answer).is_err() || ended {
+                    break;
+                }
+            }
+        });
+        let mut helper = Self {
+            child,
+            stdin,
+            answers,
+        };
+        helper.answer(std::time::Duration::from_secs(10))?;
+        Ok(helper)
+    }
+
+    fn answer(&mut self, limit: std::time::Duration) -> Result<Vec<u8>> {
+        match self.answers.recv_timeout(limit) {
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(why)) => bail!("{why}"),
+            Err(_) => bail!("the helper on the device did not answer"),
+        }
+    }
+
+    fn ask(&mut self, line: &str, limit: std::time::Duration) -> Result<Vec<u8>> {
+        use std::io::Write;
+        writeln!(self.stdin, "{line}")?;
+        self.stdin.flush()?;
+        self.answer(limit)
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        use std::io::Write;
+        let _ = writeln!(self.stdin, "quit");
+        let _ = self.stdin.flush();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// LINE on one Android device.
 pub struct AndroidLine {
     adb: String,
@@ -20,6 +129,13 @@ pub struct AndroidLine {
     /// The latest reading, as long as nothing was done to the screen since. Asking Android
     /// takes two seconds, so a second look right after the first uses the same answer.
     latest: Option<(std::time::Instant, String)>,
+    /// The helper on the device, once it was started; `Err` once it would not start or
+    /// stopped answering, after which Android's own slower means are used.
+    helper: std::cell::RefCell<Option<Result<Helper, ()>>>,
+    /// How far the device said the rows had moved when the screen was last described.
+    scrolled: std::cell::Cell<Option<f64>>,
+    /// Whether the last move of the list was one the device can tell the length of.
+    dragged: std::cell::Cell<bool>,
 }
 
 impl AndroidLine {
@@ -31,6 +147,9 @@ impl AndroidLine {
             serial,
             frames: Vec::new(),
             latest: None,
+            helper: std::cell::RefCell::new(None),
+            scrolled: std::cell::Cell::new(None),
+            dragged: std::cell::Cell::new(false),
         };
         let state = line
             .adb(&["get-state"])
@@ -172,8 +291,55 @@ impl AndroidLine {
         self.shell("input keyevent 4").map(drop)
     }
 
+    /// Ask the helper on the device, starting it at the first question. `None`: there is no
+    /// helper (any more), and Android's own means have to do.
+    fn helped(&self, line: &str) -> Option<Vec<u8>> {
+        let mut helper = self.helper.borrow_mut();
+        if helper.is_none() {
+            let started = if std::env::var_os("GLB_READER_NO_HELPER").is_some() {
+                Err(anyhow::anyhow!("switched off"))
+            } else {
+                Helper::start(&self.adb, self.serial.as_deref())
+            };
+            if let Err(error) = &started
+                && std::env::var_os("GLB_READER_TRACE").is_some()
+            {
+                eprintln!("android: no helper on the device: {error:#}");
+            }
+            *helper = Some(started.map_err(drop));
+        }
+        let Some(Ok(running)) = helper.as_mut() else {
+            return None;
+        };
+        let answer = running.ask(line, std::time::Duration::from_secs(15));
+        match answer {
+            Ok(bytes) => Some(bytes),
+            Err(error) => {
+                if std::env::var_os("GLB_READER_TRACE").is_some() {
+                    eprintln!("android: the helper gave up ({error:#}); going on without it");
+                }
+                *helper = Some(Err(()));
+                None
+            }
+        }
+    }
+
     /// The layout of the screen as Android describes it.
     pub fn dump(&self) -> Result<String> {
+        // Once nothing has moved for a moment, or after a second and a half at most.
+        if let Some(xml) = self.helped("dump 120 1500") {
+            let xml = String::from_utf8_lossy(&xml).to_string();
+            // Android counts a list as scrolled further the further down it shows: the rows
+            // then moved up the screen.
+            let told = RE_SCROLLED
+                .captures(&xml)
+                .and_then(|found| found[1].parse::<f64>().ok())
+                .map(|down| -down);
+            self.scrolled
+                .set(self.dragged.get().then_some(told).flatten());
+            return Ok(xml);
+        }
+        self.scrolled.set(None);
         // The dump fails while something on screen keeps moving; a second try usually works.
         let mut last = String::new();
         for _ in 0..4 {
@@ -187,6 +353,8 @@ impl AndroidLine {
     }
 }
 
+static RE_SCROLLED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"<hierarchy[^>]*\bscrolled="(-?\d+)""#).unwrap());
 static RE_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<(/?)node\b([^>]*?)(/?)>").unwrap());
 static RE_ATTRIBUTE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"([\w:-]+)="([^"]*)""#).unwrap());
@@ -380,6 +548,15 @@ impl Screen for AndroidLine {
         Ok(root)
     }
 
+    fn scrolled(&self) -> Option<f64> {
+        self.scrolled.get()
+    }
+
+    fn waits_for_rest(&self) -> bool {
+        // The helper on the device does; Android's own means do, too, for a full second.
+        true
+    }
+
     fn rows_in_view(&mut self, list: Frame) -> Result<Vec<Node>> {
         let root = match self.latest.take() {
             Some((at, xml)) if at.elapsed() < std::time::Duration::from_millis(300) => {
@@ -425,6 +602,14 @@ impl Screen for AndroidLine {
         self.latest = None;
         // A finger that rests before it lifts: lifted in motion, it would fling the list on by
         // an unknown amount.
+        if self
+            .helped(&format!("drag {x:.0} {from:.0} {x:.0} {to:.0} 220 160"))
+            .is_some()
+        {
+            self.dragged.set(true);
+            return Ok(true);
+        }
+        self.dragged.set(false);
         let at = |part: f64| format!("{x:.0} {:.0}", from + distance * part);
         let drag = format!(
             "input motionevent DOWN {} && sleep 0.05 && input motionevent MOVE {} && sleep 0.05 \

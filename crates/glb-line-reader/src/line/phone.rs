@@ -78,6 +78,21 @@ pub fn chat_row(row: &Node, today: NaiveDate) -> Option<ChatRow> {
 pub struct Found {
     pub frame: Frame,
     pub item: Item,
+    /// For a message: what of it is to be seen, also where only a part of its row is in
+    /// view and `item` could not be made out in full.
+    pub piece: Option<Piece>,
+}
+
+/// What is to be seen of a message whose row is cut off by the edge of the list: its sender
+/// stands at the top of the row, its time at the bottom.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Piece {
+    pub sender: Sender,
+    /// What the message says, where the text itself is in view.
+    pub said: Option<String>,
+    /// What else the part shows of it: what kind of thing it is, or the words on it.
+    pub text: String,
+    pub time: Option<chrono::NaiveTime>,
 }
 
 /// What stands in for a message without words, named as LINE's own text export names it.
@@ -113,25 +128,9 @@ fn about_the_message(id: &str) -> bool {
         || id.contains("edited")
 }
 
-fn message(node: &Node, screen_width: f64) -> Option<Item> {
-    let all = node.walk();
-    if let Some(text) = value_of(&all, "chat_ui_row_system_msg_text") {
-        return Some(Item::Notice(text.to_string()));
-    }
-    // Every text of the row that belongs to the message itself, top to bottom.
-    let words = || {
-        all.iter()
-            .filter(|n| !n.value.is_empty() && !about_the_message(n.id()))
-            .map(|n| n.value.as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let Some(time) = value_of(&all, "chat_ui_row_timestamp").and_then(parse::parse_clock) else {
-        // Not a message: a line LINE puts between them ("unread messages below").
-        let text = words();
-        return (!text.is_empty()).then_some(Item::Notice(text));
-    };
-    let sender = match value_of(&all, "chat_ui_row_sender") {
+/// Who sent the message of a row, as far as the row shows it.
+fn sender_of(all: &[&Node], screen_width: f64) -> Sender {
+    match value_of(all, "chat_ui_row_sender") {
         Some(name) => Sender::Named(name.to_string()),
         None => {
             // The user's own messages stand on the right, without a picture.
@@ -144,21 +143,75 @@ fn message(node: &Node, screen_width: f64) -> Option<Item> {
                 Sender::Me
             }
         }
-    };
-    let said = value_of(&all, "chat_ui_message_text").map(str::to_string);
-    let text = match (said, kind_of(&all)) {
+    }
+}
+
+/// Every text of the row that belongs to the message itself, top to bottom.
+fn words_of(all: &[&Node]) -> String {
+    all.iter()
+        .filter(|n| !n.value.is_empty() && !about_the_message(n.id()))
+        .map(|n| n.value.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What the message of a row says.
+fn text_of(all: &[&Node]) -> String {
+    let said = value_of(all, "chat_ui_message_text").map(str::to_string);
+    match (said, kind_of(all)) {
         (Some(text), _) => text,
-        (None, Some(kind)) => match words() {
+        (None, Some(kind)) => match words_of(all) {
             // A file is named by LINE's export as well.
             name if kind == "[檔案]" && !name.is_empty() => format!("{kind} {name}"),
             _ => kind.to_string(),
         },
-        (None, None) => match words() {
+        (None, None) => match words_of(all) {
             text if text.is_empty() => parse::MEDIA_PLACEHOLDER.to_string(),
             text => text,
         },
+    }
+}
+
+fn message(node: &Node, screen_width: f64) -> Option<(Item, Option<Piece>)> {
+    let all = node.walk();
+    if let Some(text) = value_of(&all, "chat_ui_row_system_msg_text") {
+        return Some((Item::Notice(text.to_string()), None));
+    }
+    let time = value_of(&all, "chat_ui_row_timestamp").and_then(parse::parse_clock);
+    let sender = sender_of(&all, screen_width);
+    // A row with the picture of its sender or a bubble is a message, whether its time is in
+    // view or not.
+    let of_a_message = all.iter().any(|n| {
+        matches!(
+            n.id(),
+            "chat_ui_row_message_layout" | "chat_ui_row_thumbnail" | "chat_ui_row_timestamp"
+        )
+    });
+    let piece = of_a_message.then(|| Piece {
+        sender: sender.clone(),
+        said: value_of(&all, "chat_ui_message_text").map(str::to_string),
+        text: text_of(&all),
+        time,
+    });
+    let Some(time) = time else {
+        // Not a message: a line LINE puts between them ("unread messages below"). Or one
+        // whose time is out of view, which `piece` tells of.
+        let text = words_of(&all);
+        return (!text.is_empty() || piece.is_some()).then_some((Item::Notice(text), piece));
     };
-    Some(Item::Message { sender, text, time })
+    Some((
+        Item::Message {
+            sender,
+            text: text_of(&all),
+            time,
+        },
+        piece,
+    ))
+}
+
+/// Whether this is a row of the phone's message list, whatever is in view of it.
+pub fn is_row(row: &Node) -> bool {
+    row.walk().iter().any(|n| n.id().starts_with("chat_ui_"))
 }
 
 /// Take one row of the message list apart. A row may hold a day divider and a message.
@@ -176,14 +229,16 @@ pub fn entries(row: &Node, today: NaiveDate, screen_width: f64) -> Vec<Found> {
                     found.push(Found {
                         frame: node.frame,
                         item,
+                        piece: None,
                     });
                 }
             }
             "chat_ui_row_swipeable_framelayout" => {
-                if let Some(item) = message(node, screen_width) {
+                if let Some((item, piece)) = message(node, screen_width) {
                     found.push(Found {
                         frame: node.frame,
                         item,
+                        piece,
                     });
                 }
             }

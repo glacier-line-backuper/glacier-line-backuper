@@ -138,6 +138,19 @@ pub trait Screen {
         Ok(None)
     }
 
+    /// How far the rows of the list had moved down the screen, by the last [`Screen::scroll`],
+    /// when the screen was last looked at: where the device tells, which is more exact than
+    /// what can be worked out from the rows.
+    fn scrolled(&self) -> Option<f64> {
+        None
+    }
+
+    /// Whether a look at the screen waits by itself until nothing on it moves any more, so
+    /// that nobody has to wait before looking.
+    fn waits_for_rest(&self) -> bool {
+        false
+    }
+
     /// Whether [`Screen::photo_of_row`] can do anything here.
     fn shows_photos(&self) -> bool {
         false
