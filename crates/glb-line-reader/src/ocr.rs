@@ -990,7 +990,9 @@ impl HybridPhone {
     /// `covers` is what lies over the elements on the screen: under it the picture shows the
     /// cover, not the element, so such an element keeps the words the app told.
     fn see(&mut self, roots: &mut [Node], covers: &[Frame]) -> Result<()> {
+        let began = std::time::Instant::now();
         let png = self.phone.screenshot()?;
+        let pictured = began.elapsed();
         let hidden = |frame: &Frame| covers.iter().any(|c| crate::android::overlap(c, frame));
         let mut kept = Vec::new();
         {
@@ -1017,6 +1019,14 @@ impl HybridPhone {
                             .count(&node.value, &seen);
                     }
                     node.value = seen;
+                }
+                if std::env::var_os("GLB_READER_TRACE").is_some() {
+                    eprintln!(
+                        "seen: picture {} ms, {} texts read in {} ms",
+                        pictured.as_millis(),
+                        frames.len(),
+                        (began.elapsed() - pictured).as_millis()
+                    );
                 }
                 return Ok(());
             }
@@ -1084,15 +1094,22 @@ impl Screen for HybridPhone {
     }
 
     fn read(&mut self) -> Result<Node> {
-        let mut root = self.phone.read()?;
-        self.see(std::slice::from_mut(&mut root), &[])?;
-        Ok(root)
+        // What the reader finds its way by (the title of a chat, the buttons) stays as the
+        // app tells it: the screen shortens a long title, and a chat taken for another is
+        // worse than a misread word. Only what is kept, the messages, comes from the picture.
+        self.phone.read()
     }
 
     fn rows_in_view(&mut self, list: Frame) -> Result<Vec<Node>> {
         let mut rows = self.phone.rows_in_view(list)?;
-        let covers = self.phone.covers().to_vec();
-        self.see(&mut rows, &covers)?;
+        // The rows of the list of chats are found by, not kept: they stay as told, too.
+        let messages = rows
+            .iter()
+            .any(|row| row.walk().iter().any(|n| n.id().starts_with("chat_ui_")));
+        if messages {
+            let covers = self.phone.covers().to_vec();
+            self.see(&mut rows, &covers)?;
+        }
         Ok(rows)
     }
 
