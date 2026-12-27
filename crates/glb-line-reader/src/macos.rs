@@ -197,6 +197,8 @@ fn role_of(native: &str) -> Role {
 
 /// How far apart the points are at which a list is asked for its rows; less than a row is high.
 const ROW_PROBE_STEP: f64 = 12.0;
+/// How far across the list a row is asked for, as parts of its width.
+const PROBE_ACROSS: [f64; 3] = [0.4, 0.85, 0.12];
 
 /// Deeper than LINE's screens go; a guard against a tree that points back into itself.
 const MAX_DEPTH: usize = 40;
@@ -408,30 +410,69 @@ impl MacLine {
         rows
     }
 
-    /// The rows in view, found by asking the list for its rows. Newer versions of LINE answer
-    /// a point over a message with the pane around the list, not with the row; the list itself
-    /// still tells its rows, with where each is.
-    fn rows_by_asking(&mut self, list: Frame) -> Vec<Node> {
+    /// The rows in view, found by asking the list itself what is at a point, down the list.
+    ///
+    /// Newer versions of LINE answer a point over a message with the pane around the list
+    /// when the app is asked; the list still answers with what the row holds. The list is
+    /// never asked for its rows, nor a row for what is around it: LINE keeps what it told of
+    /// a row, and once the list has moved, a row that was asked that way answers nothing any
+    /// more, at a point or otherwise, until LINE is started again.
+    fn rows_at_points(&mut self, list: Frame) -> Vec<Node> {
         let near = |frame: &Frame| (frame.x - list.x).abs() + (frame.y - list.y).abs();
-        let rows = self
+        let Some(from) = self
             .lists
             .iter()
             .min_by(|a, b| near(&a.0).total_cmp(&near(&b.0)))
-            .and_then(|(_, element)| attribute(element.0, "AXRows"))
-            .map(|array| elements(&array))
-            .unwrap_or_default();
+            // SAFETY: the element is live; retaining gives a reference this function owns.
+            .and_then(|(_, element)| Cf::new(unsafe { CFRetain(element.0) }))
+        else {
+            return Vec::new();
+        };
         let trace = std::env::var_os("GLB_READER_TRACE").is_some();
-        if trace {
-            eprintln!("  the list tells {} rows", rows.len());
+        let mut rows: Vec<Node> = Vec::new();
+        let mut silent = 0;
+        let mut y = list.y + 3.0;
+        while y < list.bottom() - 1.0 {
+            let mut next = y + ROW_PROBE_STEP;
+            for across in PROBE_ACROSS {
+                let x = (list.x + list.width * across) as f32;
+                let mut raw: CfRef = std::ptr::null();
+                // SAFETY: `from` is live; on success `raw` is an element the caller owns.
+                let err =
+                    unsafe { AXUIElementCopyElementAtPosition(from.0, x, y as f32, &mut raw) };
+                let Some(element) = (err == 0).then(|| Cf::new(raw)).flatten() else {
+                    continue;
+                };
+                let top = pair_attribute(element.0, "AXPosition", AX_VALUE_POINT).b;
+                let high = pair_attribute(element.0, "AXSize", AX_VALUE_SIZE).b;
+                let native = text_attribute(element.0, "AXRole");
+                if native.is_empty() {
+                    silent += 1;
+                }
+                let is_row = matches!(role_of(&native), Role::Row | Role::Button | Role::Text)
+                    && high > 1.0
+                    && top <= y
+                    && y < top + high;
+                if is_row {
+                    let is_new = rows
+                        .last()
+                        .is_none_or(|last| (last.frame.y - top).abs() > 0.5);
+                    if is_new {
+                        rows.push(self.node(element, MAX_DEPTH - 2));
+                    }
+                    next = top + high + 2.0;
+                    break;
+                }
+            }
+            y = next;
         }
-        rows.into_iter()
-            .filter(|row| {
-                let top = pair_attribute(row.0, "AXPosition", AX_VALUE_POINT).b;
-                let high = pair_attribute(row.0, "AXSize", AX_VALUE_SIZE).b;
-                high > 1.0 && top + high > list.y && top < list.bottom()
-            })
-            .map(|row| self.node(row, MAX_DEPTH - 2))
-            .collect()
+        if trace {
+            eprintln!(
+                "  points told {} rows; {silent} answers were of rows gone",
+                rows.len()
+            );
+        }
+        rows
     }
 
     fn element(&self, handle: usize) -> Result<CfRef> {
@@ -460,7 +501,8 @@ impl MacLine {
     }
 
     /// The rows of the list nearest to `list` as the list itself hands them out: for each its
-    /// top, its height and, if asked for, whether it holds text. For diagnosis.
+    /// top, its height and, if asked for, whether it holds text. For diagnosis only: rows asked
+    /// this way stop answering once the list has moved, until LINE is started again.
     pub fn raw_rows(
         &self,
         list: Frame,
@@ -881,8 +923,9 @@ impl Screen for MacLine {
 
     fn scroll(&mut self, list: Frame, pixels: f64) -> Result<bool> {
         // LINE's lists offer no scrolling of their own to the accessibility interface, and keys
-        // would move the selection. So the wheel is turned for them, in an event that names
-        // LINE's window and goes straight to LINE: the pointer stays where it is.
+        // would move the selection. So the wheel is turned for them, in an event that tells
+        // where the middle of the list is: the pointer stays where it is. An event sent
+        // straight to LINE's process moves nothing.
         let Some(window) = window_number(self.pid) else {
             return Ok(false);
         };
@@ -920,6 +963,8 @@ impl Screen for MacLine {
                 if mode.contains("warp") {
                     CGWarpMouseCursorPosition(middle);
                     std::thread::sleep(std::time::Duration::from_millis(150));
+                } else if !mode.contains("pointer") {
+                    CGEventSetLocation(event.0, middle);
                 }
                 CGEventPost(if mode.contains("hid") { 0 } else { SESSION_TAP }, event.0);
             }
@@ -931,7 +976,7 @@ impl Screen for MacLine {
         self.handles.clear();
         let mut rows = self.rows_by_probing(list);
         if rows.is_empty() {
-            rows = self.rows_by_asking(list);
+            rows = self.rows_at_points(list);
         }
         if let Some(pieces) = &mut self.pieces
             && let Err(error) = pieces.keep(&rows, list, || shot_of(list))
