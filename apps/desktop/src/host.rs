@@ -114,6 +114,18 @@ impl HostControls for DesktopHostControls {
         Ok(installed)
     }
 
+    fn restart_app(&self) -> Result<bool> {
+        let app = self.app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+            if let Some(accounts) = crate::ACCOUNTS.get() {
+                accounts.shutdown_all().await;
+            }
+            app.restart();
+        });
+        Ok(true)
+    }
+
     fn set_persisted_backup_dir(&self, path: &Path) -> Result<()> {
         let settings = AppSettings {
             backup_dir: Some(path.display().to_string()),

@@ -200,6 +200,51 @@ pub(crate) async fn install_update(
     Ok(Json(InstallUpdateResponse { installed }))
 }
 
+/// Close the program and start it again: for when it no longer does what it should.
+pub(crate) async fn restart(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let by_host = state
+        .with_host(|host| host.restart_app())
+        .await
+        .map_err(ApiError::into_bad_request)?
+        .unwrap_or(false);
+    if !by_host {
+        let program = std::env::current_exe()
+            .context("This program cannot tell where it is")
+            .map_err(|error| ApiError::from(error).into_bad_request())?;
+        let accounts = state.accounts.clone();
+        tokio::spawn(async move {
+            // Time for the answer to reach the page.
+            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+            accounts.shutdown_all().await;
+            let error = start_again(&program);
+            tracing::error!("The program could not be started again: {error:#}");
+        });
+    }
+    Ok(Json(serde_json::json!({ "restarting": true })))
+}
+
+/// Start this program again with what it was started with. Returns only if that did not work.
+fn start_again(program: &Path) -> anyhow::Error {
+    let mut command = std::process::Command::new(program);
+    command.args(std::env::args_os().skip(1));
+    #[cfg(unix)]
+    {
+        // In place: the same process, so that whatever started it (a container, a service)
+        // sees it live on.
+        use std::os::unix::process::CommandExt;
+        anyhow::Error::from(command.exec())
+    }
+    #[cfg(not(unix))]
+    {
+        match command.spawn() {
+            Ok(_) => std::process::exit(0),
+            Err(error) => anyhow::Error::from(error),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub(crate) struct SetBackupDirRequest {
     backup_dir: String,

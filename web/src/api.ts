@@ -785,6 +785,10 @@ export const api = {
     apiFetch<AppUpdateCheckResult>('/api/system/update-check', {
       method: 'POST',
     }),
+  restartBackup: () =>
+    apiFetch<unknown>('/api/line-app/restart', { method: 'POST' }),
+  restartApp: () =>
+    apiFetch<{ restarting: boolean }>('/api/system/restart', { method: 'POST' }),
   installAppUpdate: () =>
     apiFetch<{ installed: boolean }>('/api/system/update-install', {
       method: 'POST',

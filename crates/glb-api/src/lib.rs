@@ -62,6 +62,11 @@ pub trait HostControls: Send + Sync {
     fn install_app_update(&self) -> Result<bool> {
         Ok(false)
     }
+    /// Close the program and start it again. Whether the host does that itself: where it does
+    /// not, the program starts itself again in place.
+    fn restart_app(&self) -> Result<bool> {
+        Ok(false)
+    }
     fn set_persisted_backup_dir(&self, path: &Path) -> Result<()>;
     fn recent_logs(&self) -> Vec<String>;
     fn open_external_url(&self, url: &str) -> Result<()> {
@@ -291,6 +296,7 @@ fn protected_routes(state: &AppState) -> Router<AppState> {
         .route("/system/open-url", post(system::open_url))
         .route("/system/update-check", post(system::check_update))
         .route("/system/update-install", post(system::install_update))
+        .route("/system/restart", post(system::restart))
         .route("/system/backup-dir", post(system::set_backup_dir))
         .route(
             "/system/autostart",
@@ -345,6 +351,7 @@ fn protected_routes(state: &AppState) -> Router<AppState> {
         .route("/line-app/pause", post(handlers::line_app::pause))
         .route("/line-app/resume", post(handlers::line_app::resume))
         .route("/line-app/stop", post(handlers::line_app::stop))
+        .route("/line-app/restart", post(handlers::line_app::restart))
         .route("/notify/test", post(handlers::notify::test))
         .route("/collector/status", get(collector::status))
         .route("/collector/login", post(collector::login))

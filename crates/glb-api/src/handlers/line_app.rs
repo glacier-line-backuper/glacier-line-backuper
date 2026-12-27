@@ -68,6 +68,11 @@ pub(crate) struct LineApp {
     commands: Mutex<Option<tokio::sync::mpsc::UnboundedSender<&'static str>>>,
     /// The user asked the run to stop: the devices still to come are left out too.
     stopped: std::sync::atomic::AtomicBool,
+    /// The user asked for the run to be begun anew: the reader is ended where it stands, and a
+    /// new run follows it.
+    again: std::sync::atomic::AtomicBool,
+    /// Wakes the run when `again` was set.
+    wake: tokio::sync::Notify,
 }
 
 impl LineApp {
@@ -598,7 +603,20 @@ async fn run_device(
         let mut lines = BufReader::new(stdout).lines();
         // The chat taken in last, by its title, with the name the backup knows it by.
         let mut latest: Option<(String, String)> = None;
-        while let Some(line) = lines.next_line().await? {
+        loop {
+            let line = tokio::select! {
+                line = lines.next_line() => line?,
+                () = line_app.wake.notified() => {
+                    // A wake left over from a run that ended by itself is not for this one.
+                    if !line_app.again.load(std::sync::atomic::Ordering::SeqCst) {
+                        continue;
+                    }
+                    // A reader that hangs hears nothing it is told: it is ended.
+                    let _ = child.kill().await;
+                    bail!("The backup was begun anew");
+                }
+            };
+            let Some(line) = line else { break };
             let Ok(event) = serde_json::from_str::<Event>(&line) else {
                 continue;
             };
@@ -705,6 +723,13 @@ fn start(state: &AppState, limits: Limits) -> bool {
                 run.error = Some(format!("{error:#}"));
             }
         }
+        drop(status);
+        if line_app
+            .again
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            start(&state, limits);
+        }
     });
     true
 }
@@ -807,6 +832,37 @@ pub(crate) async fn pause(State(state): State<AppState>) -> Json<Status> {
 pub(crate) async fn resume(State(state): State<AppState>) -> Json<Status> {
     state.line_app.tell("resume");
     Json(state.line_app.snapshot())
+}
+
+/// Begin the backup anew: a run in progress is ended where it stands, also one that hangs, and
+/// a new one is started. What was read stays.
+pub(crate) async fn restart(State(state): State<AppState>) -> Result<Json<Status>, ApiError> {
+    if reader_path().is_none() {
+        return Err(ApiError::from(anyhow::anyhow!(
+            "The reader for the LINE app (glb-line-reader) is not installed next to this program"
+        ))
+        .into_bad_request());
+    }
+    let (running, last_success) = {
+        let status = state.line_app.lock();
+        (status.running, status.last_success)
+    };
+    if running {
+        state
+            .line_app
+            .again
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        state.line_app.wake.notify_one();
+    } else {
+        start(
+            &state,
+            Limits {
+                days: days_since(last_success, Local::now().fixed_offset()),
+                max_chats: None,
+            },
+        );
+    }
+    Ok(Json(state.line_app.snapshot()))
 }
 
 /// End the run after the chat it is reading; what was read stays.
