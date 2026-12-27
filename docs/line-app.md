@@ -127,7 +127,7 @@ adb -s 127.0.0.1:5556 install-multiple base.apk split_config.arm64_v8a.apk split
 
 ### 收集畫面與文字的配對（開發用）
 
-在 Windows 上設定環境變數 `GLB_READER_PIECES=資料夾` 再用 `--method screen` 讀取時，讀取程式會把聊天裡每一列的畫面存成一張圖（`rows/`），並在 `rows.jsonl` 記下 LINE 告知的那一列文字。這是拿來訓練與評估文字辨識模型的材料，內容就是你的聊天，只寫進你指定的資料夾，不會傳到別處；平常備份不需要它。
+在 Windows 或 macOS 上設定環境變數 `GLB_READER_PIECES=資料夾` 再用 `--method screen` 讀取時，讀取程式會把聊天裡每一列的畫面存成一張圖（`rows/`），並在 `rows.jsonl` 記下 LINE 告知的那一列文字。macOS 上用系統的畫面擷取，需要「螢幕錄製」權限，而且 LINE 會在最前面。這是拿來訓練與評估文字辨識模型的材料，內容就是你的聊天，只寫進你指定的資料夾，不會傳到別處；平常備份不需要它。
 
 ### 用 PP-OCR 辨識（實驗，不需要顯示卡）
 

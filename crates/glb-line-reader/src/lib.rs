@@ -11,6 +11,8 @@ pub mod files;
 pub mod known;
 pub mod line;
 pub mod ocr;
+#[cfg(any(windows, target_os = "macos"))]
+mod pieces;
 pub mod ui;
 pub mod vlm;
 

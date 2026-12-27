@@ -211,6 +211,8 @@ pub struct MacLine {
     lists: Vec<(Frame, Cf)>,
     /// The app that was in front before LINE was brought forward, to put it back.
     was_in_front: Option<Cf>,
+    /// Where pictures of the rows are kept with what LINE tells of them, if asked for.
+    pieces: Option<crate::pieces::Pieces>,
 }
 
 fn set_flag(element: CfRef, name: &str, on: bool) -> bool {
@@ -277,6 +279,7 @@ impl MacLine {
             handles: Vec::new(),
             lists: Vec::new(),
             was_in_front: None,
+            pieces: crate::pieces::Pieces::from_env(),
         })
     }
 
@@ -403,6 +406,32 @@ impl MacLine {
             };
         }
         rows
+    }
+
+    /// The rows in view, found by asking the list for its rows. Newer versions of LINE answer
+    /// a point over a message with the pane around the list, not with the row; the list itself
+    /// still tells its rows, with where each is.
+    fn rows_by_asking(&mut self, list: Frame) -> Vec<Node> {
+        let near = |frame: &Frame| (frame.x - list.x).abs() + (frame.y - list.y).abs();
+        let rows = self
+            .lists
+            .iter()
+            .min_by(|a, b| near(&a.0).total_cmp(&near(&b.0)))
+            .and_then(|(_, element)| attribute(element.0, "AXRows"))
+            .map(|array| elements(&array))
+            .unwrap_or_default();
+        let trace = std::env::var_os("GLB_READER_TRACE").is_some();
+        if trace {
+            eprintln!("  the list tells {} rows", rows.len());
+        }
+        rows.into_iter()
+            .filter(|row| {
+                let top = pair_attribute(row.0, "AXPosition", AX_VALUE_POINT).b;
+                let high = pair_attribute(row.0, "AXSize", AX_VALUE_SIZE).b;
+                high > 1.0 && top + high > list.y && top < list.bottom()
+            })
+            .map(|row| self.node(row, MAX_DEPTH - 2))
+            .collect()
     }
 
     fn element(&self, handle: usize) -> Result<CfRef> {
@@ -900,7 +929,22 @@ impl Screen for MacLine {
 
     fn rows_in_view(&mut self, list: Frame) -> Result<Vec<Node>> {
         self.handles.clear();
-        Ok(self.rows_by_probing(list))
+        let mut rows = self.rows_by_probing(list);
+        if rows.is_empty() {
+            rows = self.rows_by_asking(list);
+        }
+        if let Some(pieces) = &mut self.pieces
+            && let Err(error) = pieces.keep(&rows, list, || shot_of(list))
+        {
+            eprintln!("pieces: {error:#}");
+        }
+        Ok(rows)
+    }
+
+    fn reading_chat(&mut self, title: &str) {
+        if let Some(pieces) = &mut self.pieces {
+            pieces.reading(title);
+        }
     }
 
     fn begin(&mut self) -> Result<()> {
@@ -971,4 +1015,54 @@ fn save_panel_pids() -> Vec<i32> {
         .lines()
         .filter_map(|line| line.trim().parse().ok())
         .collect()
+}
+
+/// A picture of this part of the screen, taken by the system's own tool. LINE is in front
+/// while it is read, so the part shows LINE.
+fn shot_of(part: Frame) -> Result<crate::pieces::Shot> {
+    let file = std::env::temp_dir().join(format!("glb-rows-{}.png", std::process::id()));
+    let done = std::process::Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-t", "png", "-R"])
+        .arg(format!(
+            "{},{},{},{}",
+            part.x.round(),
+            part.y.round(),
+            part.width.round(),
+            part.height.round()
+        ))
+        .arg(&file)
+        .status()
+        .context("the system's tool for pictures of the screen did not start")?;
+    let bytes = std::fs::read(&file);
+    let _ = std::fs::remove_file(&file);
+    if !done.success() {
+        bail!("no picture of the screen could be taken (is recording the screen allowed?)");
+    }
+    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes?)).read_info()?;
+    let size = reader
+        .output_buffer_size()
+        .context("a picture of the screen too large to hold")?;
+    let mut points = vec![0; size];
+    let info = reader.next_frame(&mut points)?;
+    let (width, height) = (info.width as usize, info.height as usize);
+    let each = match info.color_type {
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        other => bail!("a picture of the screen in colours not known here: {other:?}"),
+    };
+    if info.bit_depth != png::BitDepth::Eight {
+        bail!("a picture of the screen with a depth not known here");
+    }
+    let rgb = points[..width * height * each]
+        .chunks_exact(each)
+        .flat_map(|point| [point[0], point[1], point[2]])
+        .collect();
+    Ok(crate::pieces::Shot {
+        rgb,
+        width,
+        height,
+        left: part.x.round(),
+        top: part.y.round(),
+        scale: width as f64 / part.width.round().max(1.0),
+    })
 }
