@@ -139,11 +139,12 @@ impl<'a> Window<'a> {
             .collect();
         lists.sort_by(|a, b| a.frame.x.total_cmp(&b.frame.x));
         let chat_list = lists.first().copied();
-        let message_list = if lists.len() > 1 {
-            lists.last().copied()
-        } else {
-            None
-        };
+        // Right of the chat list a chat may have more lists than its messages (the strip with
+        // an announcement at its top is one): the messages are the highest of them.
+        let message_list = lists[lists.len().min(1)..]
+            .iter()
+            .copied()
+            .max_by(|a, b| a.frame.height.total_cmp(&b.frame.height));
         let title = message_list.and_then(|messages| {
             all.iter()
                 .filter(|n| {
@@ -1377,7 +1378,7 @@ impl<'a> Reader<'a> {
                                 .unwrap_or_default(),
                             kind: "image",
                             name: None,
-                            preview: true,
+                            preview: !self.screen.keeps_photos_whole(),
                         });
                     }
                     Ok(None) => {}
@@ -1415,6 +1416,235 @@ impl<'a> Reader<'a> {
         }))
     }
 
+    /// The photos of the chat on screen, which LINE has just saved as text into `file`, each
+    /// saved by the app as the file it is: from the newest back through the chat, as many as
+    /// one run takes. The photo rows met on the way are the photos of the saved chat in the
+    /// same order, counted from the end; each must be of the minute the saved chat tells, and
+    /// the walk ends where one is not (several photos sent as one, a row not told) rather
+    /// than guess which photo is which.
+    fn photos_back(
+        &mut self,
+        title: &str,
+        file: &std::path::Path,
+        list: Frame,
+        number: usize,
+    ) -> Result<Option<Transcript>> {
+        let trace = std::env::var_os("GLB_READER_TRACE").is_some();
+        let saved = saved_files(&String::from_utf8_lossy(&std::fs::read(file)?));
+        // The photos of the saved chat, the newest first.
+        let images: Vec<(NaiveDate, String)> = saved
+            .into_iter()
+            .rev()
+            .filter(|message| message.2 == "image")
+            .map(|message| (message.0, message.1))
+            .collect();
+        if images.is_empty() {
+            return Ok(None);
+        }
+        let most = std::env::var("GLB_READER_PHOTOS")
+            .ok()
+            .and_then(|most| most.trim().parse().ok())
+            .unwrap_or(PHOTOS_PER_CHAT);
+        let folder = self.options.folder.clone();
+        let step = (list.height * 0.5).round();
+        // The newest first, as they are met.
+        let mut lines: Vec<Line> = Vec::new();
+        let mut taken = 0;
+        let mut last: Vec<Glimpse> = Vec::new();
+        let mut moved_by = None;
+        let mut nothing_new = 0;
+        let began = Instant::now();
+        // The panel LINE saved the chat through may have left another window in front, and
+        // the list stands where it was left the last time the chat was open: the walk begins
+        // at the newest message.
+        self.screen.begin()?;
+        let look = |reader: &mut Self| -> Result<Vec<Glimpse>> {
+            Ok(reader
+                .screen
+                .rows_in_view(list)?
+                .iter()
+                .map(Glimpse::of)
+                .collect())
+        };
+        // For a few seconds after the panel has gone LINE takes no wheel and no click: wait
+        // until the list answers the wheel (a chat that fits into the list never does).
+        let at_first = look(self)?;
+        for _ in 0..16 {
+            self.screen.scroll(list, 120.0)?;
+            self.settle();
+            if look(self)? != at_first {
+                break;
+            }
+        }
+        let mut before: Option<Vec<Glimpse>> = None;
+        let mut still = 0;
+        for _ in 0..60 {
+            let now = look(self)?;
+            still = if before.as_ref() == Some(&now) {
+                still + 1
+            } else {
+                0
+            };
+            if still >= 2 {
+                break;
+            }
+            before = Some(now);
+            self.screen.scroll(list, -list.height * 3.0)?;
+            self.settle();
+        }
+        let mut tried_again = false;
+        'walk: loop {
+            let rows = self.screen.rows_in_view(list)?;
+            // Only a row with enough of it inside the list can be clicked: one that is coming
+            // in at the top waits for the next look. Every other row counts, in view as a
+            // whole or not, since it is by its rows that a look is joined to the one before.
+            let can_be_clicked = |row: &Node| {
+                let inside = row.frame.bottom().min(list.bottom()) - row.frame.y.max(list.y);
+                inside >= row.frame.height.min(160.0)
+            };
+            let first = rows.iter().position(can_be_clicked).unwrap_or(rows.len());
+            let seen: Vec<&Node> = rows[first..].iter().collect();
+            let now: Vec<Glimpse> = seen.iter().map(|row| Glimpse::of(row)).collect();
+            if trace {
+                let places: Vec<String> = now
+                    .iter()
+                    .map(|row| format!("{:.0}+{:.0}", row.top, row.height))
+                    .collect();
+                eprintln!("photos: rows at {}", places.join(" "));
+            }
+            let fresh = if last.is_empty() {
+                now.len()
+            } else {
+                match known_rows(&last, &now, moved_by) {
+                    Some((known, moved)) => {
+                        if known < now.len() && moved > 1.0 {
+                            moved_by = Some(moved);
+                        }
+                        now.len() - known
+                    }
+                    // LINE may be putting older messages in, which moves everything: one
+                    // more look once it has come to rest.
+                    None if !tried_again => {
+                        tried_again = true;
+                        sleep(SETTLE * 3);
+                        continue 'walk;
+                    }
+                    None => {
+                        if trace {
+                            eprintln!("photos: this look could not be joined to the last one");
+                        }
+                        break 'walk;
+                    }
+                }
+            };
+            if trace {
+                eprintln!("photos: a look of {} rows, {fresh} of them new", now.len());
+            }
+            tried_again = false;
+            nothing_new = if fresh == 0 { nothing_new + 1 } else { 0 };
+            // LINE takes its time to fetch older messages: a few tries before the beginning
+            // of the chat is believed.
+            if nothing_new >= 4 {
+                break;
+            }
+            for row in seen[..fresh].iter().rev() {
+                let parse::Item::Message { sender, text, time } = parse::parse_row(row.text(), &[])
+                else {
+                    continue;
+                };
+                if stands_for(&text) != Some("image") {
+                    continue;
+                }
+                let Some((day, minute)) = images.get(lines.len()) else {
+                    break 'walk;
+                };
+                if *minute != time.format("%H:%M").to_string() {
+                    if trace {
+                        eprintln!(
+                            "photos: a photo on screen is not the next one of the saved chat"
+                        );
+                    }
+                    break 'walk;
+                }
+                if self.options.since.is_some_and(|since| *day < since) || self.control.stopping() {
+                    break 'walk;
+                }
+                // Not in the middle of a minute: the backup lays photos against messages by
+                // how many a minute has.
+                let same_minute = lines
+                    .last()
+                    .is_some_and(|line| line.date == *day && line.time == *minute);
+                if taken >= most && !same_minute {
+                    break 'walk;
+                }
+                let name = format!("media-{number:04}-{:03}", lines.len());
+                let mut media = None;
+                match self.screen.photo_of_row(
+                    row.handle,
+                    sender == parse::Sender::Me,
+                    &folder,
+                    &name,
+                ) {
+                    Ok(Some(file)) => {
+                        taken += 1;
+                        media = Some(Media {
+                            file: file
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default(),
+                            kind: "image",
+                            name: None,
+                            preview: false,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        if trace {
+                            eprintln!("photo: {error:#}");
+                        }
+                    }
+                }
+                lines.push(Line {
+                    date: *day,
+                    time: minute.clone(),
+                    sender: Some(String::new()),
+                    text: "[照片]".to_string(),
+                    id: None,
+                    at: None,
+                    media,
+                });
+            }
+            last = now;
+            let out_of_time = self
+                .options
+                .per_chat
+                .is_some_and(|limit| began.elapsed() > limit);
+            if out_of_time || !self.screen.scroll(list, step)? {
+                break;
+            }
+            self.settle();
+            if nothing_new > 0 {
+                sleep(SETTLE * 2);
+            }
+        }
+        if trace {
+            eprintln!("photos: {taken} saved of {} met", lines.len());
+        }
+        if taken == 0 {
+            return Ok(None);
+        }
+        lines.reverse();
+        Ok(Some(Transcript {
+            format: FORMAT,
+            source: self.source.to_string(),
+            title: title.to_string(),
+            own_name: None,
+            reached_start: false,
+            gaps: 0,
+            lines,
+        }))
+    }
+
     /// Open one chat and read it from the newest message back.
     fn read_chat(&mut self, row: &ChatRow, number: usize) -> Result<Chat> {
         self.screen.press(row.handle)?;
@@ -1427,7 +1657,15 @@ impl<'a> Reader<'a> {
                 .save_chat(&folder, &format!("chat-{number:04}"))?
             {
                 let pictures = if self.options.photos && self.screen.shows_photos() {
-                    match self.pictures(&title, &file, list, number) {
+                    // Where the app saves a photo as the file it is, the photos are worth going
+                    // back through the chat for; a picture of the app's window is only taken of
+                    // the latest ones.
+                    let pictures = if self.screen.keeps_photos_whole() {
+                        self.photos_back(&title, &file, list, number)
+                    } else {
+                        self.pictures(&title, &file, list, number)
+                    };
+                    match pictures {
                         Ok(pictures) => pictures,
                         Err(error) => {
                             if std::env::var_os("GLB_READER_TRACE").is_some() {
@@ -1949,6 +2187,196 @@ mod tests {
             row("A, b, 2026年12月26日").last_date(),
             NaiveDate::from_ymd_opt(2026, 12, 26)
         );
+    }
+}
+
+/// What of a row tells it from others when the list is looked at again after it has moved.
+#[derive(Debug, Clone, PartialEq)]
+struct Glimpse {
+    text: String,
+    top: f64,
+    height: f64,
+}
+
+impl Glimpse {
+    fn of(row: &Node) -> Self {
+        Self {
+            text: row.text().to_string(),
+            top: row.frame.y,
+            height: row.frame.height,
+        }
+    }
+}
+
+/// How many of the lowest rows of a look were in the look before, after the list was moved
+/// towards older messages, and how far down they went. Rows that say the same in both looks
+/// each tell how far their lower edge may have gone, and an amount holds where the rows of
+/// the last look that should still be in view are found again by it; a row may have grown
+/// or shrunk meanwhile (a picture in it arrived), which moves its upper edge only. Where rows repeat (photos of one minute) several amounts fit as well: the one
+/// nearest to `usual`, how far the list went before, else the smallest. `None` where the two
+/// looks have no row in common.
+fn known_rows(last: &[Glimpse], now: &[Glimpse], usual: Option<f64>) -> Option<(usize, f64)> {
+    let low = |row: &Glimpse| row.top + row.height;
+    let mut votes: Vec<(f64, usize)> = Vec::new();
+    for before in last {
+        for after in now.iter().filter(|after| after.text == before.text) {
+            let moved = low(after) - low(before);
+            if moved < -2.0 {
+                continue;
+            }
+            match votes.iter_mut().find(|vote| (vote.0 - moved).abs() < 2.0) {
+                Some(vote) => vote.1 += 1,
+                None => votes.push((moved, 1)),
+            }
+        }
+    }
+    // An amount fits where the rows of the last look that should still be in view are there,
+    // all but a few of them (a row may have been taken back or changed meanwhile).
+    let fits = |moved: f64| {
+        let (first, end) = match (now.first(), now.last()) {
+            (Some(first), Some(end)) => (low(first), low(end)),
+            _ => return false,
+        };
+        let due: Vec<&Glimpse> = last
+            .iter()
+            .filter(|row| low(row) + moved > first - 1.0 && low(row) + moved < end + 1.0)
+            .collect();
+        let found = due
+            .iter()
+            .filter(|before| {
+                now.iter().any(|after| {
+                    after.text == before.text && (low(after) - low(before) - moved).abs() < 2.0
+                })
+            })
+            .count();
+        found > 0 && (due.len() - found) * 3 <= found
+    };
+    let moved = votes
+        .into_iter()
+        .map(|vote| vote.0)
+        .filter(|moved| fits(*moved))
+        .min_by(|a, b| match usual {
+            Some(usual) => (a - usual).abs().total_cmp(&(b - usual).abs()),
+            None => a.total_cmp(b),
+        })?;
+    // Everything above where the uppermost row of the last look is now, is new.
+    let edge = low(last.first()?) + moved;
+    let fresh = now
+        .iter()
+        .position(|row| (low(row) - edge).abs() < 3.0)
+        .unwrap_or_else(|| now.iter().filter(|row| low(row) < edge - 3.0).count());
+    Some((now.len() - fresh, moved))
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::*;
+
+    fn node(role: Role, label: &str, frame: (f64, f64, f64, f64), children: Vec<Node>) -> Node {
+        Node {
+            role,
+            native_role: String::new(),
+            label: label.to_string(),
+            value: String::new(),
+            frame: Frame {
+                x: frame.0,
+                y: frame.1,
+                width: frame.2,
+                height: frame.3,
+            },
+            handle: 0,
+            children,
+        }
+    }
+
+    #[test]
+    fn the_messages_are_not_the_strip_with_an_announcement() {
+        let root = node(
+            Role::Other,
+            "",
+            (118.0, 38.0, 1029.0, 852.0),
+            vec![
+                node(Role::List, "", (180.0, 150.0, 302.0, 739.0), vec![]),
+                node(
+                    Role::Button,
+                    "a chat, 3",
+                    (495.0, 112.0, 209.0, 20.0),
+                    vec![],
+                ),
+                node(Role::List, "", (483.0, 205.0, 664.0, 564.0), vec![]),
+                node(Role::List, "", (483.0, 149.0, 664.0, 64.0), vec![]),
+            ],
+        );
+        let window = Window::of(&root);
+        assert_eq!(window.chat_list.map(|list| list.frame.x), Some(180.0));
+        assert_eq!(
+            window.message_list.map(|list| list.frame.height),
+            Some(564.0)
+        );
+        assert!(window.title.is_some());
+    }
+
+    fn look(rows: &[(&str, f64, f64)]) -> Vec<Glimpse> {
+        rows.iter()
+            .map(|(text, top, height)| Glimpse {
+                text: text.to_string(),
+                top: *top,
+                height: *height,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rows_seen_before_are_found_again_lower_down() {
+        let last = look(&[("c", 100.0, 50.0), ("d", 150.0, 80.0), ("e", 230.0, 50.0)]);
+        let now = look(&[
+            ("a", 100.0, 60.0),
+            ("b", 160.0, 40.0),
+            ("c", 200.0, 50.0),
+            ("d", 250.0, 80.0),
+        ]);
+        assert_eq!(known_rows(&last, &now, None), Some((2, 100.0)));
+    }
+
+    #[test]
+    fn a_list_that_did_not_move_has_nothing_new() {
+        let last = look(&[("c", 100.0, 50.0), ("d", 150.0, 80.0)]);
+        assert_eq!(known_rows(&last, &last.clone(), None), Some((2, 0.0)));
+    }
+
+    #[test]
+    fn looks_without_a_row_in_common_cannot_be_joined() {
+        let last = look(&[("c", 100.0, 50.0)]);
+        let now = look(&[("a", 100.0, 60.0), ("b", 160.0, 40.0)]);
+        assert_eq!(known_rows(&last, &now, None), None);
+    }
+
+    #[test]
+    fn rows_that_repeat_are_placed_by_how_far_the_list_usually_goes() {
+        // Five photos of one minute, each 100 high; three in view at a time.
+        let last = look(&[
+            ("p", 100.0, 100.0),
+            ("p", 200.0, 100.0),
+            ("p", 300.0, 100.0),
+        ]);
+        let now = last.clone();
+        // Nothing else to go by: the list is taken to have stood still.
+        assert_eq!(known_rows(&last, &now, None), Some((3, 0.0)));
+        // It went 200 the times before: one row is known, two are new.
+        assert_eq!(known_rows(&last, &now, Some(200.0)), Some((1, 200.0)));
+    }
+
+    #[test]
+    fn a_row_that_changed_its_height_is_still_the_same_row() {
+        // The uppermost row of the last look lost 22 of its height while the list went 77.
+        let last = look(&[("a", 195.0, 151.0), ("b", 346.0, 127.0), ("c", 473.0, 74.0)]);
+        let now = look(&[
+            ("z", 141.0, 153.0),
+            ("a", 294.0, 129.0),
+            ("b", 423.0, 127.0),
+            ("c", 550.0, 74.0),
+        ]);
+        assert_eq!(known_rows(&last, &now, None), Some((3, 77.0)));
     }
 }
 

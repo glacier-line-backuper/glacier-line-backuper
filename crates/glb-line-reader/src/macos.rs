@@ -71,6 +71,7 @@ unsafe extern "C" {
         wheel2: i32,
         wheel3: i32,
     ) -> CfRef;
+    fn CGEventCreateMouseEvent(source: CfRef, kind: u32, at: Pair, button: u32) -> CfRef;
     fn CGEventSetLocation(event: CfRef, location: Pair);
     fn CGEventSetIntegerValueField(event: CfRef, field: u32, value: i64);
     fn CGEventCreateKeyboardEvent(source: CfRef, key: u16, down: bool) -> CfRef;
@@ -85,6 +86,12 @@ const SESSION_TAP: u32 = 1;
 /// Scroll by pixels.
 const SCROLL_UNIT_PIXEL: u32 = 0;
 /// The fields of a mouse event that name the window it is meant for.
+/// The field of a mouse event that says which click of several in a row it is.
+const FIELD_CLICK_COUNT: u32 = 1;
+const MOUSE_LEFT_DOWN: u32 = 1;
+const MOUSE_LEFT_UP: u32 = 2;
+const MOUSE_RIGHT_DOWN: u32 = 3;
+const MOUSE_RIGHT_UP: u32 = 4;
 const FIELD_WINDOW_UNDER_POINTER: u32 = 91;
 const FIELD_WINDOW_THAT_CAN_HANDLE: u32 = 92;
 /// `kCFNumberSInt64Type`
@@ -215,6 +222,9 @@ pub struct MacLine {
     was_in_front: Option<Cf>,
     /// Where pictures of the rows are kept with what LINE tells of them, if asked for.
     pieces: Option<crate::pieces::Pieces>,
+    /// For each list, by where its left edge is: whether its rows are found by asking the
+    /// list itself at points (else by asking the app).
+    ways: Vec<(f64, bool)>,
 }
 
 fn set_flag(element: CfRef, name: &str, on: bool) -> bool {
@@ -282,6 +292,7 @@ impl MacLine {
             lists: Vec::new(),
             was_in_front: None,
             pieces: crate::pieces::Pieces::from_env(),
+            ways: Vec::new(),
         })
     }
 
@@ -500,40 +511,30 @@ impl MacLine {
         Ok(names(Cf::new(raw)))
     }
 
-    /// The rows of the list nearest to `list` as the list itself hands them out: for each its
-    /// top, its height and, if asked for, whether it holds text. For diagnosis only: rows asked
-    /// this way stop answering once the list has moved, until LINE is started again.
-    pub fn raw_rows(
-        &self,
-        list: Frame,
-        attribute_name: &str,
-        with_text: bool,
-    ) -> Vec<(f64, f64, Option<bool>)> {
-        let near = |frame: &Frame| (frame.x - list.x).abs() + (frame.y - list.y).abs();
-        let Some((_, element)) = self
-            .lists
-            .iter()
-            .min_by(|a, b| near(&a.0).total_cmp(&near(&b.0)))
-        else {
-            return Vec::new();
+    /// Press a mouse button at a place on the screen, once or twice, and let it go: for what
+    /// LINE only does when it is clicked (showing a photo, the menu of a message).
+    pub fn click(&self, x: f64, y: f64, twice: bool, right: bool) -> Result<()> {
+        let (down, up, button) = if right {
+            (MOUSE_RIGHT_DOWN, MOUSE_RIGHT_UP, 1)
+        } else {
+            (MOUSE_LEFT_DOWN, MOUSE_LEFT_UP, 0)
         };
-        let rows = attribute(element.0, attribute_name)
-            .map(|array| elements(&array))
-            .unwrap_or_default();
-        rows.iter()
-            .map(|row| {
-                let p = pair_attribute(row.0, "AXPosition", AX_VALUE_POINT);
-                let s = pair_attribute(row.0, "AXSize", AX_VALUE_SIZE);
-                let text = with_text.then(|| {
-                    attribute(row.0, "AXChildren")
-                        .map(|array| elements(&array))
-                        .unwrap_or_default()
-                        .iter()
-                        .any(|child| !text_attribute(child.0, "AXValue").is_empty())
-                });
-                (p.b, s.b, text)
-            })
-            .collect()
+        let at = Pair { a: x, b: y };
+        for count in 1..=if twice { 2 } else { 1 } {
+            for kind in [down, up] {
+                // SAFETY: creates an owned event, or null.
+                let event =
+                    Cf::new(unsafe { CGEventCreateMouseEvent(std::ptr::null(), kind, at, button) })
+                        .context("could not create a mouse event")?;
+                // SAFETY: `event` is live; posting copies it.
+                unsafe {
+                    CGEventSetIntegerValueField(event.0, FIELD_CLICK_COUNT, count);
+                    CGEventPost(SESSION_TAP, event.0);
+                }
+                pause(40);
+            }
+        }
+        Ok(())
     }
 
     /// Every window of the app other than the main one: menus, dialogs.
@@ -670,6 +671,8 @@ impl MacLine {
 
 use crate::line::SAVE_CHAT_LABELS;
 
+const KEY_S: u16 = 1;
+const KEY_W: u16 = 13;
 const KEY_G: u16 = 5;
 const KEY_RETURN: u16 = 36;
 const KEY_ESCAPE: u16 = 53;
@@ -843,12 +846,17 @@ impl MacLine {
     }
 
     fn save_open_chat(&mut self, folder: &Path, name: &str) -> Result<PathBuf> {
-        let target = folder.join(format!("{name}.txt"));
         self.dismiss_sheets();
         self.choose_save_chat()?;
+        self.save_through_panel(folder, name)
+    }
+
+    /// Answer the panel that asks where to save, which LINE has just been asked to bring up:
+    /// into `folder`, under `name`. LINE adds the ending itself; the file written is returned.
+    fn save_through_panel(&mut self, folder: &Path, name: &str) -> Result<PathBuf> {
         let panel = self
             .wait_for_sheet(None, None)
-            .context("LINE did not ask where to save the chat")?;
+            .context("LINE did not ask where to save")?;
         let panel_width = Self::width(&panel);
         // The panel opens in the folder used last. The folder is set through the panel's own
         // "go to folder", which takes a path.
@@ -885,8 +893,16 @@ impl MacLine {
         if !confirmed {
             self.key(KEY_RETURN, 0, true)?;
         }
+        // The file has the name asked for and the ending LINE gave it.
+        let written = || {
+            std::fs::read_dir(folder)
+                .ok()?
+                .flatten()
+                .map(|e| e.path())
+                .find(|path| path.is_file() && path.file_stem().is_some_and(|stem| stem == name))
+        };
         for _ in 0..100 {
-            if target.is_file() && self.sheet().is_none() {
+            if let (Some(target), None) = (written(), self.sheet()) {
                 // LINE may still be writing: wait until the size holds.
                 let size = |path: &Path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
                 let mut before = size(&target);
@@ -902,6 +918,102 @@ impl MacLine {
             pause(200);
         }
         bail!("LINE did not write the file")
+    }
+
+    /// The window LINE shows a photo or a video in, if one is up: the window of LINE's that
+    /// has the keyboard, when that is another one than the window with the chats.
+    fn viewer(&self, chats: (Pair, Pair)) -> Option<Cf> {
+        let window = attribute(self.app.0, "AXFocusedWindow")?;
+        let place = pair_attribute(window.0, "AXPosition", AX_VALUE_POINT);
+        let size = pair_attribute(window.0, "AXSize", AX_VALUE_SIZE);
+        let same = (place.a - chats.0.a).abs() < 1.0
+            && (place.b - chats.0.b).abs() < 1.0
+            && (size.a - chats.1.a).abs() < 1.0
+            && (size.b - chats.1.b).abs() < 1.0;
+        let is_window = text_attribute(window.0, "AXRole") == "AXWindow";
+        (is_window && !same && size.a > 200.0 && size.b > 200.0).then_some(window)
+    }
+
+    /// Have LINE save the photo of a row as the file it is: the photo is clicked, LINE shows
+    /// it in a window of its own, and that window is asked to save it.
+    fn save_photo(
+        &mut self,
+        handle: usize,
+        own: bool,
+        folder: &Path,
+        name: &str,
+    ) -> Result<Option<PathBuf>> {
+        let trace = std::env::var_os("GLB_READER_TRACE").is_some();
+        let chats = self.main_window()?;
+        let home = (
+            pair_attribute(chats.0, "AXPosition", AX_VALUE_POINT),
+            pair_attribute(chats.0, "AXSize", AX_VALUE_SIZE),
+        );
+        // A photo the user has open is theirs: nothing is done then.
+        if self.viewer(home).is_some() {
+            return Ok(None);
+        }
+        let row = self.element(handle)?;
+        let place = pair_attribute(row, "AXPosition", AX_VALUE_POINT);
+        let size = pair_attribute(row, "AXSize", AX_VALUE_SIZE);
+        let (left, right) = (place.a, place.a + size.a);
+        // Only what of the row is inside its list can be clicked.
+        let list = self
+            .lists
+            .iter()
+            .map(|(frame, _)| *frame)
+            .find(|list| list.x <= left + 1.0 && left < list.x + list.width);
+        let (top, bottom) = match list {
+            Some(list) => (place.b.max(list.y), (place.b + size.b).min(list.bottom())),
+            None => (place.b, place.b + size.b),
+        };
+        if bottom - top < 40.0 {
+            return Ok(None);
+        }
+        let y = top + (bottom - top) * 0.55;
+        // The photo is at the side of who sent it.
+        let places = if own {
+            [right - 110.0, right - 220.0]
+        } else {
+            [left + 120.0, left + 230.0]
+        };
+        let mut viewer = None;
+        'places: for x in places {
+            for twice in [false, true] {
+                self.click(x, y, twice, false)?;
+                for _ in 0..12 {
+                    pause(150);
+                    if let Some(found) = self.viewer(home) {
+                        viewer = Some(found);
+                        break 'places;
+                    }
+                }
+            }
+        }
+        let Some(viewer) = viewer else {
+            if trace {
+                eprintln!("photo: no window came up for the row");
+            }
+            return Ok(None);
+        };
+        // The photo is fetched while the window is up.
+        pause(1500);
+        self.key(KEY_S, COMMAND, true)?;
+        let saved = self.save_through_panel(folder, name);
+        if saved.is_err() {
+            self.dismiss_sheets();
+        }
+        match attribute(viewer.0, "AXCloseButton") {
+            Some(close) if Self::do_press(&close) => {}
+            _ => self.key(KEY_W, COMMAND, true)?,
+        }
+        for _ in 0..20 {
+            if self.viewer(home).is_none() {
+                break;
+            }
+            pause(150);
+        }
+        saved.map(Some)
     }
 }
 
@@ -974,10 +1086,31 @@ impl Screen for MacLine {
 
     fn rows_in_view(&mut self, list: Frame) -> Result<Vec<Node>> {
         self.handles.clear();
-        let mut rows = self.rows_by_probing(list);
-        if rows.is_empty() {
-            rows = self.rows_at_points(list);
-        }
+        // Which of the two ways tells the rows of a list is the same for every look at it: the
+        // first look that finds any row tries both, and the one that found more is kept. (The
+        // app, asked at a point over the messages of a newer LINE, may still answer with a
+        // label that floats over them, which is no row.)
+        let known = self
+            .ways
+            .iter()
+            .find(|(x, _)| (x - list.x).abs() < 1.0)
+            .map(|way| way.1);
+        let rows = match known {
+            Some(true) => self.rows_at_points(list),
+            Some(false) => self.rows_by_probing(list),
+            None => {
+                let by_app = self.rows_by_probing(list);
+                let by_list = self.rows_at_points(list);
+                if !by_app.is_empty() || !by_list.is_empty() {
+                    self.ways.push((list.x, by_list.len() > by_app.len()));
+                }
+                if by_list.len() > by_app.len() {
+                    by_list
+                } else {
+                    by_app
+                }
+            }
+        };
         if let Some(pieces) = &mut self.pieces
             && let Err(error) = pieces.keep(&rows, list, || shot_of(list))
         {
@@ -1016,6 +1149,24 @@ impl Screen for MacLine {
         if let Some(app) = self.was_in_front.take() {
             set_flag(app.0, "AXFrontmost", true);
         }
+    }
+
+    fn shows_photos(&self) -> bool {
+        true
+    }
+
+    fn keeps_photos_whole(&self) -> bool {
+        true
+    }
+
+    fn photo_of_row(
+        &mut self,
+        handle: usize,
+        own: bool,
+        folder: &Path,
+        name: &str,
+    ) -> Result<Option<PathBuf>> {
+        self.save_photo(handle, own, folder, name)
     }
 
     fn save_chat(&mut self, folder: &Path, name: &str) -> Result<Option<PathBuf>> {

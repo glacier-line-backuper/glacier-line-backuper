@@ -186,11 +186,23 @@ enum Command {
         steps: u32,
         #[arg(long, default_value_t = 300.0)]
         scroll: f64,
-        /// Also ask each row what it holds
+    },
+    /// Have LINE save the first photo wholly in view of the open chat (diagnosis, Mac only)
+    Photo {
+        /// The folder the photo goes to
+        out: std::path::PathBuf,
+        /// The photo is one the signed-in user sent
         #[arg(long)]
-        text: bool,
-        #[arg(long, default_value = "AXRows")]
-        attribute: String,
+        own: bool,
+    },
+    /// Click at a place on the screen and show LINE's other windows (diagnosis, Mac only)
+    Click {
+        x: f64,
+        y: f64,
+        #[arg(long)]
+        twice: bool,
+        #[arg(long)]
+        right: bool,
     },
     /// Press the button with this label in the main window and show what opens (diagnosis, Mac only)
     Press {
@@ -283,9 +295,9 @@ fn main() -> Result<()> {
             open,
             steps,
             scroll,
-            text,
-            attribute,
-        } => rows(open, steps, scroll, text, &attribute),
+        } => rows(open, steps, scroll),
+        Command::Click { x, y, twice, right } => click(x, y, twice, right),
+        Command::Photo { out, own } => photo(&out, own),
         Command::ScrollTest { steps, down } => scroll_test(steps, down),
     }
 }
@@ -688,12 +700,68 @@ fn sync(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn rows(_: Option<usize>, _: u32, _: f64, _: bool, _: &str) -> Result<()> {
+fn rows(_: Option<usize>, _: u32, _: f64) -> Result<()> {
+    anyhow::bail!("only on a Mac")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn photo(_: &std::path::Path, _: bool) -> Result<()> {
     anyhow::bail!("only on a Mac")
 }
 
 #[cfg(target_os = "macos")]
-fn rows(open: Option<usize>, steps: u32, scroll: f64, text: bool, attribute: &str) -> Result<()> {
+fn photo(out: &std::path::Path, own: bool) -> Result<()> {
+    use glb_line_reader::ui::Screen;
+    let mut mac = glb_line_reader::macos::MacLine::connect()?;
+    mac.begin()?;
+    let root = mac.read()?;
+    let list = glb_line_reader::line::Window::of(&root)
+        .message_list
+        .map(|n| n.frame)
+        .expect("a message list");
+    let rows = mac.rows_in_view(list)?;
+    let row = rows
+        .iter()
+        .find(|row| {
+            [", 照片, ", ", Photo, "]
+                .iter()
+                .any(|word| row.text().contains(word))
+                && row.frame.y >= list.y
+                && row.frame.bottom() <= list.bottom()
+        })
+        .expect("a photo wholly in view");
+    std::fs::create_dir_all(out)?;
+    let started = std::time::Instant::now();
+    match mac.photo_of_row(row.handle, own, out, "photo-test")? {
+        Some(file) => println!(
+            "saved a file ending in {:?} of {} bytes in {:.1} s",
+            file.extension(),
+            std::fs::metadata(&file)?.len(),
+            started.elapsed().as_secs_f64()
+        ),
+        None => println!("nothing saved"),
+    }
+    mac.end();
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn click(_: f64, _: f64, _: bool, _: bool) -> Result<()> {
+    anyhow::bail!("only on a Mac")
+}
+
+#[cfg(target_os = "macos")]
+fn click(x: f64, y: f64, twice: bool, right: bool) -> Result<()> {
+    use glb_line_reader::ui::Screen;
+    let mut mac = glb_line_reader::macos::MacLine::connect()?;
+    mac.begin()?;
+    mac.click(x, y, twice, right)?;
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    windows(None, None, 0, None, None)
+}
+
+#[cfg(target_os = "macos")]
+fn rows(open: Option<usize>, steps: u32, scroll: f64) -> Result<()> {
     use glb_line_reader::ui::Screen;
     let mut mac = glb_line_reader::macos::MacLine::connect()?;
     mac.begin()?;
@@ -718,16 +786,26 @@ fn rows(open: Option<usize>, steps: u32, scroll: f64, text: bool, attribute: &st
     let list = list.expect("a message list");
     println!("list {:.0}..{:.0}", list.y, list.bottom());
     for step in 0..=steps {
-        let rows = mac.raw_rows(list, attribute, text);
+        // What a row says is not shown: only where it is, how long its text is, and whether
+        // it holds one of the words LINE writes in place of a photo or a file.
+        let rows = mac.rows_in_view(list)?;
         let line: Vec<String> = rows
             .iter()
-            .map(|(y, h, t)| {
-                let mark = match t {
-                    Some(true) => "T",
-                    Some(false) => "-",
-                    None => "",
+            .map(|row| {
+                let text = row.text();
+                let has = |words: &[&str]| words.iter().any(|w| text.contains(&format!(", {w}, ")));
+                let mark = if has(&["照片", "圖片", "Photo"]) {
+                    "P".to_string()
+                } else if has(&["影片", "Video"]) {
+                    "V".to_string()
+                } else if has(&["檔案", "File"]) {
+                    "F".to_string()
+                } else if has(&["貼圖", "Sticker"]) {
+                    "S".to_string()
+                } else {
+                    format!("t{}", text.chars().count())
                 };
-                format!("{y:.0}+{h:.0}{mark}")
+                format!("{:.0}+{:.0}{mark}", row.frame.y, row.frame.height)
             })
             .collect();
         println!("step {step}: {} rows: {}", rows.len(), line.join(" "));

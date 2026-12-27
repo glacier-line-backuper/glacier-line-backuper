@@ -126,8 +126,9 @@ pub trait Screen {
         Ok(None)
     }
 
-    /// A picture of the photo a row of the chat on screen stands for, written as `name` with
-    /// its ending into `folder`: the app is asked to show the photo and its window is
+    /// The photo a row of the chat on screen stands for, written as `name` with its ending
+    /// into `folder`. The app is asked to show the photo; where it can also be asked to save
+    /// it, the file is the photo itself ([`Screen::keeps_photos_whole`]), else its window is
     /// pictured, so it is as large as it is shown, not the photo itself. `own` says whether
     /// the row is a message of the signed-in user, which the app shows on the other side.
     /// `Ok(None)` where this device cannot do that or the photo did not come up.
@@ -156,6 +157,12 @@ pub trait Screen {
 
     /// Whether [`Screen::photo_of_row`] can do anything here.
     fn shows_photos(&self) -> bool {
+        false
+    }
+
+    /// Whether what [`Screen::photo_of_row`] writes is the photo as it was sent, not a
+    /// picture of how the app shows it.
+    fn keeps_photos_whole(&self) -> bool {
         false
     }
 
