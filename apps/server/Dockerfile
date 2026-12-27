@@ -19,7 +19,7 @@ COPY crates/ ./crates/
 COPY rules/ ./rules/
 # Keep apps/desktop out of server build by building glb-server directly
 RUN sed -i '/"apps\/desktop"/d' Cargo.toml \
-    && cargo build --release -p glb-server
+    && cargo build --release -p glb-server -p glb-line-reader
 
 # ---------- Stage 3: Minimal GUI-capable runtime (jlesage base) ----------
 FROM jlesage/baseimage-gui:ubuntu-24.04-v4
@@ -50,13 +50,16 @@ RUN add-pkg \
     libasound2t64 \
     libpango-1.0-0 \
     libcairo2 \
-    fonts-noto-cjk
+    fonts-noto-cjk \
+    adb
 
 WORKDIR /app
 COPY --from=rust-builder /src/target/release/glb-server /usr/local/bin/glb-server
+# Reads LINE on an Android device reached through adb (a phone, or Android in a container).
+COPY --from=rust-builder /src/target/release/glb-line-reader /usr/local/bin/glb-line-reader
 COPY --from=web-builder /src/web/dist /app/web
 COPY apps/server/startapp.sh /startapp.sh
-RUN chmod +x /startapp.sh /usr/local/bin/glb-server
+RUN chmod +x /startapp.sh /usr/local/bin/glb-server /usr/local/bin/glb-line-reader
 
 VOLUME ["/config", "/backup"]
 

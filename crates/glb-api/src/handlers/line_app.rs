@@ -166,13 +166,23 @@ fn transcript_as_export(transcript: &Transcript, own_name: Option<&str>) -> Stri
     out
 }
 
+/// How much one run is to read.
+#[derive(Debug, Clone, Copy, Default)]
+struct Limits {
+    /// Only chats with messages in the last so many days.
+    days: Option<u32>,
+    /// Stop after so many chats: a trial run.
+    max_chats: Option<usize>,
+}
+
 /// The arguments the reader is started with for this configuration.
 fn reader_arguments(
     config: &CollectorConfig,
     out: &Path,
-    days: Option<u32>,
+    limits: Limits,
     known: Option<&Path>,
 ) -> Vec<String> {
+    let Limits { days, max_chats } = limits;
     let mut arguments = Vec::new();
     if config.line_app_device == LineAppDevice::Android {
         arguments.push("--android".to_string());
@@ -208,6 +218,9 @@ fn reader_arguments(
     }
     if config.preserve_unread_badge {
         arguments.push("--skip-unread".to_string());
+    }
+    if let Some(max) = max_chats {
+        arguments.extend(["--max-chats".to_string(), max.to_string()]);
     }
     if let Some(known) = known {
         arguments.extend(["--state".to_string(), known.to_string_lossy().to_string()]);
@@ -271,7 +284,7 @@ fn known_path(state: &AppState) -> PathBuf {
 
 /// Run the reader once and take in what it reads. `days` limits it to chats with messages in the
 /// last so many days.
-async fn run_reader(state: &AppState, line_app: &LineApp, days: Option<u32>) -> Result<()> {
+async fn run_reader(state: &AppState, line_app: &LineApp, limits: Limits) -> Result<()> {
     let reader = reader_path().context(
         "The reader for the LINE app (glb-line-reader) is not installed next to this program",
     )?;
@@ -297,7 +310,7 @@ async fn run_reader(state: &AppState, line_app: &LineApp, days: Option<u32>) -> 
             .args(reader_arguments(
                 &config,
                 &folder,
-                days,
+                limits,
                 Some(&known_path(state)),
             ))
             .stdin(Stdio::piped())
@@ -404,7 +417,7 @@ async fn run_reader(state: &AppState, line_app: &LineApp, days: Option<u32>) -> 
 }
 
 /// Start a run in the background, unless one is running.
-fn start(state: &AppState, days: Option<u32>) -> bool {
+fn start(state: &AppState, limits: Limits) -> bool {
     let line_app = Arc::clone(&state.line_app);
     {
         let mut status = line_app.lock();
@@ -419,7 +432,7 @@ fn start(state: &AppState, days: Option<u32>) -> bool {
     }
     let state = state.clone();
     tokio::spawn(async move {
-        let outcome = run_reader(&state, &line_app, days).await;
+        let outcome = run_reader(&state, &line_app, limits).await;
         let now = Local::now().fixed_offset();
         let mut status = line_app.lock();
         status.running = false;
@@ -480,7 +493,13 @@ pub(crate) async fn schedule(state: AppState) {
             )
         };
         if due && reader_path().is_some() {
-            start(&state, days_since(last_success, now));
+            start(
+                &state,
+                Limits {
+                    days: days_since(last_success, now),
+                    max_chats: None,
+                },
+            );
         }
     }
 }
@@ -497,6 +516,9 @@ pub(crate) struct SyncRequest {
     /// Read every chat again, also those nothing was written in since they were last read.
     #[serde(default)]
     full: bool,
+    /// Stop after so many chats: to try the backup out.
+    #[serde(default)]
+    max_chats: Option<usize>,
 }
 
 pub(crate) async fn sync(
@@ -512,7 +534,13 @@ pub(crate) async fn sync(
     if req.full && !state.line_app.lock().running {
         let _ = tokio::fs::remove_file(known_path(&state)).await;
     }
-    start(&state, req.days);
+    start(
+        &state,
+        Limits {
+            days: req.days,
+            max_chats: req.max_chats,
+        },
+    );
     Ok(Json(state.line_app.snapshot()))
 }
 
@@ -585,7 +613,15 @@ mod tests {
             preserve_unread_badge: true,
             ..CollectorConfig::default()
         };
-        let arguments = reader_arguments(&config, Path::new("/x"), Some(3), Some(Path::new("/k")));
+        let arguments = reader_arguments(
+            &config,
+            Path::new("/x"),
+            Limits {
+                days: Some(3),
+                max_chats: Some(7),
+            },
+            Some(Path::new("/k")),
+        );
         assert_eq!(
             arguments,
             [
@@ -599,6 +635,8 @@ mod tests {
                 "--exclude",
                 "B",
                 "--skip-unread",
+                "--max-chats",
+                "7",
                 "--state",
                 "/k"
             ]
@@ -613,7 +651,7 @@ mod tests {
             ..CollectorConfig::default()
         };
         assert_eq!(
-            reader_arguments(&config, Path::new("/x"), None, None),
+            reader_arguments(&config, Path::new("/x"), Limits::default(), None),
             [
                 "--android",
                 "--serial",

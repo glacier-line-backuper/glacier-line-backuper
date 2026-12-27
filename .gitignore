@@ -6,6 +6,7 @@
 /web/dist
 /web/dist-demo
 /apps/desktop/gen
+/apps/desktop/binaries
 *.tsbuildinfo
 .DS_Store
 *.crx

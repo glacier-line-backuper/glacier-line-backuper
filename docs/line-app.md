@@ -10,7 +10,7 @@ LINE 已公告「Chrome 版 LINE」將於 2027 年 1 月 26 日結束服務，�
 
 讀取的工作由一支獨立的小程式 `glb-line-reader` 負責，Glacier Line Backuper 只負責接收、去除重複與保存。LINE 改版時只需要更新讀取程式。
 
-把 `glb-line-reader`（Windows 為 `glb-line-reader.exe`）放在 Glacier Line Backuper 的執行檔旁邊，或用環境變數 `GLB_LINE_READER` 指定它的位置。「備份來源」卡片找不到它時會提示。
+安裝檔與伺服器映像檔已內含 `glb-line-reader`，不需要另外安裝。自己建置時，把它（Windows 為 `glb-line-reader.exe`）放在 Glacier Line Backuper 的執行檔旁邊，或用環境變數 `GLB_LINE_READER` 指定它的位置。「備份來源」卡片找不到它時會提示。
 
 ## 四種讀取方式
 

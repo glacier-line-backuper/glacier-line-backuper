@@ -130,10 +130,8 @@ fn watch(process: u32, control: Option<&Control>, leaving: &AtomicBool, hold: &A
     let recent = |at: Option<Instant>| at.is_some_and(|at| at.elapsed() < ASKED);
     while !leaving.load(Ordering::SeqCst) {
         sleep(Duration::from_millis(10));
-        if down(VK_LBUTTON.0) || down(VK_RBUTTON.0) {
-            if pointer_asks_for(process) {
-                last_click = Some(Instant::now());
-            }
+        if (down(VK_LBUTTON.0) || down(VK_RBUTTON.0)) && pointer_asks_for(process) {
+            last_click = Some(Instant::now());
         }
         if down(VK_MENU.0) || down(VK_TAB.0) || down(VK_LWIN.0) || down(VK_RWIN.0) {
             last_switch_key = Some(Instant::now());

@@ -13,11 +13,11 @@ cd "$ROOT_DIR"
 (cd web && npm run build)
 
 if [[ "$PROFILE" == "release" ]]; then
-  cargo build --release -p glb-desktop
+  cargo build --release -p glb-desktop -p glb-line-reader
   BIN_PATH="$ROOT_DIR/target/release/glb-desktop"
   OUT_DIR="$ROOT_DIR/target/release/bundle/macos"
 else
-  cargo build -p glb-desktop
+  cargo build -p glb-desktop -p glb-line-reader
   BIN_PATH="$ROOT_DIR/target/debug/bundle/macos"
   OUT_DIR="$BIN_PATH"
   BIN_PATH="$ROOT_DIR/target/debug/glb-desktop"
@@ -30,6 +30,9 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/glb-desktop"
 chmod +x "$APP_DIR/Contents/MacOS/glb-desktop"
+# The program that reads the LINE app, next to the app itself.
+cp "$(dirname "$BIN_PATH")/glb-line-reader" "$APP_DIR/Contents/MacOS/glb-line-reader"
+chmod +x "$APP_DIR/Contents/MacOS/glb-line-reader"
 
 # Build AppIcon.icns from apps/desktop/icons/icon.png using macOS sips + iconutil:
 ICON_SRC="$ROOT_DIR/apps/desktop/icons/icon.png"
