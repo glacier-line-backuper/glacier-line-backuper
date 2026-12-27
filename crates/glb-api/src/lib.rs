@@ -221,6 +221,7 @@ pub fn build_router(cfg: ApiConfig) -> Router {
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
         runtime.spawn(housekeeping(state.clone()));
         runtime.spawn(handlers::line_app::schedule(state.clone()));
+        runtime.spawn(handlers::notify::watch(state.clone()));
     }
 
     let cors = CorsLayer::new()
@@ -344,6 +345,7 @@ fn protected_routes(state: &AppState) -> Router<AppState> {
         .route("/line-app/pause", post(handlers::line_app::pause))
         .route("/line-app/resume", post(handlers::line_app::resume))
         .route("/line-app/stop", post(handlers::line_app::stop))
+        .route("/notify/test", post(handlers::notify::test))
         .route("/collector/status", get(collector::status))
         .route("/collector/login", post(collector::login))
         .route("/collector/logout", post(collector::logout))

@@ -390,6 +390,13 @@ pub struct CollectorConfig {
     /// alone.
     #[serde(default)]
     pub line_app_devices: Vec<LineAppDevice>,
+    /// Where notices are sent when automatic backups need the user: the address of an ntfy
+    /// topic, such as `https://ntfy.sh/a-name-of-one's-own`. None are sent without one.
+    #[serde(default)]
+    pub ntfy_url: Option<String>,
+    /// Whether a report of the week's backups is sent there once a week.
+    #[serde(default)]
+    pub weekly_report: bool,
 }
 
 impl CollectorConfig {
@@ -501,6 +508,8 @@ impl Default for CollectorConfig {
             line_app_method: LineAppMethod::default(),
             sources: Vec::new(),
             line_app_devices: Vec::new(),
+            ntfy_url: None,
+            weekly_report: false,
         }
     }
 }

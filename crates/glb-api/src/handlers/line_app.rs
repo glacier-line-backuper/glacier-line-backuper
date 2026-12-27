@@ -84,7 +84,7 @@ impl LineApp {
             .is_some_and(|commands| commands.send(command).is_ok())
     }
 
-    fn snapshot(&self) -> Status {
+    pub(crate) fn snapshot(&self) -> Status {
         let mut status = self.lock().clone();
         status.available = reader_path().is_some();
         status

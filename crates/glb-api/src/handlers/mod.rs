@@ -6,6 +6,7 @@ pub(crate) mod encryption;
 pub(crate) mod line_app;
 pub(crate) mod mcp;
 pub(crate) mod media;
+pub(crate) mod notify;
 pub(crate) mod public;
 pub(crate) mod system;
 pub(crate) mod trash;

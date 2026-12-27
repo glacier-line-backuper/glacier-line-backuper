@@ -286,6 +286,10 @@ export interface CollectorConfig {
   sources?: BackupSource[];
   /** Every LINE app that is read; empty means `line_app_device` alone. */
   line_app_devices?: LineAppDevice[];
+  /** The ntfy topic notices are sent to, such as https://ntfy.sh/a-name-of-one's-own. */
+  ntfy_url?: string | null;
+  /** Whether a report of the week's backups is sent there once a week. */
+  weekly_report?: boolean;
 }
 
 /** Where automatic backups take the chats from. */
@@ -808,6 +812,11 @@ export const api = {
     apiFetch<RemoteChatEntry[]>(
       `/api/collector/chats${refresh ? '?refresh=true' : ''}`
     ),
+  testNotice: (ntfyUrl: string) =>
+    apiFetch<{ sent: boolean }>('/api/notify/test', {
+      method: 'POST',
+      body: JSON.stringify({ ntfy_url: ntfyUrl }),
+    }),
   saveCollectorConfig: (cfg: CollectorConfig) =>
     apiFetch<CollectorConfig>('/api/collector/config', {
       method: 'POST',

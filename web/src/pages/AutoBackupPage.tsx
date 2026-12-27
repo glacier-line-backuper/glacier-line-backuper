@@ -2,6 +2,7 @@ import { ServiceEndNotice } from "../components/ServiceEndNotice";
 import { LoginCard } from "../components/collector/LoginCard";
 import { RemoteChatsCard } from "../components/collector/RemoteChatsCard";
 import { ScheduleCard } from "../components/collector/ScheduleCard";
+import { NoticeCard } from '../components/collector/NoticeCard';
 import { SessionCard } from "../components/collector/SessionCard";
 import { SourceCard } from "../components/collector/SourceCard";
 import { useApp } from "../AppContext";
@@ -178,6 +179,10 @@ export function AutoBackupPage({
         </>
       ) : (
         <LoginCard collectorCtl={collectorCtl} />
+      )}
+
+      {collector && (fromLineApp || connected) && (
+        <NoticeCard collector={collector} collectorCtl={collectorCtl} />
       )}
     </div>
   );
