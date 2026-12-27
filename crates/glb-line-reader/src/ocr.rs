@@ -28,6 +28,11 @@ pub struct TextLine {
 pub trait Recognizer {
     /// The lines of text in a PNG picture, with their places in pixels.
     fn lines(&mut self, png: &[u8]) -> Result<Vec<TextLine>>;
+    /// The same word by word, for whoever knows better than the recognizer what belongs
+    /// together.
+    fn words(&mut self, png: &[u8]) -> Result<Vec<TextLine>> {
+        self.lines(png)
+    }
     fn describe(&self) -> String;
 }
 
@@ -57,6 +62,24 @@ impl Tesseract {
 
 impl Recognizer for Tesseract {
     fn lines(&mut self, png: &[u8]) -> Result<Vec<TextLine>> {
+        Ok(parse_tsv(&self.table(png)?))
+    }
+
+    fn words(&mut self, png: &[u8]) -> Result<Vec<TextLine>> {
+        Ok(words_of(&self.table(png)?)
+            .into_iter()
+            .map(|(_, word)| word)
+            .collect())
+    }
+
+    fn describe(&self) -> String {
+        format!("Tesseract ({})", self.languages)
+    }
+}
+
+impl Tesseract {
+    /// Tesseract's table of the words in a picture.
+    fn table(&self, png: &[u8]) -> Result<String> {
         let mut child = Command::new(&self.command[0])
             .args(&self.command[1..])
             // Sparse text: a chat is bubbles all over the picture, not a page.
@@ -94,11 +117,7 @@ impl Recognizer for Tesseract {
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
-        Ok(parse_tsv(&String::from_utf8_lossy(&out.stdout)))
-    }
-
-    fn describe(&self) -> String {
-        format!("Tesseract ({})", self.languages)
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
     }
 }
 
@@ -120,9 +139,9 @@ fn join(left: &mut String, right: &str) {
     left.push_str(right);
 }
 
-/// Tesseract's table of words, as lines of text.
-pub fn parse_tsv(table: &str) -> Vec<TextLine> {
-    let mut lines: Vec<((u32, u32, u32), TextLine)> = Vec::new();
+/// The words of Tesseract's table, each with the line Tesseract counts it to.
+fn words_of(table: &str) -> Vec<((u32, u32, u32), TextLine)> {
+    let mut words = Vec::new();
     for row in table.lines().skip(1) {
         let fields: Vec<&str> = row.split('\t').collect();
         if fields.len() < 12 || fields[0] != "5" {
@@ -140,7 +159,22 @@ pub fn parse_tsv(table: &str) -> Vec<TextLine> {
             width: number(8),
             height: number(9),
         };
-        let line = (key(2), key(3), key(4));
+        words.push((
+            (key(2), key(3), key(4)),
+            TextLine {
+                text: word.to_string(),
+                frame,
+            },
+        ));
+    }
+    words
+}
+
+/// Tesseract's table of words, as lines of text.
+pub fn parse_tsv(table: &str) -> Vec<TextLine> {
+    let mut lines: Vec<((u32, u32, u32), TextLine)> = Vec::new();
+    for (line, TextLine { text: word, frame }) in words_of(table) {
+        let word = word.as_str();
         match lines.iter_mut().find(|(of, _)| *of == line) {
             Some((_, known)) => {
                 let right = (known.frame.x + known.frame.width).max(frame.x + frame.width);
@@ -650,6 +684,10 @@ impl Screen for RecognizedPhone {
         self.today
     }
 
+    fn utc_offset_minutes(&self) -> Option<i32> {
+        self.phone.utc_offset_minutes()
+    }
+
     fn read(&mut self) -> Result<Node> {
         let png = self.phone.screenshot()?;
         let (width, height) = png_size(&png).context("the device gave no picture of its screen")?;
@@ -716,10 +754,347 @@ impl Screen for RecognizedPhone {
     }
 }
 
+/// How far the words found in pictures agree with what the app itself tells, summed up over a
+/// run. No word of a chat is kept, only counts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Agreement {
+    /// Elements of text the app told.
+    pub texts: usize,
+    /// Of them, those the picture gave letter for letter.
+    pub exact: usize,
+    /// The characters the app told, and how many of them the picture gave in the same order.
+    pub characters: usize,
+    pub found: usize,
+    /// The characters the picture gave for those elements. A window often tells more of an
+    /// element than it draws (a long message cut short), so how much of what was read is
+    /// right says more than how much of what was told was found.
+    pub read: usize,
+}
+
+/// How many characters two texts have in common, in the same order.
+fn in_common(a: &[char], b: &[char]) -> usize {
+    let mut row = vec![0usize; b.len() + 1];
+    for x in a {
+        let mut diagonal = 0;
+        for (at, y) in b.iter().enumerate() {
+            let above = row[at + 1];
+            row[at + 1] = if x == y {
+                diagonal + 1
+            } else {
+                above.max(row[at])
+            };
+            diagonal = above;
+        }
+    }
+    row[b.len()]
+}
+
+fn leaves<'a>(node: &'a mut Node, found: &mut Vec<&'a mut Node>) {
+    if node.children.is_empty() {
+        if node.role == Role::Text {
+            found.push(node);
+        }
+        return;
+    }
+    for child in &mut node.children {
+        leaves(child, found);
+    }
+}
+
+/// Give the elements of text of a screen the words found in its picture: where each element is
+/// comes from the app, what it says from the picture. What the app itself said they hold is
+/// dropped; it only goes into the count of how far the two agree.
+pub fn words_into(roots: &mut [Node], words: &[TextLine], agreement: &mut Agreement) {
+    let mut texts = Vec::new();
+    for root in roots {
+        leaves(root, &mut texts);
+    }
+    let mut held: Vec<Vec<&TextLine>> = vec![Vec::new(); texts.len()];
+    for word in words {
+        let (x, y) = (
+            word.frame.x + word.frame.width / 2.0,
+            word.frame.y + word.frame.height / 2.0,
+        );
+        // A word belongs to the smallest element it lies in.
+        let inside = |frame: &Frame| {
+            x >= frame.x && x <= frame.x + frame.width && y >= frame.y && y <= frame.bottom()
+        };
+        let home = texts
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| inside(&node.frame))
+            .min_by(|a, b| {
+                (a.1.frame.width * a.1.frame.height)
+                    .total_cmp(&(b.1.frame.width * b.1.frame.height))
+            })
+            .map(|(at, _)| at);
+        if let Some(at) = home {
+            held[at].push(word);
+        }
+    }
+    for (node, words) in texts.into_iter().zip(held) {
+        let seen = written(words);
+        if !node.value.trim().is_empty() {
+            agreement.count(&node.value, &seen);
+        }
+        node.value = seen;
+    }
+}
+
+/// Words put together as they are written: line by line from the top, each from the left.
+/// Words whose middles are less than half a word's height apart stand on one line.
+fn written(mut words: Vec<&TextLine>) -> String {
+    words.sort_by(|a, b| a.frame.y.total_cmp(&b.frame.y));
+    let mut lines: Vec<Vec<&TextLine>> = Vec::new();
+    for word in words {
+        let middle = word.frame.y + word.frame.height / 2.0;
+        match lines.last_mut() {
+            Some(line)
+                if line.iter().any(|other| {
+                    (other.frame.y + other.frame.height / 2.0 - middle).abs()
+                        < other.frame.height.max(word.frame.height) / 2.0
+                }) =>
+            {
+                line.push(word)
+            }
+            _ => lines.push(vec![word]),
+        }
+    }
+    let mut seen = String::new();
+    for mut line in lines {
+        line.sort_by(|a, b| a.frame.x.total_cmp(&b.frame.x));
+        for word in line {
+            join(&mut seen, &word.text);
+        }
+    }
+    seen
+}
+
+impl Agreement {
+    /// Take one text into the count: what the app told and what the picture gave.
+    fn count(&mut self, told: &str, read: &str) {
+        let plain = |text: &str| {
+            text.chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<Vec<_>>()
+        };
+        let (told, read) = (plain(told), plain(read));
+        self.texts += 1;
+        self.exact += usize::from(told == read);
+        self.characters += told.len();
+        self.read += read.len();
+        self.found += in_common(&told, &read);
+    }
+}
+
+/// How far the words found in the picture of a window agree with what the app tells of the
+/// rows of its lists, for the rows that are in view. Nothing of what they say is kept.
+pub fn rows_against(root: &Node, words: &[TextLine]) -> Agreement {
+    let mut agreement = Agreement::default();
+    for list in root.walk().into_iter().filter(|n| n.role == Role::List) {
+        for row in &list.children {
+            let frame = row.frame;
+            if frame.height <= 0.0 || frame.y < list.frame.y || frame.bottom() > list.frame.bottom()
+            {
+                continue;
+            }
+            // What the row says: its own name, or else what the texts inside it say.
+            let told = if row.text().trim().is_empty() {
+                row.walk()
+                    .into_iter()
+                    .map(Node::text)
+                    .filter(|text| !text.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                row.text().to_string()
+            };
+            if told.trim().is_empty() {
+                continue;
+            }
+            let inside = words
+                .iter()
+                .filter(|word| {
+                    let (x, y) = (
+                        word.frame.x + word.frame.width / 2.0,
+                        word.frame.y + word.frame.height / 2.0,
+                    );
+                    x >= frame.x
+                        && x <= frame.x + frame.width
+                        && y >= frame.y
+                        && y <= frame.bottom()
+                })
+                .collect();
+            let read = written(inside);
+            if std::env::var_os("GLB_READER_TRACE").is_some() {
+                // For diagnosis, without what the row says: sizes and counts.
+                let mut one = Agreement::default();
+                one.count(&told, &read);
+                eprintln!(
+                    "row {:.0}x{:.0} at {:.0},{:.0}: told {} characters, read {}, in common {}",
+                    frame.width,
+                    frame.height,
+                    frame.x,
+                    frame.y,
+                    one.characters,
+                    read.chars().filter(|c| !c.is_whitespace()).count(),
+                    one.found
+                );
+            }
+            agreement.count(&told, &read);
+        }
+    }
+    agreement
+}
+
+/// LINE on an Android device, read both ways at once: what is on the screen and where comes
+/// from the app, as in [`AndroidLine`]; what it says comes from the picture of the screen. For
+/// the day an app still tells how its screen is laid out but no longer what it says, and a
+/// measure of how well the pictures can be read: with both at hand they can be compared.
+pub struct HybridPhone {
+    phone: AndroidLine,
+    recognizer: Box<dyn Recognizer>,
+    agreement: Agreement,
+}
+
+impl HybridPhone {
+    pub fn new(phone: AndroidLine, recognizer: Box<dyn Recognizer>) -> Self {
+        Self {
+            phone,
+            recognizer,
+            agreement: Agreement::default(),
+        }
+    }
+
+    fn see(&mut self, roots: &mut [Node]) -> Result<()> {
+        let png = self.phone.screenshot()?;
+        let words = self.recognizer.words(&png)?;
+        words_into(roots, &words, &mut self.agreement);
+        Ok(())
+    }
+}
+
+impl Screen for HybridPhone {
+    fn begin(&mut self) -> Result<()> {
+        self.phone.begin()
+    }
+
+    fn end(&mut self) {
+        self.phone.end();
+        let Agreement {
+            texts,
+            exact,
+            characters,
+            found,
+            ..
+        } = self.agreement;
+        if texts > 0 {
+            eprintln!(
+                "pictures against what the app tells: {exact} of {texts} texts letter for letter, \
+                 {found} of {characters} characters ({:.1}%)",
+                found as f64 * 100.0 / characters.max(1) as f64
+            );
+        }
+    }
+
+    fn today(&self) -> NaiveDate {
+        self.phone.today()
+    }
+
+    fn utc_offset_minutes(&self) -> Option<i32> {
+        self.phone.utc_offset_minutes()
+    }
+
+    fn read(&mut self) -> Result<Node> {
+        let mut root = self.phone.read()?;
+        self.see(std::slice::from_mut(&mut root))?;
+        Ok(root)
+    }
+
+    fn rows_in_view(&mut self, list: Frame) -> Result<Vec<Node>> {
+        let mut rows = self.phone.rows_in_view(list)?;
+        self.see(&mut rows)?;
+        Ok(rows)
+    }
+
+    fn press(&mut self, handle: usize) -> Result<()> {
+        self.phone.press(handle)
+    }
+
+    fn set_text(&mut self, handle: usize, text: &str) -> Result<()> {
+        self.phone.set_text(handle, text)
+    }
+
+    fn scroll(&mut self, list: Frame, distance: f64) -> Result<bool> {
+        self.phone.scroll(list, distance)
+    }
+
+    fn back(&mut self) -> Result<bool> {
+        Screen::back(&mut self.phone)
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "{}, its words read by {}",
+            self.phone.describe(),
+            self.recognizer.describe()
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::line::phone;
+
+    #[test]
+    fn words_go_to_the_element_they_lie_in() {
+        let text = |value: &str, x: f64, y: f64, width: f64, height: f64| Node {
+            role: Role::Text,
+            native_role: "android.widget.TextView".to_string(),
+            label: String::new(),
+            value: value.to_string(),
+            frame: Frame {
+                x,
+                y,
+                width,
+                height,
+            },
+            handle: 0,
+            children: Vec::new(),
+        };
+        let mut row = text("", 0.0, 0.0, 1000.0, 200.0);
+        row.role = Role::Row;
+        row.children = vec![
+            text("see you at nine", 100.0, 20.0, 600.0, 120.0),
+            text("09:05", 720.0, 100.0, 120.0, 40.0),
+            text("gone", 100.0, 150.0, 300.0, 40.0),
+        ];
+        let words = [
+            line("at", 290.0, 82.0, 60.0, 40.0),
+            line("see", 110.0, 30.0, 90.0, 40.0),
+            line("you", 210.0, 32.0, 90.0, 40.0),
+            line("nine", 110.0, 80.0, 120.0, 40.0),
+            line("09:05", 725.0, 102.0, 110.0, 36.0),
+            line("stray", 900.0, 10.0, 80.0, 30.0),
+        ];
+        let mut agreement = Agreement::default();
+        words_into(std::slice::from_mut(&mut row), &words, &mut agreement);
+        let values: Vec<&str> = row.children.iter().map(|n| n.value.as_str()).collect();
+        // The second line was found in another order than it is written, and one text not at
+        // all: what the app said about it is not kept.
+        assert_eq!(values, ["see you nine at", "09:05", ""]);
+        assert_eq!(
+            agreement,
+            Agreement {
+                texts: 3,
+                exact: 1,
+                characters: 12 + 5 + 4,
+                found: 10 + 5,
+                read: 12 + 5,
+            }
+        );
+    }
 
     fn line(text: &str, x: f64, y: f64, width: f64, height: f64) -> TextLine {
         TextLine {

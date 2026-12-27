@@ -336,6 +336,8 @@ impl CollectorManager {
             .or_else(|| has_chat_selection.then_some(st.logged_in_since).flatten());
         st.phase == CollectorPhase::LoggedIn
             && st.config.schedule_enabled
+            // Not while backups are set to come from somewhere else only.
+            && st.config.uses(glb_model::BackupSource::ChromeExtension)
             && has_chat_selection
             && st.config.paused_until.is_none_or(|until| until <= now)
             && ScheduleInput {

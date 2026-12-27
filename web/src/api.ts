@@ -282,6 +282,10 @@ export interface CollectorConfig {
   line_app_device?: LineAppDevice;
   line_app_android_serial?: string | null;
   line_app_method?: LineAppMethod;
+  /** Every source in use, where there is more than one; empty means `source` alone. */
+  sources?: BackupSource[];
+  /** Every LINE app that is read; empty means `line_app_device` alone. */
+  line_app_devices?: LineAppDevice[];
 }
 
 /** Where automatic backups take the chats from. */

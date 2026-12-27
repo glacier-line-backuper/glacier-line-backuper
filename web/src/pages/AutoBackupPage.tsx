@@ -24,7 +24,12 @@ export function AutoBackupPage({
   const connected =
     collector?.phase === "logged_in" || collector?.phase === "syncing";
   const historyGaps = collector?.history_gaps ?? [];
-  const fromLineApp = collector?.config.source === "line_app";
+  // Several sources may be in use at once; settings of before name only one.
+  const sources = collector?.config.sources?.length
+    ? collector.config.sources
+    : [collector?.config.source ?? "chrome_extension"];
+  const fromLineApp = sources.includes("line_app");
+  const fromChrome = sources.includes("chrome_extension");
   return (
     <div className="page-wrap">
       <h1 className="page-title">{t.autoTitle}</h1>
@@ -162,9 +167,10 @@ export function AutoBackupPage({
         <SourceCard collector={collector} collectorCtl={collectorCtl} />
       )}
 
-      {collector && fromLineApp ? (
+      {collector && fromLineApp && !(fromChrome && connected) && (
         <ScheduleCard collector={collector} collectorCtl={collectorCtl} />
-      ) : collector && connected ? (
+      )}
+      {!fromChrome ? null : collector && connected ? (
         <>
           <SessionCard collector={collector} collectorCtl={collectorCtl} />
           <ScheduleCard collector={collector} collectorCtl={collectorCtl} />

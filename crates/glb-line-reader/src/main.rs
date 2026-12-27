@@ -19,6 +19,41 @@ struct Cli {
     command: Command,
 }
 
+/// Read LINE's window both ways and say how far they agree.
+fn compare() -> Result<()> {
+    #[cfg(windows)]
+    {
+        use glb_line_reader::ui::Screen;
+        // SAFETY: set before anything else of this program runs beside it.
+        unsafe { std::env::set_var("GLB_READER_NO_COVER", "1") };
+        let mut line = glb_line_reader::windows::WinLine::connect()?;
+        line.begin()?;
+        let outcome = line.picture_against_window();
+        line.end();
+        let (agreement, language) = outcome?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "event": "compared",
+                "language": language,
+                "texts": agreement.texts,
+                "exact": agreement.exact,
+                "characters": agreement.characters,
+                "found": agreement.found,
+                "read": agreement.read,
+            })
+        );
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        anyhow::bail!(
+            "comparing the window with its picture is only there for LINE for Windows; on \
+             Android, --method hybrid tells the same at the end of a run"
+        )
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum Method {
     Auto,
@@ -26,6 +61,7 @@ enum Method {
     Export,
     Files,
     Ocr,
+    Hybrid,
 }
 
 /// The device chosen on the command line.
@@ -43,6 +79,9 @@ enum Command {
         #[arg(long)]
         unmasked: bool,
     },
+    /// Compare what LINE tells of its window with what can be read from a picture of it
+    /// (Windows): shows only how far the two agree, nothing of what the chats say
+    Compare,
     /// Read the chats and write one transcript file per chat into a folder
     Sync {
         /// The folder the transcripts go to
@@ -152,6 +191,7 @@ fn main() -> Result<()> {
     let _ = DEVICE.set(device);
     match cli.command {
         Command::Probe { unmasked } => probe(unmasked),
+        Command::Compare => compare(),
         Command::Sync {
             out,
             days,
@@ -399,7 +439,7 @@ fn sync(
         folder: out.clone(),
         saving: match method {
             Method::Export => Saving::Only,
-            Method::Screen | Method::Ocr => Saving::Never,
+            Method::Screen | Method::Ocr | Method::Hybrid => Saving::Never,
             // A phone's export needs what reading its files needs, and those were tried first.
             _ if android => Saving::Never,
             _ => Saving::Wanted,
@@ -411,6 +451,9 @@ fn sync(
         unsafe { std::env::set_var("GLB_READER_NO_COVER", "1") };
     }
     let mut number = 0usize;
+    // The clock of the device the app runs on, where that is not this computer: the times in
+    // what is read off it are that device's.
+    let clock = std::cell::Cell::new(None::<i32>);
     let mut take = |chat: Chat| -> Result<()> {
         number += 1;
         match chat {
@@ -420,6 +463,7 @@ fn sync(
                     "kind": "line-export",
                     "file": file.file_name().map(|n| n.to_string_lossy().to_string()),
                     "title": title,
+                    "utc_offset": clock.get(),
                 }),
             ),
             Chat::Read(transcript) => {
@@ -437,6 +481,7 @@ fn sync(
                         "lines": transcript.lines.len(),
                         "reached_start": transcript.reached_start,
                         "gaps": transcript.gaps,
+                        "utc_offset": clock.get(),
                     }),
                 );
             }
@@ -526,7 +571,7 @@ fn sync(
         anyhow::bail!("LINE's own files can only be read on an Android device (--android)");
     }
 
-    let (mut screen, source) = if method == Method::Ocr {
+    let (mut screen, source) = if matches!(method, Method::Ocr | Method::Hybrid) {
         let glb_line_reader::Device::Android(serial) = DEVICE.get().expect("set in main") else {
             anyhow::bail!(
                 "reading LINE from pictures of its screen is only there for an Android device \
@@ -535,9 +580,17 @@ fn sync(
         };
         let phone = glb_line_reader::android::AndroidLine::connect(serial.clone())?;
         let recognizer = glb_line_reader::ocr::Tesseract::new(&ocr.0, &ocr.1)?;
-        let screen: Box<dyn glb_line_reader::ui::Screen> = Box::new(
-            glb_line_reader::ocr::RecognizedPhone::new(phone, Box::new(recognizer)),
-        );
+        let screen: Box<dyn glb_line_reader::ui::Screen> = if method == Method::Hybrid {
+            Box::new(glb_line_reader::ocr::HybridPhone::new(
+                phone,
+                Box::new(recognizer),
+            ))
+        } else {
+            Box::new(glb_line_reader::ocr::RecognizedPhone::new(
+                phone,
+                Box::new(recognizer),
+            ))
+        };
         (screen, "line-android")
     } else {
         connect_desktop()?
@@ -549,6 +602,7 @@ fn sync(
             "method": match method {
                 Method::Export => "export",
                 Method::Ocr => "ocr",
+                Method::Hybrid => "hybrid",
                 // On a computer LINE is asked to save each chat; the screen is read only
                 // where a chat cannot be saved.
                 Method::Auto if !android => "export",
@@ -557,6 +611,7 @@ fn sync(
             "device": screen.describe(),
         }),
     );
+    clock.set(screen.utc_offset_minutes());
     let mut reader = Reader::new(screen.as_mut(), source, options, control());
     let read = reader.read_all(take)?;
     report("finished", serde_json::json!({ "chats": read }));

@@ -122,6 +122,10 @@ pub(crate) struct ImportTxtRequest {
     pub(crate) content: String,
     pub(crate) filename: Option<String>,
     pub(crate) chat_title: Option<String>,
+    /// How many minutes the clock the times were written by is ahead of world time, where
+    /// that is not this computer's.
+    #[serde(default)]
+    pub(crate) utc_offset_minutes: Option<i32>,
 }
 
 pub(crate) async fn import_txt(
@@ -160,6 +164,9 @@ fn parse_import(
 ) -> Result<glb_collector_txt::ParsedTxtChat> {
     let mut opts = ParseOptions {
         chat_title: non_blank(req.chat_title),
+        tz_offset: req
+            .utc_offset_minutes
+            .and_then(|minutes| chrono::FixedOffset::east_opt(minutes * 60)),
         ..Default::default()
     };
     let parsed = parse_line_txt(&req.content, req.filename.as_deref(), &opts)?;

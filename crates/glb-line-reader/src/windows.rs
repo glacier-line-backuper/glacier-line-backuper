@@ -77,6 +77,17 @@ fn text(value: windows::core::Result<BSTR>) -> String {
 }
 
 impl WinLine {
+    /// How far the text Windows recognizes in the picture of LINE's window agrees with what
+    /// LINE tells of the rows in view, and the language it was recognized in. Nothing is
+    /// pressed and no chat is opened.
+    pub fn picture_against_window(&mut self) -> Result<(crate::ocr::Agreement, String)> {
+        let root = self.read()?;
+        // Out of view the window draws nothing; give it a moment after it was brought back.
+        sleep(Duration::from_millis(400));
+        let (words, language) = crate::winocr::words_in(self.hwnd)?;
+        Ok((crate::ocr::rows_against(&root, &words), language))
+    }
+
     pub fn connect() -> Result<Self> {
         // SAFETY: plain calls into COM; the interfaces are released when they are dropped.
         unsafe {

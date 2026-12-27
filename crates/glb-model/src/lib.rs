@@ -381,6 +381,40 @@ pub struct CollectorConfig {
     /// How the reader reads the LINE app.
     #[serde(default)]
     pub line_app_method: LineAppMethod,
+    /// Every source automatic backups take chats from, where there is more than one. Empty
+    /// means `source` alone, which is how settings of before were written.
+    #[serde(default)]
+    pub sources: Vec<BackupSource>,
+    /// Every LINE app the reader reads, where there is more than one: the one on this computer
+    /// and the one on an Android device, one after the other. Empty means `line_app_device`
+    /// alone.
+    #[serde(default)]
+    pub line_app_devices: Vec<LineAppDevice>,
+}
+
+impl CollectorConfig {
+    /// Whether automatic backups take chats from this source.
+    pub fn uses(&self, source: BackupSource) -> bool {
+        if self.sources.is_empty() {
+            self.source == source
+        } else {
+            self.sources.contains(&source)
+        }
+    }
+
+    /// The LINE apps the reader reads, in the order they are read.
+    pub fn line_app_devices_in_use(&self) -> Vec<LineAppDevice> {
+        let mut devices = Vec::new();
+        for device in &self.line_app_devices {
+            if !devices.contains(device) {
+                devices.push(*device);
+            }
+        }
+        if devices.is_empty() {
+            devices.push(self.line_app_device);
+        }
+        devices
+    }
 }
 
 /// How the reader gets at the chats of the LINE app.
@@ -465,6 +499,8 @@ impl Default for CollectorConfig {
             line_app_device: LineAppDevice::default(),
             line_app_android_serial: None,
             line_app_method: LineAppMethod::default(),
+            sources: Vec::new(),
+            line_app_devices: Vec::new(),
         }
     }
 }
@@ -564,5 +600,37 @@ impl PauseMode {
             }
         };
         Some(until.fixed_offset())
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    #[test]
+    fn settings_of_before_name_one_source_and_one_device() {
+        let mut config = CollectorConfig::default();
+        assert!(config.uses(BackupSource::ChromeExtension));
+        assert!(!config.uses(BackupSource::LineApp));
+        assert_eq!(config.line_app_devices_in_use(), [LineAppDevice::Computer]);
+
+        config.source = BackupSource::LineApp;
+        config.line_app_device = LineAppDevice::Android;
+        assert!(config.uses(BackupSource::LineApp));
+        assert!(!config.uses(BackupSource::ChromeExtension));
+        assert_eq!(config.line_app_devices_in_use(), [LineAppDevice::Android]);
+
+        // Several at once, each read once, in the order given.
+        config.sources = vec![BackupSource::LineApp, BackupSource::ChromeExtension];
+        config.line_app_devices = vec![
+            LineAppDevice::Computer,
+            LineAppDevice::Android,
+            LineAppDevice::Computer,
+        ];
+        assert!(config.uses(BackupSource::LineApp) && config.uses(BackupSource::ChromeExtension));
+        assert_eq!(
+            config.line_app_devices_in_use(),
+            [LineAppDevice::Computer, LineAppDevice::Android]
+        );
     }
 }

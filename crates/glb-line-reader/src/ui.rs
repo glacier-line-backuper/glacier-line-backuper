@@ -129,6 +129,12 @@ pub trait Screen {
         Ok(false)
     }
 
+    /// How many minutes the clock of the device is ahead of world time, where the app runs on
+    /// another device than this program: the times it shows and writes are that device's.
+    fn utc_offset_minutes(&self) -> Option<i32> {
+        None
+    }
+
     /// A short name of the device and reader, for messages.
     /// The day it is where the app runs.
     fn today(&self) -> chrono::NaiveDate {

@@ -21,6 +21,8 @@ pub mod front;
 pub mod macos;
 #[cfg(windows)]
 pub mod windows;
+#[cfg(windows)]
+pub mod winocr;
 
 use anyhow::Result;
 

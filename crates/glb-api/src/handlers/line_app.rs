@@ -66,6 +66,8 @@ pub(crate) struct LineApp {
     status: Mutex<Status>,
     /// Takes what the running reader is told: `pause`, `resume`, `stop`.
     commands: Mutex<Option<tokio::sync::mpsc::UnboundedSender<&'static str>>>,
+    /// The user asked the run to stop: the devices still to come are left out too.
+    stopped: std::sync::atomic::AtomicBool,
 }
 
 impl LineApp {
@@ -124,6 +126,10 @@ struct Event {
     /// With `progress`: how many chats there are to read.
     #[serde(default)]
     total: usize,
+    /// With `chat`: how many minutes the clock of the device the chat was read on is ahead of
+    /// world time, where that is not this computer.
+    #[serde(default)]
+    utc_offset: Option<i32>,
 }
 
 /// A chat the reader read off the screen itself.
@@ -426,6 +432,7 @@ async fn take_in(
             content,
             filename: None,
             chat_title: title,
+            utc_offset_minutes: event.utc_offset,
         },
     )
     .await
@@ -453,20 +460,61 @@ struct Taken {
 }
 
 /// Where the reader keeps how far each chat was read: next to the index, not in the backup.
-fn known_path(state: &AppState) -> PathBuf {
-    state
-        .store()
-        .index_path()
-        .with_file_name("line-app-known.json")
+fn known_path(state: &AppState, device: LineAppDevice) -> PathBuf {
+    state.store().index_path().with_file_name(match device {
+        LineAppDevice::Computer => "line-app-known.json",
+        LineAppDevice::Android => "line-app-known-android.json",
+    })
+}
+
+/// Read every LINE app that is set up, one after the other. One that fails does not keep the
+/// next from being read; the first failure is what the run reports.
+async fn run_reader(state: &AppState, line_app: &LineApp, limits: Limits) -> Result<()> {
+    let config = state.collector().status().config;
+    let mut failure = None;
+    for device in config.line_app_devices_in_use() {
+        let mut config = config.clone();
+        config.line_app_device = device;
+        // A way of reading only a phone has falls back to the best on a computer.
+        if device == LineAppDevice::Computer
+            && matches!(
+                config.line_app_method,
+                glb_model::LineAppMethod::Files | glb_model::LineAppMethod::Ocr
+            )
+        {
+            config.line_app_method = glb_model::LineAppMethod::Auto;
+        }
+        if let Err(error) = run_device(state, line_app, limits, &config).await {
+            tracing::warn!("Backup from the LINE app ({device:?}) failed: {error:#}");
+            failure.get_or_insert(error);
+        }
+        if line_app
+            .stopped
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            break;
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 /// Run the reader once and take in what it reads. `days` limits it to chats with messages in the
 /// last so many days.
-async fn run_reader(state: &AppState, line_app: &LineApp, limits: Limits) -> Result<()> {
+async fn run_device(
+    state: &AppState,
+    line_app: &LineApp,
+    limits: Limits,
+    config: &CollectorConfig,
+) -> Result<()> {
     let reader = reader_path().context(
         "The reader for the LINE app (glb-line-reader) is not installed next to this program",
     )?;
-    let config = state.collector().status().config;
+    let device = config.line_app_device;
+    let failed_before = line_app
+        .lock()
+        .run
+        .as_ref()
+        .map_or(0, |run| run.failed_chats);
     let own_name = config
         .self_display_name
         .clone()
@@ -486,10 +534,10 @@ async fn run_reader(state: &AppState, line_app: &LineApp, limits: Limits) -> Res
     let outcome = async {
         let mut child = tokio::process::Command::new(&reader)
             .args(reader_arguments(
-                &config,
+                config,
                 &folder,
                 limits,
-                Some(&known_path(state)),
+                Some(&known_path(state, device)),
             ))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -588,9 +636,9 @@ async fn run_reader(state: &AppState, line_app: &LineApp, limits: Limits) -> Res
         .lock()
         .run
         .as_ref()
-        .is_some_and(|run| run.failed_chats > 0);
+        .is_some_and(|run| run.failed_chats > failed_before);
     if failed || outcome.is_err() {
-        let _ = tokio::fs::remove_file(known_path(state)).await;
+        let _ = tokio::fs::remove_file(known_path(state, device)).await;
     }
     outcome
 }
@@ -654,7 +702,7 @@ pub(crate) async fn schedule(state: AppState) {
         tokio::time::sleep(Duration::from_secs(60)).await;
         let config = state.collector().status().config;
         let now = Local::now().fixed_offset();
-        if config.source != BackupSource::LineApp
+        if !config.uses(BackupSource::LineApp)
             || !config.schedule_enabled
             || config.paused_until.is_some_and(|until| until > now)
         {
@@ -712,7 +760,9 @@ pub(crate) async fn sync(
         .into_bad_request());
     }
     if req.full && !state.line_app.lock().running {
-        let _ = tokio::fs::remove_file(known_path(&state)).await;
+        for device in [LineAppDevice::Computer, LineAppDevice::Android] {
+            let _ = tokio::fs::remove_file(known_path(&state, device)).await;
+        }
     }
     start(
         &state,
@@ -737,7 +787,12 @@ pub(crate) async fn resume(State(state): State<AppState>) -> Json<Status> {
 
 /// End the run after the chat it is reading; what was read stays.
 pub(crate) async fn stop(State(state): State<AppState>) -> Json<Status> {
-    state.line_app.tell("stop");
+    if state.line_app.tell("stop") {
+        state
+            .line_app
+            .stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     Json(state.line_app.snapshot())
 }
 

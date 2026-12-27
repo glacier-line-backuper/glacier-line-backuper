@@ -79,7 +79,8 @@ fn text_of(row: &Stored) -> Option<String> {
             }
             _ => "☎ 未接來電".to_string(),
         },
-        (_, 0) if !content.is_empty() => content.to_string(),
+        // Line breaks as LINE's own export writes them.
+        (_, 0) if !content.is_empty() => content.replace("\r\n", "\n"),
         (_, 1) => "[照片]".to_string(),
         (_, 2) => "[影片]".to_string(),
         (_, 3) => "[語音訊息]".to_string(),

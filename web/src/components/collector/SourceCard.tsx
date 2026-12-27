@@ -32,13 +32,32 @@ export function SourceCard({
 }: SourceCardProps) {
   const { t } = useApp();
   const cfg = collector.config;
-  const source: BackupSource = cfg.source ?? 'chrome_extension';
-  const device: LineAppDevice = cfg.line_app_device ?? 'computer';
+  const sources: BackupSource[] = cfg.sources?.length
+    ? cfg.sources
+    : [cfg.source ?? 'chrome_extension'];
+  const devices: LineAppDevice[] = cfg.line_app_devices?.length
+    ? cfg.line_app_devices
+    : [cfg.line_app_device ?? 'computer'];
+  const both = devices.includes('computer') && devices.includes('android');
+  const withAndroid = devices.includes('android');
+  // What is offered goes by the phone as soon as one is read: it can do more.
+  const device: LineAppDevice = withAndroid ? 'android' : 'computer';
   const method: LineAppMethod = cfg.line_app_method ?? 'auto';
   const [status, setStatus] = useState<LineAppStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [serial, setSerial] = useState(cfg.line_app_android_serial ?? '');
-  const fromApp = source === 'line_app';
+  const fromApp = sources.includes('line_app');
+  const fromChrome = sources.includes('chrome_extension');
+  // Sources are ticked on and off; the last one stays.
+  const toggle = (source: BackupSource) => {
+    const next = sources.includes(source)
+      ? sources.filter((s) => s !== source)
+      : [...sources, source];
+    if (next.length === 0) return;
+    // The LINE app first: older settings know one source only.
+    const first = next.includes('line_app') ? 'line_app' : next[0];
+    void updateConfig({ sources: next, source: first });
+  };
   const running = status?.running ?? false;
 
   const refresh = useCallback(async () => {
@@ -95,19 +114,19 @@ export function SourceCard({
       <div style={row}>
         <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
           <input
-            type="radio"
-            name="backup-source"
-            checked={!fromApp}
-            onChange={() => void updateConfig({ source: 'chrome_extension' })}
+            type="checkbox"
+            checked={fromChrome}
+            disabled={fromChrome && !fromApp}
+            onChange={() => toggle('chrome_extension')}
           />
           <span>{t.sourceChrome}</span>
         </label>
         <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
           <input
-            type="radio"
-            name="backup-source"
+            type="checkbox"
             checked={fromApp}
-            onChange={() => void updateConfig({ source: 'line_app' })}
+            disabled={fromApp && !fromChrome}
+            onChange={() => toggle('line_app')}
           />
           <span>{t.sourceLineApp}</span>
         </label>
@@ -119,11 +138,12 @@ export function SourceCard({
             <span>{t.sourceDevice}</span>
             <select
               className="select"
-              value={device}
+              value={both ? 'both' : device}
               onChange={(e) => {
-                const next = e.target.value as LineAppDevice;
+                const next = e.target.value as LineAppDevice | 'both';
                 void updateConfig({
-                  line_app_device: next,
+                  line_app_device: next === 'both' ? 'computer' : next,
+                  line_app_devices: next === 'both' ? ['computer', 'android'] : [],
                   // A way of reading the other device does not have falls back to the best.
                   line_app_method:
                     next === 'computer' && (method === 'files' || method === 'ocr')
@@ -134,6 +154,7 @@ export function SourceCard({
             >
               <option value="computer">{t.sourceDeviceComputer}</option>
               <option value="android">{t.sourceDeviceAndroid}</option>
+              <option value="both">{t.sourceDeviceBoth}</option>
             </select>
             {device === 'android' && (
               <input
@@ -168,7 +189,11 @@ export function SourceCard({
             </select>
           </div>
           <p style={{ fontSize: 13, color: 'var(--text-muted)', margin: '10px 0 0' }}>
-            {device === 'android' ? t.sourceHintAndroid : t.sourceHintComputer}
+            {both
+              ? `${t.sourceHintBoth} ${t.sourceHintComputer} ${t.sourceHintAndroid}`
+              : device === 'android'
+                ? t.sourceHintAndroid
+                : t.sourceHintComputer}
           </p>
 
           <div style={{ ...row, marginTop: 14 }}>

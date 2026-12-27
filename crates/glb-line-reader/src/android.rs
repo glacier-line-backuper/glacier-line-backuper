@@ -334,7 +334,35 @@ impl Screen for AndroidLine {
             }
             std::thread::sleep(std::time::Duration::from_secs(4));
         }
+        // A run that was cut short may have left a chat open: back to the chat list.
+        for _ in 0..3 {
+            let front = self
+                .shell("dumpsys activity activities | grep -m1 ResumedActivity")
+                .unwrap_or_default();
+            if !front.contains("ChatHistoryActivity") {
+                break;
+            }
+            self.back()?;
+            std::thread::sleep(std::time::Duration::from_millis(800));
+        }
         Ok(())
+    }
+
+    fn utc_offset_minutes(&self) -> Option<i32> {
+        // `+0800`, `-0330`.
+        let told = self.shell("date +%z").ok()?;
+        let told = told.trim();
+        let (sign, digits) = match told.split_at_checked(1)? {
+            ("+", digits) => (1, digits),
+            ("-", digits) => (-1, digits),
+            _ => return None,
+        };
+        if digits.len() != 4 {
+            return None;
+        }
+        let hours: i32 = digits[..2].parse().ok()?;
+        let minutes: i32 = digits[2..].parse().ok()?;
+        Some(sign * (hours * 60 + minutes))
     }
 
     fn today(&self) -> chrono::NaiveDate {
