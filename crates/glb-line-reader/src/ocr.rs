@@ -33,6 +33,11 @@ pub trait Recognizer {
     fn words(&mut self, png: &[u8]) -> Result<Vec<TextLine>> {
         self.lines(png)
     }
+    /// What the picture says at each of the given places, for a recognizer that reads one
+    /// place at a time and cannot tell where on a picture a text is. `None` from the others.
+    fn texts_at(&mut self, _png: &[u8], _frames: &[Frame]) -> Result<Option<Vec<String>>> {
+        Ok(None)
+    }
     fn describe(&self) -> String;
 }
 
@@ -128,7 +133,7 @@ fn is_wide(ch: char) -> bool {
 
 /// Put two pieces of text together as they were written: words of the Latin kind with a space
 /// between them, Chinese and Japanese without.
-fn join(left: &mut String, right: &str) {
+pub(crate) fn join(left: &mut String, right: &str) {
     let apart = match (left.chars().last(), right.chars().next()) {
         (Some(a), Some(b)) => !is_wide(a) && !is_wide(b),
         _ => false,
@@ -745,6 +750,14 @@ impl Screen for RecognizedPhone {
         Screen::back(&mut self.phone)
     }
 
+    fn scrolled(&self) -> Option<f64> {
+        self.phone.scrolled()
+    }
+
+    fn waits_for_rest(&self) -> bool {
+        self.phone.waits_for_rest()
+    }
+
     fn describe(&self) -> String {
         format!(
             "{}, read by {}",
@@ -955,6 +968,9 @@ pub struct HybridPhone {
     phone: AndroidLine,
     recognizer: Box<dyn Recognizer>,
     agreement: Agreement,
+    /// The same for each kind of element (by the name the app gives it), to see what the
+    /// pictures are read well for and what not.
+    by_kind: std::collections::HashMap<String, Agreement>,
 }
 
 impl HybridPhone {
@@ -963,11 +979,33 @@ impl HybridPhone {
             phone,
             recognizer,
             agreement: Agreement::default(),
+            by_kind: std::collections::HashMap::new(),
         }
     }
 
     fn see(&mut self, roots: &mut [Node]) -> Result<()> {
         let png = self.phone.screenshot()?;
+        {
+            let mut texts = Vec::new();
+            for root in roots.iter_mut() {
+                leaves(root, &mut texts);
+            }
+            let frames: Vec<Frame> = texts.iter().map(|node| node.frame).collect();
+            // A recognizer that reads one place at a time is shown each element for itself.
+            if let Some(read) = self.recognizer.texts_at(&png, &frames)? {
+                for (node, seen) in texts.into_iter().zip(read) {
+                    if !node.value.trim().is_empty() {
+                        self.agreement.count(&node.value, &seen);
+                        self.by_kind
+                            .entry(node.id().to_string())
+                            .or_default()
+                            .count(&node.value, &seen);
+                    }
+                    node.value = seen;
+                }
+                return Ok(());
+            }
+        }
         let words = self.recognizer.words(&png)?;
         words_into(roots, &words, &mut self.agreement);
         Ok(())
@@ -994,6 +1032,16 @@ impl Screen for HybridPhone {
                  {found} of {characters} characters ({:.1}%)",
                 found as f64 * 100.0 / characters.max(1) as f64
             );
+        }
+        if std::env::var_os("GLB_READER_TRACE").is_some() {
+            let mut kinds: Vec<_> = self.by_kind.iter().collect();
+            kinds.sort_by_key(|(_, a)| std::cmp::Reverse(a.characters));
+            for (kind, a) in kinds.into_iter().take(25) {
+                eprintln!(
+                    "  {kind}: {} of {} texts, {} of {} characters, {} read",
+                    a.exact, a.texts, a.found, a.characters, a.read
+                );
+            }
         }
     }
 
@@ -1031,6 +1079,14 @@ impl Screen for HybridPhone {
 
     fn back(&mut self) -> Result<bool> {
         Screen::back(&mut self.phone)
+    }
+
+    fn scrolled(&self) -> Option<f64> {
+        self.phone.scrolled()
+    }
+
+    fn waits_for_rest(&self) -> bool {
+        self.phone.waits_for_rest()
     }
 
     fn describe(&self) -> String {

@@ -94,6 +94,11 @@ fn recognizer(how: &str, languages: &str) -> Result<Box<dyn glb_line_reader::ocr
         #[cfg(not(target_os = "macos"))]
         anyhow::bail!("`--ocr macos` is the text recognition of macOS, and this is not a Mac");
     }
+    if how.trim().starts_with("http://") {
+        return Ok(Box::new(glb_line_reader::vlm::VisionModel::new(
+            how.trim(),
+        )?));
+    }
     Ok(Box::new(glb_line_reader::ocr::Tesseract::new(
         how, languages,
     )?))

@@ -12,6 +12,7 @@ pub mod known;
 pub mod line;
 pub mod ocr;
 pub mod ui;
+pub mod vlm;
 
 #[cfg(windows)]
 pub mod cover;

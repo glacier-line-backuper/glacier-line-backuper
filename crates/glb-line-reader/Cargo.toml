@@ -17,9 +17,9 @@ clap.workspace = true
 regex = "1.11"
 serde.workspace = true
 serde_json.workspace = true
+png = "0.18"
 
 [target.'cfg(windows)'.dependencies]
-png = "0.18"
 windows = { version = "0.62", features = [
     "Foundation",
     "Foundation_Collections",

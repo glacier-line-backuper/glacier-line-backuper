@@ -438,6 +438,8 @@ struct Strip {
     last: Vec<Seen>,
     /// Whether a look was taken in yet.
     begun: bool,
+    /// Whether how far the list moved before the look to come is known from the device.
+    sure: bool,
     /// How often a look shared no row with the one before, so that rows may be missing.
     gaps: usize,
 }
@@ -529,7 +531,10 @@ impl Strip {
         self.movement(now, expected).or_else(|| {
             // In the middle of a message higher than the list no row is in view as a whole,
             // and nothing can be found again: the list then went as far as the finger did.
-            (!whole(now) || !whole(&self.last)).then_some(expected)
+            // And where the device itself tells how far the list went, its word holds
+            // whether rows are found again or not: rows read from a picture may read
+            // differently each time.
+            (self.sure || !whole(now) || !whole(&self.last)).then_some(expected)
         })
     }
 
@@ -1574,6 +1579,7 @@ impl<'a> Reader<'a> {
             }
             // What the device tells is more exact than what the finger was asked to do.
             let expected = told.unwrap_or(asked);
+            strip.sure = told.is_some() && strip.begun;
             // The list went further than this look can be joined to the last one (LINE put
             // older messages in, or pictures took their room): go back towards the last look
             // until one joins, then on in smaller steps, rather than lose what lies between.
