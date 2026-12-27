@@ -971,6 +971,9 @@ pub struct HybridPhone {
     /// The same for each kind of element (by the name the app gives it), to see what the
     /// pictures are read well for and what not.
     by_kind: std::collections::HashMap<String, Agreement>,
+    /// How many elements lay under something else when they were looked at, and kept what
+    /// the app told of them.
+    covered: usize,
 }
 
 impl HybridPhone {
@@ -980,16 +983,28 @@ impl HybridPhone {
             recognizer,
             agreement: Agreement::default(),
             by_kind: std::collections::HashMap::new(),
+            covered: 0,
         }
     }
 
-    fn see(&mut self, roots: &mut [Node]) -> Result<()> {
+    /// `covers` is what lies over the elements on the screen: under it the picture shows the
+    /// cover, not the element, so such an element keeps the words the app told.
+    fn see(&mut self, roots: &mut [Node], covers: &[Frame]) -> Result<()> {
         let png = self.phone.screenshot()?;
+        let hidden = |frame: &Frame| covers.iter().any(|c| crate::android::overlap(c, frame));
+        let mut kept = Vec::new();
         {
             let mut texts = Vec::new();
             for root in roots.iter_mut() {
                 leaves(root, &mut texts);
             }
+            kept.extend(
+                texts
+                    .iter()
+                    .map(|node| hidden(&node.frame).then(|| node.value.clone())),
+            );
+            self.covered += kept.iter().flatten().count();
+            texts.retain(|node| !hidden(&node.frame));
             let frames: Vec<Frame> = texts.iter().map(|node| node.frame).collect();
             // A recognizer that reads one place at a time is shown each element for itself.
             if let Some(read) = self.recognizer.texts_at(&png, &frames)? {
@@ -1008,6 +1023,15 @@ impl HybridPhone {
         }
         let words = self.recognizer.words(&png)?;
         words_into(roots, &words, &mut self.agreement);
+        let mut texts = Vec::new();
+        for root in roots.iter_mut() {
+            leaves(root, &mut texts);
+        }
+        for (node, told) in texts.into_iter().zip(kept) {
+            if let Some(told) = told {
+                node.value = told;
+            }
+        }
         Ok(())
     }
 }
@@ -1033,6 +1057,12 @@ impl Screen for HybridPhone {
                 found as f64 * 100.0 / characters.max(1) as f64
             );
         }
+        if self.covered > 0 {
+            eprintln!(
+                "{} elements lay under something else on the screen and keep what the app told",
+                self.covered
+            );
+        }
         if std::env::var_os("GLB_READER_TRACE").is_some() {
             let mut kinds: Vec<_> = self.by_kind.iter().collect();
             kinds.sort_by_key(|(_, a)| std::cmp::Reverse(a.characters));
@@ -1055,13 +1085,14 @@ impl Screen for HybridPhone {
 
     fn read(&mut self) -> Result<Node> {
         let mut root = self.phone.read()?;
-        self.see(std::slice::from_mut(&mut root))?;
+        self.see(std::slice::from_mut(&mut root), &[])?;
         Ok(root)
     }
 
     fn rows_in_view(&mut self, list: Frame) -> Result<Vec<Node>> {
         let mut rows = self.phone.rows_in_view(list)?;
-        self.see(&mut rows)?;
+        let covers = self.phone.covers().to_vec();
+        self.see(&mut rows, &covers)?;
         Ok(rows)
     }
 

@@ -136,9 +136,18 @@ pub struct AndroidLine {
     scrolled: std::cell::Cell<Option<f64>>,
     /// Whether the last move of the list was one the device can tell the length of.
     dragged: std::cell::Cell<bool>,
+    /// What lay over the list whose rows were last handed out.
+    covers: Vec<Frame>,
+    /// The covers already named in the trace.
+    named: std::collections::HashSet<String>,
 }
 
 impl AndroidLine {
+    /// What lay over the list whose rows [`Screen::rows_in_view`] last handed out.
+    pub fn covers(&self) -> &[Frame] {
+        &self.covers
+    }
+
     /// Find the device. `serial` is needed when more than one is connected.
     pub fn connect(serial: Option<String>) -> Result<Self> {
         let adb = std::env::var("GLB_ADB").unwrap_or_else(|_| "adb".to_string());
@@ -147,6 +156,8 @@ impl AndroidLine {
             serial,
             frames: Vec::new(),
             latest: None,
+            covers: Vec::new(),
+            named: std::collections::HashSet::new(),
             helper: std::cell::RefCell::new(None),
             scrolled: std::cell::Cell::new(None),
             dragged: std::cell::Cell::new(false),
@@ -386,6 +397,31 @@ fn role_of(class: &str) -> Role {
     }
 }
 
+/// What lies over a list: in LINE an advertisement at the top of a community's chat, the bar
+/// of a new message at the bottom. Android still tells of the rows under them, where the
+/// picture of the screen shows the cover. These are the elements the app gave a name that
+/// come after the list in the tree (so are drawn later), overlap it and are not as large as
+/// it: what is as large as the list is a layer that holds such things, not one of them.
+pub fn covers_of(root: &Node, list: &Node) -> Vec<Frame> {
+    let all = root.walk();
+    let Some(at) = all.iter().position(|n| n.handle == list.handle) else {
+        return Vec::new();
+    };
+    let within = list.walk().len();
+    let l = list.frame;
+    all[at + within..]
+        .iter()
+        .filter(|n| !n.id().is_empty() && n.frame != l)
+        .map(|n| n.frame)
+        .filter(|f| f.width > 0.0 && f.height > 0.0 && overlap(f, &l))
+        .collect()
+}
+
+/// Whether two places share any of the screen.
+pub fn overlap(a: &Frame, b: &Frame) -> bool {
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.bottom() && b.y < a.bottom()
+}
+
 /// Turn Android's layout dump into the tree every reader shares.
 pub fn parse_dump(xml: &str, frames: &mut Vec<Frame>) -> Node {
     let mut stack: Vec<Node> = vec![Node {
@@ -574,10 +610,26 @@ impl Screen for AndroidLine {
             .filter(|n| n.role == Role::List)
             // Of lists in the same place the innermost holds the rows.
             .rev()
-            .min_by(|a, b| near(&a.frame).total_cmp(&near(&b.frame)))
-            .map(|n| n.children.clone())
-            .unwrap_or_default();
-        Ok(found)
+            .min_by(|a, b| near(&a.frame).total_cmp(&near(&b.frame)));
+        self.covers = found.map(|list| covers_of(&root, list)).unwrap_or_default();
+        if std::env::var_os("GLB_READER_TRACE").is_some() {
+            // Each kind of cover is named once, with where it was first seen.
+            for node in root.walk() {
+                let covers = self.covers.contains(&node.frame) && !node.id().is_empty();
+                if covers && self.named.insert(node.id().to_string()) {
+                    let f = node.frame;
+                    eprintln!(
+                        "over the list: {} at {},{} {}x{}",
+                        node.id(),
+                        f.x,
+                        f.y,
+                        f.width,
+                        f.height
+                    );
+                }
+            }
+        }
+        Ok(found.map(|n| n.children.clone()).unwrap_or_default())
     }
 
     fn press(&mut self, handle: usize) -> Result<()> {
@@ -765,5 +817,34 @@ mod tests {
         assert_eq!(list.children[0].children[0].value, "A & B");
         assert_eq!(list.children[1].label, "second");
         assert_eq!(frames[list.children[1].handle].y, 400.0);
+    }
+
+    #[test]
+    fn what_lies_over_a_list_is_told() {
+        let xml = r#"<hierarchy rotation="0"><node class="android.widget.FrameLayout" bounds="[0,0][1080,2400]">
+<node class="androidx.recyclerview.widget.RecyclerView" resource-id="x:id/chathistory_message_list" bounds="[0,270][1080,2203]">
+<node class="android.view.ViewGroup" bounds="[0,300][1080,400]"><node class="android.widget.TextView" resource-id="x:id/chat_ui_message_text" text="under" bounds="[100,310][500,390]" /></node>
+</node>
+<node class="android.widget.FrameLayout" resource-id="x:id/suggestion_area" bounds="[0,270][1080,2203]">
+<node class="android.widget.RelativeLayout" bounds="[0,270][1080,2203]" /></node>
+<node class="android.view.ViewGroup" resource-id="x:id/top_floating" bounds="[0,270][1080,533]">
+<node class="android.widget.TextView" resource-id="x:id/ad_title" text="buy" bounds="[273,320][985,374]" /></node>
+<node class="android.view.ViewGroup" bounds="[0,1751][1080,2203]">
+<node class="android.widget.RelativeLayout" resource-id="x:id/new_message" bounds="[0,2095][1080,2203]" /></node>
+<node class="android.widget.EditText" resource-id="x:id/input" bounds="[0,2203][1080,2400]" />
+</node></hierarchy>"#;
+        let mut frames = Vec::new();
+        let root = parse_dump(xml, &mut frames);
+        let list = root
+            .walk()
+            .into_iter()
+            .find(|n| n.role == Role::List)
+            .unwrap();
+        let covers = covers_of(&root, list);
+        // The layer as large as the list, the nameless holder and the field under the list
+        // are no covers; the advertisement, its title and the bar of a new message are.
+        let tops: Vec<f64> = covers.iter().map(|f| f.y).collect();
+        assert_eq!(tops, vec![270.0, 320.0, 2095.0]);
+        assert_eq!(covers[0].height, 263.0);
     }
 }
