@@ -296,6 +296,8 @@ export interface LineAppRun {
   /** How many chats the run is to read, where the reader can tell; 0 where it cannot. */
   total?: number;
   messages_added: number;
+  /** Photos, videos, voice messages and files that came with the messages. */
+  files_added?: number;
   failed_chats: number;
   error: string | null;
   /** The way of reading that was used in the end. */

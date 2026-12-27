@@ -60,7 +60,14 @@ pub fn chat_row(row: &Node, today: NaiveDate) -> Option<ChatRow> {
     Some(ChatRow {
         handle: row.handle,
         label: format!("{title} {members}").trim().to_string(),
-        fields: Vec::new(),
+        // What the row says about the latest message, for telling whether the chat was read
+        // as far as that: the title, the message, when it was written.
+        fields: match (value_of(&all, "last_message"), value_of(&all, "date")) {
+            (Some(message), Some(when)) => {
+                vec![title.clone(), message.to_string(), when.to_string()]
+            }
+            _ => Vec::new(),
+        },
         title: Some(title),
         unread: Some(all.iter().any(|n| n.id() == "unread_message_count")),
         last,

@@ -214,6 +214,9 @@ export function SourceCard({
                   .replace('{time}', formatTimestamp(run.finished_at))
                   .replace('{chats}', String(run.chats))
                   .replace('{added}', String(run.messages_added))}
+                {run.files_added
+                  ? ` ${t.sourceFilesAdded.replace('{n}', String(run.files_added))}`
+                  : ''}
                 {run.method && methodNames[run.method]
                   ? ` ${t.sourceUsedMethod.replace('{method}', methodNames[run.method].replace(/\s*[（(].*$/, ''))}`
                   : ''}

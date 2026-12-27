@@ -9,7 +9,7 @@
 //!
 //! Only copies of the databases are opened; nothing on the device is changed.
 
-use crate::line::{Chat, FORMAT, Line, Options, Transcript};
+use crate::line::{Chat, FORMAT, Line, Media, Options, Transcript};
 use anyhow::{Context, Result};
 use chrono::{Local, TimeZone};
 use rusqlite::{Connection, OpenFlags};
@@ -22,6 +22,11 @@ pub const DATABASES: [&str; 3] = ["naver_line", "contact", "square"];
 
 /// Where LINE keeps them on the device.
 pub const FOLDER: &str = "/data/data/jp.naver.line.android/databases";
+
+/// Where LINE keeps the photos, videos, voice messages and files it has fetched: a folder per
+/// chat, in it `messages/<name of the message>` for the file itself and the same name with
+/// `.thumb` for the small picture shown in the chat.
+pub const MEDIA_FOLDER: &str = "/sdcard/Android/data/jp.naver.line.android/files/chats";
 
 fn open(folder: &Path, name: &str) -> Result<Option<Connection>> {
     let path = folder.join(name);
@@ -48,6 +53,8 @@ fn parameters(raw: &str) -> HashMap<&str, &str> {
 
 /// One row of LINE's table of messages.
 struct Stored {
+    /// The number of the row: the app names the files of the message after it.
+    row: i64,
     id: Option<String>,
     kind: i64,
     attachment: i64,
@@ -101,12 +108,13 @@ fn rows_of(db: &Connection, chat: &str, since_ms: i64) -> Result<Vec<Stored>> {
     let mut query = db.prepare(
         "SELECT server_id, type, attachement_type, from_mid, content, \
                 CAST(created_time AS INTEGER), parameter, \
-                TRIM(COALESCE(location_name, '') || ' ' || COALESCE(location_address, '')) \
+                TRIM(COALESCE(location_name, '') || ' ' || COALESCE(location_address, '')), id \
          FROM chat_history WHERE chat_id = ?1 AND CAST(created_time AS INTEGER) >= ?2 \
          ORDER BY CAST(created_time AS INTEGER), id",
     )?;
     let rows = query.query_map((chat, since_ms), |row| {
         Ok(Stored {
+            row: row.get(8)?,
             id: row.get(0)?,
             kind: row.get::<_, Option<i64>>(1)?.unwrap_or(0),
             attachment: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
@@ -120,10 +128,53 @@ fn rows_of(db: &Connection, chat: &str, since_ms: i64) -> Result<Vec<Stored>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-fn to_lines(rows: Vec<Stored>, me: &str, name_of: &dyn Fn(&str) -> String) -> Vec<Line> {
+/// What kind of file a message is, by the number LINE stores with it, and the name the sender
+/// gave it.
+fn wanted_media(row: &Stored) -> Option<Wanted<'_>> {
+    let kind = match row.attachment {
+        1 => "image",
+        2 => "video",
+        3 => "audio",
+        14 => "file",
+        _ => return None,
+    };
+    let name = (kind == "file")
+        .then(|| {
+            parameters(row.parameter.as_deref().unwrap_or(""))
+                .get("FILE_NAME")
+                .copied()
+        })
+        .flatten()
+        .filter(|name| !name.is_empty());
+    Some(Wanted {
+        id: row.row.to_string(),
+        kind,
+        name,
+    })
+}
+
+/// A file of a message that is asked for.
+pub struct Wanted<'a> {
+    /// The number of the message in LINE's database; the app names its files after it.
+    pub id: String,
+    pub kind: &'static str,
+    pub name: Option<&'a str>,
+}
+
+/// Gets hold of the file of a message of a chat, if the device has it.
+pub type Fetch<'a> = dyn FnMut(&str, &Wanted) -> Option<Media> + 'a;
+
+fn to_lines(
+    rows: Vec<Stored>,
+    chat: &str,
+    me: &str,
+    name_of: &dyn Fn(&str) -> String,
+    fetch: &mut Fetch,
+) -> Vec<Line> {
     let mut lines = Vec::new();
     for row in rows {
         let Some(text) = text_of(&row) else { continue };
+        let media = wanted_media(&row).and_then(|wanted| fetch(chat, &wanted));
         let Some(when) = Local.timestamp_millis_opt(row.at).single() else {
             continue;
         };
@@ -140,6 +191,7 @@ fn to_lines(rows: Vec<Stored>, me: &str, name_of: &dyn Fn(&str) -> String) -> Ve
             text,
             id: row.id.filter(|id| !id.is_empty()),
             at: Some(row.at),
+            media,
         });
     }
     lines
@@ -200,6 +252,7 @@ pub fn read(
     folder: &Path,
     source: &str,
     options: &Options,
+    fetch: &mut Fetch,
     mut sink: impl FnMut(Chat) -> Result<()>,
 ) -> Result<usize> {
     let main = open(folder, "naver_line")?
@@ -307,7 +360,13 @@ pub fn read(
                     .cloned()
                     .unwrap_or_else(|| UNKNOWN.to_string())
             };
-            to_lines(rows_of(db, &chat.id, since_ms)?, &chat.me, &name_of)
+            to_lines(
+                rows_of(db, &chat.id, since_ms)?,
+                &chat.id,
+                &chat.me,
+                &name_of,
+                fetch,
+            )
         } else {
             let name_of = |mid: &str| {
                 people
@@ -316,7 +375,13 @@ pub fn read(
                     .cloned()
                     .unwrap_or_else(|| UNKNOWN.to_string())
             };
-            to_lines(rows_of(&main, &chat.id, since_ms)?, &chat.me, &name_of)
+            to_lines(
+                rows_of(&main, &chat.id, since_ms)?,
+                &chat.id,
+                &chat.me,
+                &name_of,
+                fetch,
+            )
         };
         if lines.is_empty() {
             continue;
@@ -407,7 +472,7 @@ mod tests {
 
     fn read_all(folder: &Path, options: &Options) -> Vec<Transcript> {
         let mut all = Vec::new();
-        read(folder, "line-android", options, |chat| {
+        read(folder, "line-android", options, &mut |_, _| None, |chat| {
             if let Chat::Read(transcript) = chat {
                 all.push(transcript);
             }
@@ -496,11 +561,59 @@ mod tests {
     }
 
     #[test]
+    fn the_files_of_messages_are_asked_for_by_the_name_of_the_message() {
+        let folder = copies();
+        let mut asked = Vec::new();
+        let mut all = Vec::new();
+        read(
+            folder.path(),
+            "line-android",
+            &Options::default(),
+            &mut |chat, wanted| {
+                asked.push(format!(
+                    "{chat} {} {} {:?}",
+                    wanted.id, wanted.kind, wanted.name
+                ));
+                Some(Media {
+                    file: "media-000001".to_string(),
+                    kind: wanted.kind,
+                    name: wanted.name.map(str::to_string),
+                    preview: false,
+                })
+            },
+            |chat| {
+                if let Chat::Read(transcript) = chat {
+                    all.push(transcript);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        // Only the message that is a file is asked for: stickers and calls have no file.
+        assert_eq!(asked, [r#"u-alice 4 file Some("plan.pdf")"#]);
+        let with_media: Vec<&Line> = all
+            .iter()
+            .flat_map(|t| &t.lines)
+            .filter(|line| line.media.is_some())
+            .collect();
+        assert_eq!(with_media.len(), 1);
+        assert_eq!(with_media[0].text, "[檔案] plan.pdf");
+        let json = serde_json::to_string(with_media[0]).unwrap();
+        assert!(json.contains(
+            r#""media":{"file":"media-000001","kind":"file","name":"plan.pdf","preview":false}"#
+        ));
+    }
+
+    #[test]
     fn without_the_database_it_says_so() {
         let folder = tempfile::tempdir().unwrap();
-        let error = read(folder.path(), "line-android", &Options::default(), |_| {
-            Ok(())
-        })
+        let error = read(
+            folder.path(),
+            "line-android",
+            &Options::default(),
+            &mut |_, _| None,
+            |_| Ok(()),
+        )
         .unwrap_err();
         assert!(error.to_string().contains("signed in"));
     }

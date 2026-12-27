@@ -452,6 +452,24 @@ pub struct Line {
     /// When the message was sent, in milliseconds since 1970, where the reader can tell it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<i64>,
+    /// The photo, video, voice message or file the message is, where the reader got hold of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media: Option<Media>,
+}
+
+/// A file that belongs to a message, handed over next to the transcript.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Media {
+    /// The name of the file in the folder the transcripts go to.
+    pub file: String,
+    /// `image`, `video`, `audio` or `file`.
+    pub kind: &'static str,
+    /// The name the sender gave the file, where there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Whether this is only the small picture the app shows in the chat, because the device
+    /// does not hold the original.
+    pub preview: bool,
 }
 
 /// One chat, as it is handed to the backup.
@@ -551,6 +569,7 @@ fn to_lines(
                     text,
                     id: None,
                     at: None,
+                    media: None,
                 });
             }
             Item::Notice(text) => {
@@ -565,6 +584,7 @@ fn to_lines(
                     text,
                     id: None,
                     at: None,
+                    media: None,
                 });
             }
         }

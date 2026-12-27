@@ -85,6 +85,9 @@ enum Command {
         /// Do not put a cover over LINE's window while its chats are read
         #[arg(long)]
         no_cover: bool,
+        /// Leave out photos, videos, voice messages and files: only what the chats say
+        #[arg(long)]
+        no_media: bool,
     },
     /// Show how the message list hands out its rows while it is moved (diagnosis, Mac only)
     Rows {
@@ -162,6 +165,7 @@ fn main() -> Result<()> {
             ocr_languages,
             state,
             no_cover,
+            no_media,
         } => sync(
             out,
             days,
@@ -174,6 +178,7 @@ fn main() -> Result<()> {
             (ocr, ocr_languages),
             state,
             no_cover,
+            no_media,
         ),
         Command::Chats { scroll } => chats(scroll),
         Command::Windows {
@@ -376,6 +381,7 @@ fn sync(
     ocr: (String, String),
     state: Option<std::path::PathBuf>,
     no_cover: bool,
+    no_media: bool,
 ) -> Result<()> {
     use glb_line_reader::line::{Chat, Options, Reader, Saving};
     let android = matches!(DEVICE.get(), Some(glb_line_reader::Device::Android(_)));
@@ -454,12 +460,58 @@ fn sync(
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&copies, std::fs::Permissions::from_mode(0o700))?;
         }
+        // The photos, videos, voice messages and files the device holds go next to the
+        // transcripts, each under a name of its own.
+        let mut held: Option<std::collections::HashMap<String, u64>> = None;
+        let mut fetched = 0usize;
+        let mut fetch = |chat: &str, wanted: &glb_line_reader::files::Wanted| {
+            const LARGEST: u64 = 512 * 1024 * 1024;
+            if no_media {
+                return None;
+            }
+            let held = held.get_or_insert_with(|| android.media_files());
+            if std::env::var_os("GLB_READER_TRACE").is_some() {
+                eprintln!(
+                    "media: {} files held, asked for {}/{} {}",
+                    held.len(),
+                    mask(chat),
+                    wanted.id,
+                    wanted.kind
+                );
+            }
+            let whole = held.get(&format!("{chat}/{}", wanted.id)).copied();
+            // Of a photo the small picture will do where the device does not hold the photo.
+            let (name, preview) = match whole {
+                Some(size) if size > 0 && size <= LARGEST => (wanted.id.clone(), false),
+                _ if wanted.kind == "image"
+                    && held.contains_key(&format!("{chat}/{}.thumb", wanted.id)) =>
+                {
+                    (format!("{}.thumb", wanted.id), true)
+                }
+                _ => return None,
+            };
+            let bytes = android
+                .media_file(chat, &name)
+                .ok()
+                .filter(|b| !b.is_empty())?;
+            fetched += 1;
+            let file = format!("media-{fetched:06}");
+            let partial = out.join(format!("{file}.part"));
+            std::fs::write(&partial, bytes).ok()?;
+            std::fs::rename(&partial, out.join(&file)).ok()?;
+            Some(glb_line_reader::line::Media {
+                file,
+                kind: wanted.kind,
+                name: wanted.name.map(str::to_string),
+                preview,
+            })
+        };
         let outcome = android.copy_files(&copies).and_then(|()| {
             report(
                 "started",
                 serde_json::json!({ "source": "line-android", "method": "files" }),
             );
-            glb_line_reader::files::read(&copies, "line-android", &options, &mut take)
+            glb_line_reader::files::read(&copies, "line-android", &options, &mut fetch, &mut take)
         });
         let _ = std::fs::remove_dir_all(&copies);
         match outcome {

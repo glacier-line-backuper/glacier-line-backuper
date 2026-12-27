@@ -129,6 +129,44 @@ impl AndroidLine {
         Ok(())
     }
 
+    /// The files LINE holds for the messages of its chats, as `chat/name` with their sizes.
+    /// Empty where the device does not let them be listed.
+    pub fn media_files(&self) -> std::collections::HashMap<String, u64> {
+        let Some(way) = self.as_owner() else {
+            return std::collections::HashMap::new();
+        };
+        let root = crate::files::MEDIA_FOLDER;
+        // One line per file: its size and its path below the folder.
+        let list = format!(
+            "cd {root} 2>/dev/null && find . -path \"./*/messages/*\" -type f -exec stat -c \"%s %n\" {{}} +"
+        );
+        let out = self.shell(&way.replace("{}", &list)).unwrap_or_default();
+        out.lines()
+            .filter_map(|line| {
+                let (size, path) = line.trim().split_once(' ')?;
+                let mut parts = path.strip_prefix("./")?.split('/');
+                let (chat, _, name) = (parts.next()?, parts.next()?, parts.next()?);
+                Some((format!("{chat}/{name}"), size.parse().ok()?))
+            })
+            .collect()
+    }
+
+    /// One of those files, byte for byte. The names come from LINE's own database; anything
+    /// but letters, digits and a dot is not taken, so that nothing else can be asked for.
+    pub fn media_file(&self, chat: &str, name: &str) -> Result<Vec<u8>> {
+        let plain = |text: &str| {
+            !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+        };
+        if !plain(chat) || !plain(name) || name.contains("..") {
+            bail!("not the name of a file of LINE's");
+        }
+        let way = self
+            .as_owner()
+            .context("this device does not let LINE's files be read")?;
+        let path = format!("{}/{chat}/messages/{name}", crate::files::MEDIA_FOLDER);
+        self.bytes(&way.replace("{}", &format!("cat {path}")))
+    }
+
     /// Press the Back key.
     pub fn back(&self) -> Result<()> {
         self.shell("input keyevent 4").map(drop)
