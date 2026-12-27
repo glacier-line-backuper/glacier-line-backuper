@@ -344,7 +344,10 @@ export function demoRequest(pathWithQuery: string, method: string, body: unknown
       return collector;
     case 'GET /line-app/status':
     case 'POST /line-app/sync':
-      return { available: false, running: false, run: null, last_success: null };
+    case 'POST /line-app/pause':
+    case 'POST /line-app/resume':
+    case 'POST /line-app/stop':
+      return { available: false, running: false, paused: false, run: null, last_success: null };
     case 'GET /collector/chats':
       return demoRemoteChats(chats);
     case 'POST /collector/config':

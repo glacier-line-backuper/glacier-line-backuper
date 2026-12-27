@@ -31,6 +31,8 @@ pub(crate) struct Run {
     pub started_at: Option<DateTime<FixedOffset>>,
     pub finished_at: Option<DateTime<FixedOffset>>,
     pub chats: usize,
+    /// How many chats this run is to read, where the reader can tell; 0 where it cannot.
+    pub total: usize,
     pub messages_added: usize,
     /// Chats that were read but could not be taken in.
     pub failed_chats: usize,
@@ -46,6 +48,8 @@ pub(crate) struct Status {
     /// Whether the reader program is there to be started.
     pub available: bool,
     pub running: bool,
+    /// Whether the run in progress stands still because the user asked for a pause.
+    pub paused: bool,
     /// The run in progress, or the last one.
     pub run: Option<Run>,
     /// When the last run that ended without an error ended.
@@ -56,11 +60,22 @@ pub(crate) struct Status {
 #[derive(Default)]
 pub(crate) struct LineApp {
     status: Mutex<Status>,
+    /// Takes what the running reader is told: `pause`, `resume`, `stop`.
+    commands: Mutex<Option<tokio::sync::mpsc::UnboundedSender<&'static str>>>,
 }
 
 impl LineApp {
     fn lock(&self) -> std::sync::MutexGuard<'_, Status> {
         self.status.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tell the running reader something. Whether there is one to tell.
+    fn tell(&self, command: &'static str) -> bool {
+        self.commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|commands| commands.send(command).is_ok())
     }
 
     fn snapshot(&self) -> Status {
@@ -102,6 +117,9 @@ struct Event {
     /// With `note`: what the reader has to say, such as why a way of reading did not work.
     #[serde(default)]
     text: Option<String>,
+    /// With `progress`: how many chats there are to read.
+    #[serde(default)]
+    total: usize,
 }
 
 /// A chat the reader read off the screen itself.
@@ -149,7 +167,12 @@ fn transcript_as_export(transcript: &Transcript, own_name: Option<&str>) -> Stri
 }
 
 /// The arguments the reader is started with for this configuration.
-fn reader_arguments(config: &CollectorConfig, out: &Path, days: Option<u32>) -> Vec<String> {
+fn reader_arguments(
+    config: &CollectorConfig,
+    out: &Path,
+    days: Option<u32>,
+    known: Option<&Path>,
+) -> Vec<String> {
     let mut arguments = Vec::new();
     if config.line_app_device == LineAppDevice::Android {
         arguments.push("--android".to_string());
@@ -185,6 +208,9 @@ fn reader_arguments(config: &CollectorConfig, out: &Path, days: Option<u32>) -> 
     }
     if config.preserve_unread_badge {
         arguments.push("--skip-unread".to_string());
+    }
+    if let Some(known) = known {
+        arguments.extend(["--state".to_string(), known.to_string_lossy().to_string()]);
     }
     arguments
 }
@@ -235,6 +261,14 @@ async fn take_in(
     Ok(result.appended_count)
 }
 
+/// Where the reader keeps how far each chat was read: next to the index, not in the backup.
+fn known_path(state: &AppState) -> PathBuf {
+    state
+        .store()
+        .index_path()
+        .with_file_name("line-app-known.json")
+}
+
 /// Run the reader once and take in what it reads. `days` limits it to chats with messages in the
 /// last so many days.
 async fn run_reader(state: &AppState, line_app: &LineApp, days: Option<u32>) -> Result<()> {
@@ -260,14 +294,39 @@ async fn run_reader(state: &AppState, line_app: &LineApp, days: Option<u32>) -> 
 
     let outcome = async {
         let mut child = tokio::process::Command::new(&reader)
-            .args(reader_arguments(&config, &folder, days))
-            .stdin(Stdio::null())
+            .args(reader_arguments(
+                &config,
+                &folder,
+                days,
+                Some(&known_path(state)),
+            ))
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .context("could not start the reader for the LINE app")?;
         let stdout = child.stdout.take().context("the reader has no output")?;
+        // What the user asks of the run (pause, resume, stop) goes to the reader as words.
+        let mut stdin = child.stdin.take().context("the reader takes no input")?;
+        let (commands, mut asked) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+        *line_app
+            .commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(commands);
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            while let Some(command) = asked.recv().await {
+                if stdin
+                    .write_all(format!("{command}\n").as_bytes())
+                    .await
+                    .is_err()
+                    || stdin.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+        });
         let mut stderr = child
             .stderr
             .take()
@@ -283,9 +342,13 @@ async fn run_reader(state: &AppState, line_app: &LineApp, days: Option<u32>) -> 
                 continue;
             };
             if event.event != "chat" {
-                let mut status = line_app.lock();
+                let mut guard = line_app.lock();
+                let status = &mut *guard;
                 let run = status.run.get_or_insert_with(Run::default);
                 match event.event.as_str() {
+                    "progress" => run.total = event.total,
+                    "paused" => status.paused = true,
+                    "resumed" => status.paused = false,
                     "started" => run.method = event.method,
                     "note" => {
                         tracing::warn!("The reader of the LINE app: {:?}", event.text);
@@ -322,7 +385,21 @@ async fn run_reader(state: &AppState, line_app: &LineApp, days: Option<u32>) -> 
         Ok(())
     }
     .await;
+    *line_app
+        .commands
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
     let _ = tokio::fs::remove_dir_all(&folder).await;
+    // The reader notes a chat as read once it has handed it over. One that could not be taken
+    // in would be left out from now on: rather read every chat again next time.
+    let failed = line_app
+        .lock()
+        .run
+        .as_ref()
+        .is_some_and(|run| run.failed_chats > 0);
+    if failed || outcome.is_err() {
+        let _ = tokio::fs::remove_file(known_path(state)).await;
+    }
     outcome
 }
 
@@ -346,6 +423,7 @@ fn start(state: &AppState, days: Option<u32>) -> bool {
         let now = Local::now().fixed_offset();
         let mut status = line_app.lock();
         status.running = false;
+        status.paused = false;
         let run = status.run.get_or_insert_with(Run::default);
         run.finished_at = Some(now);
         match outcome {
@@ -416,6 +494,9 @@ pub(crate) struct SyncRequest {
     /// Only chats with messages in the last so many days; all chats if absent.
     #[serde(default)]
     days: Option<u32>,
+    /// Read every chat again, also those nothing was written in since they were last read.
+    #[serde(default)]
+    full: bool,
 }
 
 pub(crate) async fn sync(
@@ -428,8 +509,28 @@ pub(crate) async fn sync(
         ))
         .into_bad_request());
     }
+    if req.full && !state.line_app.lock().running {
+        let _ = tokio::fs::remove_file(known_path(&state)).await;
+    }
     start(&state, req.days);
     Ok(Json(state.line_app.snapshot()))
+}
+
+/// Hold the run back after the chat it is reading: LINE is the user's until it goes on.
+pub(crate) async fn pause(State(state): State<AppState>) -> Json<Status> {
+    state.line_app.tell("pause");
+    Json(state.line_app.snapshot())
+}
+
+pub(crate) async fn resume(State(state): State<AppState>) -> Json<Status> {
+    state.line_app.tell("resume");
+    Json(state.line_app.snapshot())
+}
+
+/// End the run after the chat it is reading; what was read stays.
+pub(crate) async fn stop(State(state): State<AppState>) -> Json<Status> {
+    state.line_app.tell("stop");
+    Json(state.line_app.snapshot())
 }
 
 #[cfg(test)]
@@ -484,7 +585,7 @@ mod tests {
             preserve_unread_badge: true,
             ..CollectorConfig::default()
         };
-        let arguments = reader_arguments(&config, Path::new("/x"), Some(3));
+        let arguments = reader_arguments(&config, Path::new("/x"), Some(3), Some(Path::new("/k")));
         assert_eq!(
             arguments,
             [
@@ -497,7 +598,9 @@ mod tests {
                 "A",
                 "--exclude",
                 "B",
-                "--skip-unread"
+                "--skip-unread",
+                "--state",
+                "/k"
             ]
         );
     }
@@ -510,7 +613,7 @@ mod tests {
             ..CollectorConfig::default()
         };
         assert_eq!(
-            reader_arguments(&config, Path::new("/x"), None),
+            reader_arguments(&config, Path::new("/x"), None, None),
             [
                 "--android",
                 "--serial",

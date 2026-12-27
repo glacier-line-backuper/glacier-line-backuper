@@ -6,11 +6,17 @@
 //! (Mac, Windows, Android) is one small reader behind the same [`ui::Screen`].
 
 pub mod android;
+pub mod control;
 pub mod files;
+pub mod known;
 pub mod line;
 pub mod ocr;
 pub mod ui;
 
+#[cfg(windows)]
+pub mod cover;
+#[cfg(windows)]
+pub mod front;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(windows)]

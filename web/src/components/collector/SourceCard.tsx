@@ -65,6 +65,16 @@ export function SourceCard({
     }
   };
 
+  const steer = async (what: 'pause' | 'resume' | 'stop') => {
+    setError(null);
+    try {
+      setStatus(await api.steerLineApp(what));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+  const paused = running && (status?.paused ?? false);
+
   // What the device cannot do is not offered.
   const methods: LineAppMethod[] =
     device === 'android'
@@ -168,8 +178,31 @@ export function SourceCard({
               disabled={running || status?.available === false}
               onClick={() => void backUpNow()}
             >
-              {running ? t.sourceRunning : t.sourceBackUpNow}
+              {paused ? t.sourcePaused : running ? t.sourceRunning : t.sourceBackUpNow}
             </button>
+            {running && (
+              <>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void steer(paused ? 'resume' : 'pause')}
+                >
+                  {paused ? t.sourceResume : t.sourcePause}
+                </button>
+                <button type="button" className="btn" onClick={() => void steer('stop')}>
+                  {t.sourceStop}
+                </button>
+                {run && (
+                  <span style={{ color: 'var(--text-muted)', fontSize: 13 }}>
+                    {run.total
+                      ? t.sourceProgressOf
+                          .replace('{done}', String(run.chats + run.failed_chats))
+                          .replace('{total}', String(run.total))
+                      : t.sourceProgress.replace('{done}', String(run.chats + run.failed_chats))}
+                  </span>
+                )}
+              </>
+            )}
             {status?.available === false && (
               <span style={{ color: 'var(--danger, #c0392b)', fontSize: 13 }}>
                 {t.sourceReaderMissing}

@@ -15,7 +15,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
 };
@@ -27,9 +28,10 @@ use windows::Win32::UI::Accessibility::{
     UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, FindWindowExW, GetClassNameW, GetDlgCtrlID, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, PostMessageW, SW_SHOWNOACTIVATE, SendMessageW, ShowWindow, WM_CLOSE,
-    WM_COMMAND, WM_SETTEXT,
+    EnumChildWindows, FindWindowExW, GetClassNameW, GetDlgCtrlID, GetForegroundWindow,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, SendMessageW, ShowWindow, WM_CLOSE, WM_COMMAND, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETTEXT, WindowFromPoint,
 };
 use windows::core::{BOOL, BSTR, PCWSTR, w};
 
@@ -58,6 +60,16 @@ pub struct WinLine {
     process: u32,
     /// The elements of the latest reading, by handle.
     handles: Vec<IUIAutomationElement>,
+    /// What lets the user pause the run, and the cover that shows it over LINE's window.
+    control: Option<std::sync::Arc<crate::control::Control>>,
+    cover: Option<crate::cover::Cover>,
+    front: Option<crate::front::Watch>,
+    /// Whether LINE's window was put away when the run found it.
+    was_small: bool,
+    /// Where the lists of the latest reading are.
+    lists: Vec<Frame>,
+    /// How high the strip at the top of the window is that holds its own buttons.
+    title_bar: f64,
 }
 
 fn text(value: windows::core::Result<BSTR>) -> String {
@@ -96,6 +108,12 @@ impl WinLine {
                 hwnd,
                 process,
                 handles: Vec::new(),
+                control: None,
+                cover: None,
+                front: None,
+                was_small: false,
+                lists: Vec::new(),
+                title_bar: 0.0,
             })
         }
     }
@@ -177,28 +195,190 @@ impl WinLine {
             .context("that element is from an older reading of the window")
     }
 
-    /// LINE's other windows (a menu that is open), read like the main one.
-    fn other_windows(&mut self, class: &str) -> Vec<Node> {
-        // SAFETY: as in `connect`.
-        let tops = unsafe {
-            self.automation
-                .GetRootElement()
-                .map(|desktop| self.children(&desktop))
-                .unwrap_or_default()
-        };
+    /// LINE's windows of that kind (a menu that is open), other than the main one.
+    fn windows_of(&self, class: &str) -> Vec<(HWND, IUIAutomationElement)> {
+        let mut tops = Vec::new();
+        let mut after = None;
+        // SAFETY: as in `file_dialog`.
+        unsafe {
+            while let Ok(window) = FindWindowExW(None, after, PCWSTR::null(), PCWSTR::null()) {
+                let mut process = 0u32;
+                GetWindowThreadProcessId(window, Some(&mut process));
+                if process == self.process
+                    && window != self.hwnd
+                    && IsWindowVisible(window).as_bool()
+                {
+                    tops.push(window);
+                }
+                after = Some(window);
+            }
+        }
         let mut found = Vec::new();
         for top in tops {
             // SAFETY: as in `connect`.
-            let ours = unsafe {
-                top.CurrentProcessId()
-                    .is_ok_and(|id| u32::try_from(id).ok() == Some(self.process))
-                    && text(top.CurrentClassName()) == class
-            };
-            if ours {
-                found.push(self.node(top, 0));
+            let element = unsafe { self.automation.ElementFromHandle(top) };
+            let Ok(element) = element else { continue };
+            // SAFETY: as in `connect`.
+            let own = text(unsafe { element.CurrentClassName() });
+            if own == class {
+                found.push((top, element));
             }
         }
         found
+    }
+
+    /// LINE's other windows (a menu that is open), read like the main one.
+    fn other_windows(&mut self, class: &str) -> Vec<Node> {
+        self.windows_of(class)
+            .into_iter()
+            .map(|(_, element)| self.node(element, 0))
+            .collect()
+    }
+
+    /// Close the menus LINE has open. Told to the menus themselves: a click elsewhere would
+    /// be taken by whatever lies there.
+    fn close_menus(&self) {
+        for _ in 0..3 {
+            let menus = self.windows_of(MENU);
+            if menus.is_empty() {
+                return;
+            }
+            for (menu, _) in menus {
+                // SAFETY: as in `file_dialog`.
+                let _ = unsafe { PostMessageW(Some(menu), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+            sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// Press an element as a click of the mouse would, but told to LINE's window as messages:
+    /// the pointer stays where it is, and LINE is not let in front of what the user works in,
+    /// as it is when it is asked to act through UI Automation.
+    fn click(&self, handle: usize) -> Result<()> {
+        let element = self.element(handle)?;
+        // SAFETY: as in `connect`; the handles come from Windows and are only passed back.
+        unsafe {
+            let frame = element.CurrentBoundingRectangle()?;
+            let mut at = POINT {
+                x: (frame.left + frame.right) / 2,
+                y: (frame.top + frame.bottom) / 2,
+            };
+            let mut window = WindowFromPoint(at);
+            let mut process = 0u32;
+            GetWindowThreadProcessId(window, Some(&mut process));
+            if process != self.process {
+                // Something else lies over that place: the main window takes the click.
+                window = self.hwnd;
+            }
+            let _ = ScreenToClient(window, &mut at);
+            let place = LPARAM(((at.y as isize) << 16) | (at.x as isize & 0xffff));
+            PostMessageW(Some(window), WM_MOUSEMOVE, WPARAM(0), place)?;
+            PostMessageW(Some(window), WM_LBUTTONDOWN, WPARAM(1), place)?;
+            PostMessageW(Some(window), WM_LBUTTONUP, WPARAM(0), place)?;
+        }
+        Ok(())
+    }
+
+    /// Bring an element of a list into view by turning the wheel over its list, told to LINE's
+    /// window as messages. Whether it is in view then.
+    fn bring_into_view(&self, handle: usize) -> Result<bool> {
+        let element = self.element(handle)?;
+        for _ in 0..80 {
+            // SAFETY: as in `connect`.
+            let frame = unsafe { element.CurrentBoundingRectangle()? };
+            let (x, y) = (
+                f64::from(frame.left + frame.right) / 2.0,
+                f64::from(frame.top + frame.bottom) / 2.0,
+            );
+            // The list the element is in: the one it lies in from left to right.
+            let Some(list) = self
+                .lists
+                .iter()
+                .find(|list| x >= list.x && x < list.x + list.width)
+            else {
+                return Ok(true);
+            };
+            let margin = f64::from(frame.bottom - frame.top) / 2.0;
+            let off = if y < list.y + margin {
+                y - (list.y + margin)
+            } else if y > list.bottom() - margin {
+                y - (list.bottom() - margin)
+            } else {
+                return Ok(true);
+            };
+            // One notch of the wheel moves a list by a few rows; far away, several at once.
+            let notches = (off.abs() / 150.0).ceil().clamp(1.0, 12.0) as isize;
+            let turn = if off < 0.0 { 120 } else { -120 } * notches;
+            let (cx, cy) = (
+                (list.x + list.width / 2.0) as isize,
+                (list.y + list.height / 2.0) as isize,
+            );
+            // SAFETY: as in `file_dialog`.
+            unsafe {
+                PostMessageW(
+                    Some(self.hwnd),
+                    WM_MOUSEWHEEL,
+                    WPARAM(((turn & 0xffff) << 16) as usize),
+                    LPARAM((cy << 16) | (cx & 0xffff)),
+                )?;
+            }
+            sleep(Duration::from_millis(120));
+        }
+        Ok(false)
+    }
+
+    /// A window that is put away (minimized) cannot be worked with: LINE does not open its
+    /// menus then. It is shown again, without taking the keyboard from what the user is doing,
+    /// and put away again when the run is over.
+    fn show_behind(&mut self) {
+        // SAFETY: as in `file_dialog`.
+        unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                self.was_small = true;
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                sleep(Duration::from_millis(500));
+            }
+        }
+    }
+
+    fn hold_front(&self, hold: bool) {
+        if let Some(front) = &self.front {
+            front.hold(hold);
+        }
+    }
+
+    /// Ask an element to act, through UI Automation. LINE may come in front by that.
+    fn invoke(&self, handle: usize) -> Result<()> {
+        trace("pressed through UI Automation");
+        let element = self.element(handle)?;
+        // SAFETY: as in `connect`.
+        unsafe {
+            let pattern: IUIAutomationInvokePattern = element
+                .GetCurrentPatternAs(UIA_InvokePatternId)
+                .context("that element cannot be pressed")?;
+            pattern.Invoke()?;
+        }
+        Ok(())
+    }
+
+    /// Whether LINE has a window of that kind open within a moment.
+    fn opens(&self, class: &str) -> bool {
+        for _ in 0..7 {
+            sleep(Duration::from_millis(120));
+            if !self.windows_of(class).is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Press something that opens a window of LINE's (a menu, a dialog).
+    fn open_with(&mut self, handle: usize) -> Result<()> {
+        if std::env::var_os("GLB_READER_INVOKE").is_some() {
+            self.press(handle)
+        } else {
+            self.click(handle)
+        }
     }
 
     /// The file dialog LINE has open, if any.
@@ -225,37 +405,69 @@ impl WinLine {
             trace("no menu button");
             return Ok(None);
         };
-        self.press(menu)?;
+        // A menu left open would be closed by the click that is to open one.
+        self.close_menus();
+        // The menu closes when LINE is not in front any more: until its item is pressed, LINE
+        // may be in front.
+        self.hold_front(true);
+        if let Err(error) = self.open_with(menu) {
+            self.hold_front(false);
+            return Err(error);
+        }
         trace("menu pressed");
+        // LINE does not take the click everywhere (not in a window that is not maximized):
+        // then it is asked to act instead.
+        if !self.opens(MENU) && self.invoke(menu).is_err() {
+            self.hold_front(false);
+            return Ok(None);
+        }
         let mut item = None;
         let deadline = Instant::now() + Duration::from_secs(4);
-        while item.is_none() && Instant::now() < deadline {
-            sleep(Duration::from_millis(250));
-            item = self
-                .other_windows(MENU)
+        // How often the menu was read without finding the item: a menu that is there says
+        // all it has at once, so a second look is the last.
+        let mut without = 0;
+        while item.is_none() && without < 2 && Instant::now() < deadline {
+            sleep(Duration::from_millis(120));
+            let menus = self.other_windows(MENU);
+            item = menus
                 .iter()
                 .flat_map(|menu| menu.walk())
                 .find(|n| SAVE_CHAT_LABELS.contains(&n.text()))
                 .map(|n| n.handle);
+            if !menus.is_empty() {
+                without += 1;
+            }
         }
         let Some(item) = item else {
             // A chat without that item (an official account's, say), or a LINE in a language
             // not known here: close the menu again and say that it cannot be saved.
-            let _ = self.press(menu);
+            self.close_menus();
+            self.hold_front(false);
             return Ok(None);
         };
-        self.press(item)?;
+        let pressed = self.open_with(item);
+        self.hold_front(false);
+        pressed?;
         trace("save item pressed");
 
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(8);
+        let mut asked = false;
         let dialog = loop {
             if let Some(dialog) = self.file_dialog() {
                 break dialog;
             }
+            if !asked && started.elapsed() > Duration::from_millis(1200) {
+                // The click did not reach the item: ask it to act.
+                asked = true;
+                if !self.windows_of(MENU).is_empty() {
+                    let _ = self.invoke(item);
+                }
+            }
             if Instant::now() > deadline {
                 bail!("LINE did not ask where to save the chat");
             }
-            sleep(Duration::from_millis(200));
+            sleep(Duration::from_millis(100));
         };
         trace("dialog found");
         let target = folder.join(format!("{name}.txt"));
@@ -362,27 +574,70 @@ fn plain_path(path: &Path) -> String {
 
 impl Screen for WinLine {
     fn begin(&mut self) -> Result<()> {
-        // SAFETY: as in `file_dialog`.
-        unsafe {
-            if IsIconic(self.hwnd).as_bool() {
-                // Shown again, but without taking the keyboard from what the user is doing.
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                sleep(Duration::from_millis(500));
-            }
+        if self.front.is_none() {
+            self.front = Some(crate::front::Watch::over(
+                self.process,
+                self.control.clone(),
+            ));
         }
+        self.show_behind();
         self.tidy();
+        if self.cover.is_none()
+            && std::env::var_os("GLB_READER_NO_COVER").is_none()
+            && let Some(control) = &self.control
+        {
+            self.cover = crate::cover::Cover::over(self.hwnd, std::sync::Arc::clone(control));
+        }
         Ok(())
     }
 
     fn end(&mut self) {
         self.tidy();
+        self.cover = None;
+        // A moment more, for what LINE does after the last chat.
+        sleep(Duration::from_millis(1500));
+        self.front = None;
+        // SAFETY: as in `file_dialog`.
+        unsafe {
+            // Put away again, if it was put away and the user did not turn to it meanwhile.
+            if self.was_small && GetForegroundWindow() != self.hwnd {
+                let _ = ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE);
+            }
+        }
+        self.was_small = false;
+    }
+
+    fn attach(&mut self, control: std::sync::Arc<crate::control::Control>) {
+        self.control = Some(control);
+    }
+
+    fn tells_all_rows(&self) -> bool {
+        true
     }
 
     fn read(&mut self) -> Result<Node> {
+        self.show_behind();
         self.handles.clear();
         let window = self.window.clone();
         let mut root = self.node(window, 0);
         root.role = Role::Window;
+        self.lists = root
+            .walk()
+            .into_iter()
+            .filter(|n| n.role == Role::List && n.frame.width > 50.0 && n.frame.height > 50.0)
+            .map(|n| n.frame)
+            .collect();
+        // The strip at the top with the buttons of the window itself stays the user's.
+        let top = root.frame.y;
+        self.title_bar = root
+            .walk()
+            .into_iter()
+            .filter(|n| n.role == Role::Button && n.frame.y - top < 12.0 && n.frame.height < 60.0)
+            .map(|n| n.frame.bottom() - top)
+            .fold(0.0, f64::max);
+        if let Some(cover) = &self.cover {
+            cover.leave_top(self.title_bar as i32);
+        }
         Ok(root)
     }
 
@@ -400,15 +655,15 @@ impl Screen for WinLine {
     }
 
     fn press(&mut self, handle: usize) -> Result<()> {
-        let element = self.element(handle)?;
-        // SAFETY: as in `connect`.
-        unsafe {
-            let pattern: IUIAutomationInvokePattern = element
-                .GetCurrentPatternAs(UIA_InvokePatternId)
-                .context("that element cannot be pressed")?;
-            pattern.Invoke()?;
+        // As a click told to the window where that can be done: asked to act through UI
+        // Automation, LINE comes in front of what the user works in.
+        if std::env::var_os("GLB_READER_INVOKE").is_none()
+            && self.bring_into_view(handle).unwrap_or(false)
+            && self.click(handle).is_ok()
+        {
+            return Ok(());
         }
-        Ok(())
+        self.invoke(handle)
     }
 
     fn set_text(&mut self, handle: usize, text: &str) -> Result<()> {

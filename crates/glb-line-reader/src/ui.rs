@@ -89,6 +89,15 @@ pub trait Screen {
     /// Put back what [`Screen::begin`] changed.
     fn end(&mut self) {}
 
+    /// Take what lets the user pause the run, on a device where the reader shows that itself
+    /// (a cover over LINE's window). Called before [`Screen::begin`].
+    fn attach(&mut self, _control: std::sync::Arc<crate::control::Control>) {}
+
+    /// Whether [`Screen::rows_in_view`] hands out every row of a list, not only those in view.
+    fn tells_all_rows(&self) -> bool {
+        false
+    }
+
     /// Read LINE's main window: what its parts are and where. The rows of its lists are not
     /// to be taken from here but from [`Screen::rows_in_view`].
     fn read(&mut self) -> Result<Node>;

@@ -3,6 +3,8 @@
 pub mod parse;
 pub mod phone;
 
+use crate::control::Control;
+use crate::known::Known;
 use crate::ui::{Frame, Node, Role, Screen};
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
@@ -10,7 +12,7 @@ use parse::{Item, Sender};
 use regex::Regex;
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -48,7 +50,7 @@ impl ChatRow {
         Self::of_label(node.handle, node.text())
     }
 
-    fn of_label(handle: usize, label: &str) -> Self {
+    pub(crate) fn of_label(handle: usize, label: &str) -> Self {
         let fields: Vec<String> = label.split(", ").map(str::to_string).collect();
         Self {
             handle,
@@ -60,9 +62,17 @@ impl ChatRow {
         }
     }
 
+    /// The parts of a one-sentence description; none where the app tells the parts itself.
+    pub(crate) fn fields(&self) -> &[String] {
+        &self.fields
+    }
+
     /// The title, as far as the row lets it be told from the rest.
     pub fn title_hint(&self) -> &str {
-        self.title.as_deref().unwrap_or(&self.fields[0])
+        match &self.title {
+            Some(title) => title,
+            None => self.fields.first().map_or("", String::as_str),
+        }
     }
 
     /// Whether this is the chat with that title.
@@ -585,6 +595,9 @@ pub struct Options {
     /// Whether to have LINE save a chat as a text file itself (`Wanted`: where it can, `Only`:
     /// or not at all) or to read the chat off the screen.
     pub saving: Saving,
+    /// The file that keeps what the chat list said about each chat when it was read, so that
+    /// a chat nothing was written in since is left out. `None`: every chat is read.
+    pub known: Option<PathBuf>,
 }
 
 /// Whether LINE is asked to write a chat into a text file itself.
@@ -606,8 +619,9 @@ pub struct Reader<'a> {
     screen: &'a mut dyn Screen,
     source: String,
     options: Options,
-    /// Told about progress, one sentence at a time.
-    progress: Box<dyn FnMut(&str) + 'a>,
+    /// Lets the run be paused and tells how far it is.
+    control: Arc<Control>,
+    known: Known,
     today: NaiveDate,
     screen_width: f64,
 }
@@ -617,13 +631,14 @@ impl<'a> Reader<'a> {
         screen: &'a mut dyn Screen,
         source: &str,
         options: Options,
-        progress: impl FnMut(&str) + 'a,
+        control: Arc<Control>,
     ) -> Self {
         Self {
             screen,
             source: source.to_string(),
+            known: Known::load(options.known.clone()),
             options,
-            progress: Box::new(progress),
+            control,
             today: chrono::Local::now().date_naive(),
             screen_width: 0.0,
         }
@@ -640,6 +655,9 @@ impl<'a> Reader<'a> {
         if self.options.skip_unread && row.may_have_unread() {
             return false;
         }
+        if self.known.unchanged(row, self.today) {
+            return false;
+        }
         match (self.options.since, row.last_date()) {
             (Some(since), Some(last)) => last >= since,
             _ => true,
@@ -648,11 +666,37 @@ impl<'a> Reader<'a> {
 
     /// Read every wanted chat and hand each to `sink` as soon as it is read.
     pub fn read_all(&mut self, mut sink: impl FnMut(Chat) -> Result<()>) -> Result<usize> {
+        self.screen.attach(Arc::clone(&self.control));
         self.screen.begin()?;
         self.today = self.screen.today();
         let outcome = self.read_chats(&mut sink);
         self.screen.end();
         outcome
+    }
+
+    /// Between two chats: stand still while a pause is wanted. `true` if the run is to end.
+    fn pause_point(&mut self) -> Result<bool> {
+        let passed = self.control.between_chats();
+        if passed.waited && !passed.stop {
+            // The user had LINE meanwhile: it may show anything now.
+            self.screen.begin()?;
+        }
+        Ok(passed.stop)
+    }
+
+    /// Hand a chat that was read on, and note how far its row says it is read.
+    fn hand_over(
+        &mut self,
+        row: &ChatRow,
+        chat: Chat,
+        done: usize,
+        total: usize,
+        sink: &mut dyn FnMut(Chat) -> Result<()>,
+    ) -> Result<()> {
+        sink(chat)?;
+        self.known.note(row, self.today)?;
+        self.control.set_progress(done, total.max(done));
+        Ok(())
     }
 
     /// Where the parts of the window are, and the title of the open chat.
@@ -709,6 +753,9 @@ impl<'a> Reader<'a> {
         let titles = self.options.only.clone();
         let mut done = 0;
         for (index, title) in titles.iter().enumerate() {
+            if self.pause_point()? {
+                break;
+            }
             if !self.search(title)? {
                 if index == 0 {
                     return Ok(None);
@@ -731,11 +778,10 @@ impl<'a> Reader<'a> {
             let found = rows
                 .iter()
                 .find(|row| row.is_titled(title) && self.wanted(row));
-            if let Some(row) = found {
+            if let Some(row) = found.cloned() {
                 done += 1;
-                let chat = self.read_chat(row, done)?;
-                (self.progress)(&format!("read chat {done}"));
-                sink(chat)?;
+                let chat = self.read_chat(&row, done)?;
+                self.hand_over(&row, chat, done, titles.len(), sink)?;
             }
         }
         self.search("")?;
@@ -756,17 +802,30 @@ impl<'a> Reader<'a> {
         let mut done: Vec<String> = Vec::new();
         let mut unchanged = 0;
         let mut before: Vec<String> = Vec::new();
+        // How many chats there are to read, where the app tells all of them at once.
+        let mut total = 0;
         loop {
+            if self.pause_point()? {
+                break;
+            }
             let list = self.show_chat_list()?;
             let rows = self.chat_rows(list)?;
+            if self.screen.tells_all_rows() {
+                let left = rows
+                    .iter()
+                    .filter(|row| !done.contains(&row.label) && self.wanted(row))
+                    .count();
+                total = (done.len() + left).min(self.options.max_chats.unwrap_or(usize::MAX));
+                self.control.set_progress(done.len(), total);
+            }
             let next = rows
                 .iter()
-                .find(|row| !done.contains(&row.label) && self.wanted(row));
+                .find(|row| !done.contains(&row.label) && self.wanted(row))
+                .cloned();
             if let Some(row) = next {
                 done.push(row.label.clone());
-                let chat = self.read_chat(row, done.len())?;
-                (self.progress)(&format!("read chat {}", done.len()));
-                sink(chat)?;
+                let chat = self.read_chat(&row, done.len())?;
+                self.hand_over(&row, chat, done.len(), total, sink)?;
                 let all_named =
                     !self.options.only.is_empty() && done.len() >= self.options.only.len();
                 if all_named || self.options.max_chats.is_some_and(|max| done.len() >= max) {

@@ -78,6 +78,13 @@ enum Command {
         /// For `--method ocr`: the languages of the chats, as Tesseract names them
         #[arg(long, default_value = "chi_tra+eng", env = "GLB_OCR_LANGUAGES")]
         ocr_languages: String,
+        /// A file to keep how far each chat was read, so that a chat nothing was written in
+        /// since the last run is left out
+        #[arg(long)]
+        state: Option<std::path::PathBuf>,
+        /// Do not put a cover over LINE's window while its chats are read
+        #[arg(long)]
+        no_cover: bool,
     },
     /// Show how the message list hands out its rows while it is moved (diagnosis, Mac only)
     Rows {
@@ -153,6 +160,8 @@ fn main() -> Result<()> {
             method,
             ocr,
             ocr_languages,
+            state,
+            no_cover,
         } => sync(
             out,
             days,
@@ -163,6 +172,8 @@ fn main() -> Result<()> {
             chat_seconds,
             method,
             (ocr, ocr_languages),
+            state,
+            no_cover,
         ),
         Command::Chats { scroll } => chats(scroll),
         Command::Windows {
@@ -325,6 +336,33 @@ fn report(event: &str, fields: serde_json::Value) {
     println!("{object}");
 }
 
+/// What lets a run be paused: told about on the output, steered through the input, where the
+/// program that started this one writes `pause`, `resume` or `stop`, one word per line.
+fn control() -> std::sync::Arc<glb_line_reader::control::Control> {
+    use glb_line_reader::control::{Control, Notice};
+    let control = std::sync::Arc::new(Control::new(|notice| match notice {
+        Notice::Paused => report("paused", serde_json::json!({})),
+        Notice::Resumed => report("resumed", serde_json::json!({})),
+        Notice::Progress { done, total } => report(
+            "progress",
+            serde_json::json!({ "done": done, "total": total }),
+        ),
+    }));
+    let steered = std::sync::Arc::clone(&control);
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else { break };
+            match line.trim() {
+                "pause" => steered.want_pause(true),
+                "resume" => steered.want_pause(false),
+                "stop" => steered.want_stop(),
+                _ => {}
+            }
+        }
+    });
+    control
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync(
     out: std::path::PathBuf,
@@ -336,6 +374,8 @@ fn sync(
     chat_seconds: Option<u64>,
     method: Method,
     ocr: (String, String),
+    state: Option<std::path::PathBuf>,
+    no_cover: bool,
 ) -> Result<()> {
     use glb_line_reader::line::{Chat, Options, Reader, Saving};
     let android = matches!(DEVICE.get(), Some(glb_line_reader::Device::Android(_)));
@@ -358,7 +398,12 @@ fn sync(
             _ if android => Saving::Never,
             _ => Saving::Wanted,
         },
+        known: state,
     };
+    if no_cover {
+        // SAFETY: nothing else runs yet that could read the environment at the same time.
+        unsafe { std::env::set_var("GLB_READER_NO_COVER", "1") };
+    }
     let mut number = 0usize;
     let mut take = |chat: Chat| -> Result<()> {
         number += 1;
@@ -460,7 +505,7 @@ fn sync(
             "device": screen.describe(),
         }),
     );
-    let mut reader = Reader::new(screen.as_mut(), source, options, |_| {});
+    let mut reader = Reader::new(screen.as_mut(), source, options, control());
     let read = reader.read_all(take)?;
     report("finished", serde_json::json!({ "chats": read }));
     Ok(())

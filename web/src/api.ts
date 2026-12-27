@@ -293,6 +293,8 @@ export interface LineAppRun {
   started_at: string | null;
   finished_at: string | null;
   chats: number;
+  /** How many chats the run is to read, where the reader can tell; 0 where it cannot. */
+  total?: number;
   messages_added: number;
   failed_chats: number;
   error: string | null;
@@ -306,6 +308,8 @@ export interface LineAppStatus {
   /** Whether the reader program is installed next to this one. */
   available: boolean;
   running: boolean;
+  /** Whether the run stands still because a pause was asked for. */
+  paused?: boolean;
   run: LineAppRun | null;
   last_success: string | null;
 }
@@ -787,6 +791,9 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({}),
     }),
+  /** Hold the run back (`pause`), let it go on (`resume`) or end it (`stop`). */
+  steerLineApp: (what: 'pause' | 'resume' | 'stop') =>
+    apiFetch<LineAppStatus>(`/api/line-app/${what}`, { method: 'POST' }),
   startCollectorLogin: () =>
     apiFetch<CollectorStatus>('/api/collector/login', { method: 'POST' }),
   stopCollectorLogout: () =>
