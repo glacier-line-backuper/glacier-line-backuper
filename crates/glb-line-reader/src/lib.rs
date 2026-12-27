@@ -1,0 +1,81 @@
+//! Reads chats from the LINE app that is signed in on this device.
+//!
+//! The reader is a program of its own, outside Glacier Line Backuper: it looks at LINE's screen
+//! the way a screen reader does and hands what it read to the backup as chat transcripts. So a
+//! change in LINE's app needs a new reader, not a new backup program, and each kind of device
+//! (Mac, Windows, Android) is one small reader behind the same [`ui::Screen`].
+
+pub mod android;
+pub mod files;
+pub mod line;
+pub mod ui;
+
+#[cfg(target_os = "macos")]
+pub mod macos;
+
+use anyhow::Result;
+
+/// Which LINE app to read.
+#[derive(Debug, Clone, Default)]
+pub enum Device {
+    /// The LINE app of this computer.
+    #[default]
+    Desktop,
+    /// LINE on an Android device reached through `adb`; the serial number if several are
+    /// connected.
+    Android(Option<String>),
+}
+
+/// Connect to a LINE app; with it comes the name its transcripts are marked with.
+pub fn connect(device: &Device) -> Result<(Box<dyn ui::Screen>, &'static str)> {
+    match device {
+        Device::Android(serial) => Ok((
+            Box::new(android::AndroidLine::connect(serial.clone())?),
+            "line-android",
+        )),
+        Device::Desktop => connect_desktop(),
+    }
+}
+
+/// The LINE app of this computer.
+pub fn connect_desktop() -> Result<(Box<dyn ui::Screen>, &'static str)> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok((Box::new(macos::MacLine::connect()?), "line-mac"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        anyhow::bail!("reading the LINE app is not available on this system yet")
+    }
+}
+
+/// Text with its letters and digits replaced, so that a screen can be shown for diagnosis
+/// without showing what the chats say. Punctuation stays: it is what the formats are told by.
+pub fn mask(text: &str) -> String {
+    let mut out = String::new();
+    let mut run = (' ', 0usize);
+    for ch in text.chars() {
+        let masked = if ch.is_numeric() {
+            '9'
+        } else if ch.is_alphabetic() {
+            if (ch as u32) > 0x2E80 { '字' } else { 'x' }
+        } else if ch == '\n' {
+            '⏎'
+        } else {
+            ch
+        };
+        if masked == run.0 && matches!(masked, 'x' | '字') {
+            run.1 += 1;
+            if run.1 == 5 {
+                out.push('…');
+            }
+            if run.1 >= 5 {
+                continue;
+            }
+        } else {
+            run = (masked, 1);
+        }
+        out.push(masked);
+    }
+    out
+}

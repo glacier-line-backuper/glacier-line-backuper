@@ -1,0 +1,409 @@
+//! LINE on a phone or tablet: one screen at a time, and every element named by the app.
+//!
+//! The chat list and a chat are two screens, with the Back key between them. Android tells the
+//! name the app gives each element (`chat_ui_row_timestamp`), so a row is taken apart by those
+//! names, not by where things are or by the language of the interface.
+
+use super::parse::{self, Item, Sender};
+use super::{ChatRow, Window};
+use crate::ui::{Frame, Node};
+use chrono::NaiveDate;
+
+const CHAT_LIST: &str = "chat_list_recycler_view";
+const MESSAGE_LIST: &str = "chathistory_message_list";
+const CHAT_TITLE: &str = "header_title";
+const CHATS_TAB: &str = "bnb_chat";
+
+/// The parts of the screen, if this is LINE on a phone.
+pub fn window(root: &Node) -> Option<Window<'_>> {
+    let all = root.walk();
+    let named = |id: &str| all.iter().copied().find(|n| n.id() == id);
+    let window = Window {
+        chat_list: named(CHAT_LIST),
+        message_list: named(MESSAGE_LIST),
+        title: named(CHAT_TITLE).map(|n| n.value.clone()),
+        chats_tab: named(CHATS_TAB).map(|n| n.handle),
+    };
+    let known =
+        window.chat_list.is_some() || window.message_list.is_some() || window.chats_tab.is_some();
+    known.then_some(window)
+}
+
+/// The button that closes a notice LINE puts over the screen (what Keep Memo is, what is new),
+/// when nothing else of LINE is to be seen.
+pub fn notice_button(root: &Node) -> Option<usize> {
+    const CLOSING: [&str; 3] = ["confirm_button", "common_dialog_ok_btn", "close_button"];
+    root.walk()
+        .into_iter()
+        .find(|n| CLOSING.contains(&n.id()))
+        .map(|n| n.handle)
+}
+
+fn value_of<'a>(all: &[&'a Node], id: &str) -> Option<&'a str> {
+    all.iter()
+        .find(|n| n.id() == id && !n.value.is_empty())
+        .map(|n| n.value.as_str())
+}
+
+/// The chat a row of the chat list stands for.
+pub fn chat_row(row: &Node, today: NaiveDate) -> Option<ChatRow> {
+    let all = row.walk();
+    let title = value_of(&all, "name")?.to_string();
+    let members = value_of(&all, "member_count").unwrap_or("");
+    let last = value_of(&all, "date")
+        .and_then(|text| parse::parse_day(text, today))
+        .and_then(|day| match day {
+            Item::Date(date) => Some(date),
+            Item::DayWithoutYear { month, day } => parse::latest_not_after(month, day, today),
+            _ => None,
+        });
+    Some(ChatRow {
+        handle: row.handle,
+        label: format!("{title} {members}").trim().to_string(),
+        fields: Vec::new(),
+        title: Some(title),
+        unread: Some(all.iter().any(|n| n.id() == "unread_message_count")),
+        last,
+    })
+}
+
+/// One thing a row of the message list shows: a day divider, a message or a notice.
+pub struct Found {
+    pub frame: Frame,
+    pub item: Item,
+}
+
+/// What stands in for a message without words, named as LINE's own text export names it.
+fn kind_of(all: &[&Node]) -> Option<&'static str> {
+    let has = |part: &str| all.iter().any(|n| n.id().contains(part));
+    if has("sticker") {
+        Some("[貼圖]")
+    } else if has("row_image") || has("image_balloon") {
+        Some("[照片]")
+    } else if has("video") && !has("link_preview") {
+        Some("[影片]")
+    } else if has("audio") || has("voice") {
+        Some("[語音訊息]")
+    } else if has("file") {
+        Some("[檔案]")
+    } else {
+        None
+    }
+}
+
+/// Ids whose text is about the message, not part of it.
+fn about_the_message(id: &str) -> bool {
+    matches!(
+        id,
+        "chat_ui_row_timestamp"
+            | "chat_ui_row_read_count"
+            | "chat_ui_row_sender"
+            | "chat_ui_sender_name"
+            | "chat_ui_content_text"
+            | "chat_ui_reaction_count_view"
+            | "count_text"
+    ) || id.contains("reaction")
+        || id.contains("edited")
+}
+
+fn message(node: &Node, screen_width: f64) -> Option<Item> {
+    let all = node.walk();
+    if let Some(text) = value_of(&all, "chat_ui_row_system_msg_text") {
+        return Some(Item::Notice(text.to_string()));
+    }
+    // Every text of the row that belongs to the message itself, top to bottom.
+    let words = || {
+        all.iter()
+            .filter(|n| !n.value.is_empty() && !about_the_message(n.id()))
+            .map(|n| n.value.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let Some(time) = value_of(&all, "chat_ui_row_timestamp").and_then(parse::parse_clock) else {
+        // Not a message: a line LINE puts between them ("unread messages below").
+        let text = words();
+        return (!text.is_empty()).then_some(Item::Notice(text));
+    };
+    let sender = match value_of(&all, "chat_ui_row_sender") {
+        Some(name) => Sender::Named(name.to_string()),
+        None => {
+            // The user's own messages stand on the right, without a picture.
+            let bubble = all.iter().find(|n| n.id() == "chat_ui_row_message_layout");
+            let from_left = all.iter().any(|n| n.id() == "chat_ui_row_thumbnail")
+                || bubble.is_some_and(|b| b.frame.x < screen_width * 0.2);
+            if from_left {
+                Sender::Unnamed
+            } else {
+                Sender::Me
+            }
+        }
+    };
+    let said = value_of(&all, "chat_ui_message_text").map(str::to_string);
+    let text = match (said, kind_of(&all)) {
+        (Some(text), _) => text,
+        (None, Some(kind)) => match words() {
+            // A file is named by LINE's export as well.
+            name if kind == "[檔案]" && !name.is_empty() => format!("{kind} {name}"),
+            _ => kind.to_string(),
+        },
+        (None, None) => match words() {
+            text if text.is_empty() => parse::MEDIA_PLACEHOLDER.to_string(),
+            text => text,
+        },
+    };
+    Some(Item::Message { sender, text, time })
+}
+
+/// Take one row of the message list apart. A row may hold a day divider and a message.
+pub fn entries(row: &Node, today: NaiveDate, screen_width: f64) -> Vec<Found> {
+    let mut found = Vec::new();
+    for node in row.walk() {
+        match node.id() {
+            "chat_ui_row_date_indicator" => {
+                let text = node
+                    .walk()
+                    .into_iter()
+                    .find(|n| !n.value.is_empty())
+                    .map(|n| n.value.as_str());
+                if let Some(item) = text.and_then(|text| parse::parse_day(text, today)) {
+                    found.push(Found {
+                        frame: node.frame,
+                        item,
+                    });
+                }
+            }
+            "chat_ui_row_swipeable_framelayout" => {
+                if let Some(item) = message(node, screen_width) {
+                    found.push(Found {
+                        frame: node.frame,
+                        item,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::android::parse_dump;
+
+    fn node(id: &str, class: &str, text: &str, bounds: &str, inner: &str) -> String {
+        format!(
+            r#"<node text="{text}" resource-id="jp.naver.line.android:id/{id}" class="android.widget.{class}" content-desc="" bounds="{bounds}">{inner}</node>"#
+        )
+    }
+
+    fn message_row(top: u32, parts: &str) -> String {
+        let bounds = format!("[0,{top}][1080,{}]", top + 200);
+        node(
+            "",
+            "FrameLayout",
+            "",
+            &bounds,
+            &node(
+                "chat_ui_row_swipeable_framelayout",
+                "FrameLayout",
+                "",
+                &bounds,
+                parts,
+            ),
+        )
+    }
+
+    #[test]
+    fn a_chat_screen_is_taken_apart_by_the_names_of_its_elements() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
+        let day = node(
+            "chat_ui_row_date_indicator",
+            "FrameLayout",
+            "",
+            "[0,300][1080,380]",
+            &node(
+                "chat_ui_date_indicator_text",
+                "TextView",
+                "Thu, Dec 24",
+                "[400,310][700,370]",
+                "",
+            ),
+        );
+        let theirs = [
+            node(
+                "chat_ui_row_thumbnail",
+                "ImageView",
+                "",
+                "[20,400][100,480]",
+                "",
+            ),
+            node(
+                "chat_ui_row_sender",
+                "TextView",
+                "Alice",
+                "[116,400][300,440]",
+                "",
+            ),
+            node(
+                "chat_ui_row_message_layout",
+                "FrameLayout",
+                "",
+                "[114,440][800,560]",
+                &node(
+                    "chat_ui_message_text",
+                    "TextView",
+                    "see you, at eight",
+                    "[114,440][800,560]",
+                    "",
+                ),
+            ),
+            node(
+                "chat_ui_row_timestamp",
+                "TextView",
+                "9:41\u{202f}PM",
+                "[850,520][950,560]",
+                "",
+            ),
+        ]
+        .concat();
+        let mine = [
+            node(
+                "chat_ui_row_read_count",
+                "TextView",
+                "Read",
+                "[300,640][380,670]",
+                "",
+            ),
+            node(
+                "chat_ui_row_timestamp",
+                "TextView",
+                "9:42\u{202f}PM",
+                "[300,670][400,700]",
+                "",
+            ),
+            node(
+                "chat_ui_row_message_layout",
+                "FrameLayout",
+                "",
+                "[420,600][1060,760]",
+                &node(
+                    "chat_ui_row_sticker_view",
+                    "ImageView",
+                    "",
+                    "[420,600][1060,760]",
+                    "",
+                ),
+            ),
+        ]
+        .concat();
+        let joined = node(
+            "chat_ui_row_system_msg_layout",
+            "FrameLayout",
+            "",
+            "[300,800][700,880]",
+            &node(
+                "chat_ui_row_system_msg_text",
+                "TextView",
+                "Bob joined the chat.",
+                "[300,800][700,880]",
+                "",
+            ),
+        );
+        let list = node(
+            MESSAGE_LIST,
+            "RecyclerView",
+            "",
+            "[0,270][1080,2200]",
+            &[
+                node(
+                    "",
+                    "FrameLayout",
+                    "",
+                    "[0,300][1080,600]",
+                    &[day, message_row(400, &theirs)].concat(),
+                ),
+                message_row(600, &mine),
+                message_row(800, &joined),
+            ]
+            .concat(),
+        );
+        let title = node(
+            CHAT_TITLE,
+            "TextView",
+            "Book club",
+            "[180,160][650,230]",
+            "",
+        );
+        let xml = format!(
+            "<hierarchy>{}</hierarchy>",
+            node(
+                "",
+                "FrameLayout",
+                "",
+                "[0,0][1080,2400]",
+                &[title, list].concat()
+            )
+        );
+        let root = parse_dump(&xml, &mut Vec::new());
+        let window = window(&root).expect("LINE on a phone");
+        assert_eq!(window.title.as_deref(), Some("Book club"));
+        assert!(window.chat_list.is_none());
+        let rows = &window.message_list.expect("the messages").children;
+        let items: Vec<Item> = rows
+            .iter()
+            .flat_map(|row| entries(row, today, 1080.0))
+            .map(|f| f.item)
+            .collect();
+        let at = |h, m| chrono::NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        assert_eq!(
+            items,
+            [
+                Item::DayWithoutYear { month: 12, day: 24 },
+                Item::Message {
+                    sender: Sender::Named("Alice".into()),
+                    text: "see you, at eight".into(),
+                    time: at(21, 41)
+                },
+                Item::Message {
+                    sender: Sender::Me,
+                    text: "[貼圖]".into(),
+                    time: at(21, 42)
+                },
+                Item::Notice("Bob joined the chat.".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_row_of_the_chat_list_tells_title_day_and_unread() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
+        let row = node(
+            "root",
+            "FrameLayout",
+            "",
+            "[0,370][1080,548]",
+            &[
+                node("name", "TextView", "Book club", "[205,390][600,440]", ""),
+                node("member_count", "TextView", "(5)", "[610,390][680,440]", ""),
+                node("last_message", "TextView", "ok", "[205,440][900,520]", ""),
+                node("date", "TextView", "12/30", "[900,390][1040,430]", ""),
+                node(
+                    "unread_message_count",
+                    "TextView",
+                    "3",
+                    "[980,440][1040,500]",
+                    "",
+                ),
+            ]
+            .concat(),
+        );
+        let root = parse_dump(&format!("<hierarchy>{row}</hierarchy>"), &mut Vec::new());
+        let chat = chat_row(&root.children[0], today).expect("a chat");
+        assert!(chat.is_titled("Book club"));
+        assert!(!chat.is_titled("Book"));
+        assert!(chat.may_have_unread());
+        // The 30th of December has not come yet this year: it was last year's.
+        assert_eq!(chat.last_date(), NaiveDate::from_ymd_opt(2025, 12, 30));
+    }
+}

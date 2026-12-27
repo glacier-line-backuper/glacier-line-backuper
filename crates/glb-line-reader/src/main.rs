@@ -1,0 +1,622 @@
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use glb_line_reader::mask;
+use glb_line_reader::ui::{Node, Role};
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Reads chats from the LINE app signed in on this device"
+)]
+struct Cli {
+    /// Read LINE on an Android device connected through adb, not the LINE app of this computer
+    #[arg(long, global = true)]
+    android: bool,
+    /// The serial number of the Android device, if several are connected
+    #[arg(long, global = true)]
+    serial: Option<String>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Method {
+    Auto,
+    Screen,
+    Export,
+    Files,
+}
+
+/// The device chosen on the command line.
+static DEVICE: std::sync::OnceLock<glb_line_reader::Device> = std::sync::OnceLock::new();
+
+fn connect_desktop() -> Result<(Box<dyn glb_line_reader::ui::Screen>, &'static str)> {
+    glb_line_reader::connect(DEVICE.get().expect("set in main"))
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Show the structure of LINE's window with its texts masked, to diagnose a new LINE version
+    Probe {
+        /// Show the texts as they are. They are your chats: do not post the output anywhere
+        #[arg(long)]
+        unmasked: bool,
+    },
+    /// Read the chats and write one transcript file per chat into a folder
+    Sync {
+        /// The folder the transcripts go to
+        #[arg(long)]
+        out: std::path::PathBuf,
+        /// Only the last so many days (and only chats with messages in them)
+        #[arg(long)]
+        days: Option<u32>,
+        /// Only the chat with this title; may be given several times
+        #[arg(long = "chat")]
+        chats: Vec<String>,
+        /// Leave out the chat with this title; may be given several times
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+        /// Leave out chats that may have unread messages: reading a chat marks it as read
+        #[arg(long)]
+        skip_unread: bool,
+        /// Stop after this many chats
+        #[arg(long)]
+        max_chats: Option<usize>,
+        /// Give up on one chat after this many seconds, keeping what was read
+        #[arg(long)]
+        chat_seconds: Option<u64>,
+        /// How to read. `screen`: look at LINE's window. `export`: have LINE write each chat
+        /// into a text file itself. `files`: read LINE's own databases, opening no chat
+        /// (Android only, on a device that allows it). `auto`: the best that works here
+        #[arg(long, value_enum, default_value_t = Method::Auto)]
+        method: Method,
+    },
+    /// Show how the message list hands out its rows while it is moved (diagnosis, Mac only)
+    Rows {
+        /// Open the chat at this place of the chat list first
+        #[arg(long)]
+        open: Option<usize>,
+        #[arg(long, default_value_t = 2)]
+        steps: u32,
+        #[arg(long, default_value_t = 300.0)]
+        scroll: f64,
+        /// Also ask each row what it holds
+        #[arg(long)]
+        text: bool,
+        #[arg(long, default_value = "AXRows")]
+        attribute: String,
+    },
+    /// Press the button with this label in the main window and show what opens (diagnosis, Mac only)
+    Press {
+        label: String,
+        /// Then press the item with this label in what opened
+        #[arg(long)]
+        then: Option<String>,
+    },
+    /// Show LINE's windows other than the main one (diagnosis, Mac only)
+    Windows {
+        /// Press this key first
+        #[arg(long)]
+        key: Option<u16>,
+        /// Press the element with this number first
+        #[arg(long)]
+        press: Option<usize>,
+        #[arg(long, default_value_t = 0)]
+        flags: u64,
+        /// Put this text into the field with this number first
+        #[arg(long)]
+        set: Option<usize>,
+        #[arg(long)]
+        text: Option<String>,
+    },
+    /// List the chats LINE shows right now, with their texts masked
+    Chats {
+        /// Move the list by this much first
+        #[arg(long)]
+        scroll: Option<f64>,
+    },
+    /// Turn the wheel over the message list and say what moved (diagnosis)
+    ScrollTest {
+        #[arg(long, default_value_t = 3)]
+        steps: u32,
+        #[arg(long)]
+        down: bool,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let device = if cli.android || cli.serial.is_some() {
+        glb_line_reader::Device::Android(cli.serial)
+    } else {
+        glb_line_reader::Device::Desktop
+    };
+    let _ = DEVICE.set(device);
+    match cli.command {
+        Command::Probe { unmasked } => probe(unmasked),
+        Command::Sync {
+            out,
+            days,
+            chats,
+            exclude,
+            skip_unread,
+            max_chats,
+            chat_seconds,
+            method,
+        } => sync(
+            out,
+            days,
+            chats,
+            exclude,
+            skip_unread,
+            max_chats,
+            chat_seconds,
+            method,
+        ),
+        Command::Chats { scroll } => chats(scroll),
+        Command::Windows {
+            key,
+            press,
+            flags,
+            set,
+            text,
+        } => windows(key, press, flags, set, text),
+        Command::Press { label, then } => press(&label, then.as_deref()),
+        Command::Rows {
+            open,
+            steps,
+            scroll,
+            text,
+            attribute,
+        } => rows(open, steps, scroll, text, &attribute),
+        Command::ScrollTest { steps, down } => scroll_test(steps, down),
+    }
+}
+
+fn probe(unmasked: bool) -> Result<()> {
+    let (mut screen, _) = connect_desktop()?;
+    let root = screen.read()?;
+    println!("# {}", screen.describe());
+    print_node(&root, 0, unmasked);
+    #[cfg(target_os = "macos")]
+    {
+        // What the lists can be asked to do decides how older messages are reached.
+        let mac = glb_line_reader::macos::MacLine::connect()?;
+        let mut mac = mac;
+        let root = glb_line_reader::ui::Screen::read(&mut mac)?;
+        println!("# {}", mac.window_state());
+        for node in root.walk() {
+            if node.role == Role::List {
+                println!("# list {:?}", node.frame);
+                println!("#   actions: {:?}", mac.actions(node.handle)?);
+                println!("#   attributes: {:?}", mac.attributes(node.handle)?);
+                if let Some(row) = node.children.first() {
+                    println!(
+                        "#   first child {}: {:?}",
+                        row.native_role,
+                        mac.actions(row.handle)?
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_node(node: &Node, depth: usize, unmasked: bool) {
+    let show = |text: &str| {
+        if unmasked {
+            text.to_string()
+        } else {
+            mask(text)
+        }
+    };
+    let mut line = format!("{}{}", "  ".repeat(depth), node.native_role);
+    if !node.label.is_empty() {
+        line.push_str(&format!(" label={:?}", show(&node.label)));
+    }
+    if !node.value.is_empty() {
+        line.push_str(&format!(" value={:?}", show(&node.value)));
+    }
+    line.push_str(&format!(
+        " [{:.0},{:.0} {:.0}x{:.0}]",
+        node.frame.x, node.frame.y, node.frame.width, node.frame.height
+    ));
+    println!("{line}");
+    for child in &node.children {
+        print_node(child, depth + 1, unmasked);
+    }
+}
+
+fn scroll_test(steps: u32, down: bool) -> Result<()> {
+    let (mut screen, _) = connect_desktop()?;
+    screen.begin()?;
+    let root = screen.read()?;
+    let window = glb_line_reader::line::Window::of(&root);
+    let list = window.message_list.expect("a message list").frame;
+    if let Some(title) = std::env::var_os("GLB_READER_OPEN") {
+        // Open another chat first: its list starts untouched.
+        let chats = window.chat_list.expect("a chat list").frame;
+        let title = title.to_string_lossy().to_string();
+        let rows = screen.rows_in_view(chats)?;
+        let buttons: Vec<&Node> = rows
+            .iter()
+            .flat_map(|row| row.walk())
+            .filter(|n| n.role == Role::Button && !n.text().is_empty())
+            .collect();
+        let button = match title.parse::<usize>() {
+            Ok(index) => buttons[index],
+            Err(_) => buttons
+                .into_iter()
+                .find(|n| n.text().starts_with(&title))
+                .expect("that chat in view"),
+        };
+        screen.press(button.handle)?;
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        screen.read()?;
+    }
+    for step in 0..=steps {
+        let rows = screen.rows_in_view(list)?;
+        println!("step {step}: {} rows in view", rows.len());
+        for row in &rows {
+            let text = row
+                .walk()
+                .into_iter()
+                .find(|n| n.role == Role::Text)
+                .map(|n| mask(n.text()));
+            println!(
+                "   {:>7.0} {:>4.0} {:?}",
+                row.frame.y,
+                row.frame.height,
+                text.map(|t| t.chars().take(40).collect::<String>())
+            );
+        }
+        if step < steps {
+            screen.scroll(list, if down { -300.0 } else { 300.0 })?;
+            std::thread::sleep(std::time::Duration::from_millis(700));
+        }
+    }
+    Ok(())
+}
+
+fn chats(scroll: Option<f64>) -> Result<()> {
+    let (mut screen, _) = connect_desktop()?;
+    screen.begin()?;
+    let root = screen.read()?;
+    let window = glb_line_reader::line::Window::of(&root);
+    println!("open chat: {:?}", window.title.as_deref().map(mask));
+    let list = window.chat_list.expect("a chat list").frame;
+    if let Some(distance) = scroll {
+        screen.scroll(list, distance)?;
+        std::thread::sleep(std::time::Duration::from_millis(900));
+    }
+    for row in screen.rows_in_view(list)? {
+        println!(
+            "{:>6.0} {:>4.0} {} {}",
+            row.frame.y,
+            row.frame.height,
+            row.native_role,
+            mask(row.text())
+        );
+        for inner in row.walk().into_iter().skip(1) {
+            println!("        {} {}", inner.native_role, mask(inner.text()));
+        }
+    }
+    Ok(())
+}
+
+/// Progress goes to standard output as one JSON object per line, for the program that runs this.
+fn report(event: &str, fields: serde_json::Value) {
+    let mut object = serde_json::json!({ "event": event });
+    if let (Some(object), Some(fields)) = (object.as_object_mut(), fields.as_object()) {
+        object.extend(fields.clone());
+    }
+    println!("{object}");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync(
+    out: std::path::PathBuf,
+    days: Option<u32>,
+    chats: Vec<String>,
+    exclude: Vec<String>,
+    skip_unread: bool,
+    max_chats: Option<usize>,
+    chat_seconds: Option<u64>,
+    method: Method,
+) -> Result<()> {
+    use glb_line_reader::line::{Chat, Options, Reader, Saving};
+    let android = matches!(DEVICE.get(), Some(glb_line_reader::Device::Android(_)));
+    std::fs::create_dir_all(&out)?;
+    let out = out.canonicalize()?;
+    let options = Options {
+        since: days.map(|days| {
+            chrono::Local::now().date_naive() - chrono::Duration::days(i64::from(days))
+        }),
+        only: chats,
+        except: exclude,
+        skip_unread,
+        max_chats,
+        per_chat: chat_seconds.map(std::time::Duration::from_secs),
+        folder: out.clone(),
+        saving: match method {
+            Method::Export => Saving::Only,
+            Method::Screen => Saving::Never,
+            // A phone's export needs what reading its files needs, and those were tried first.
+            _ if android => Saving::Never,
+            _ => Saving::Wanted,
+        },
+    };
+    let mut number = 0usize;
+    let mut take = |chat: Chat| -> Result<()> {
+        number += 1;
+        match chat {
+            Chat::Saved { title, file } => report(
+                "chat",
+                serde_json::json!({
+                    "kind": "line-export",
+                    "file": file.file_name().map(|n| n.to_string_lossy().to_string()),
+                    "title": title,
+                }),
+            ),
+            Chat::Read(transcript) => {
+                let name = format!("chat-{number:04}.json");
+                // Written under another name first: the backup must never pick up half a file.
+                let partial = out.join(format!("{name}.part"));
+                std::fs::write(&partial, serde_json::to_vec(&transcript)?)?;
+                std::fs::rename(&partial, out.join(&name))?;
+                report(
+                    "chat",
+                    serde_json::json!({
+                        "kind": "transcript",
+                        "file": name,
+                        "title": transcript.title,
+                        "lines": transcript.lines.len(),
+                        "reached_start": transcript.reached_start,
+                        "gaps": transcript.gaps,
+                    }),
+                );
+            }
+        }
+        Ok(())
+    };
+
+    // LINE's own files first, where the device lets them be read: quicker, exact, and no chat
+    // is opened, so nothing is marked as read.
+    if let (glb_line_reader::Device::Android(serial), true) = (
+        DEVICE.get().expect("set in main"),
+        matches!(method, Method::Auto | Method::Files),
+    ) {
+        let android = glb_line_reader::android::AndroidLine::connect(serial.clone())?;
+        // The copies hold every chat: they stay in a folder of their own and go when read.
+        let copies = out.join(".line-files");
+        let _ = std::fs::remove_dir_all(&copies);
+        std::fs::create_dir_all(&copies)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&copies, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let outcome = android.copy_files(&copies).and_then(|()| {
+            report(
+                "started",
+                serde_json::json!({ "source": "line-android", "method": "files" }),
+            );
+            glb_line_reader::files::read(&copies, "line-android", &options, &mut take)
+        });
+        let _ = std::fs::remove_dir_all(&copies);
+        match outcome {
+            Ok(read) => {
+                report("finished", serde_json::json!({ "chats": read }));
+                return Ok(());
+            }
+            Err(error) if method == Method::Files => return Err(error),
+            Err(error) => report("note", serde_json::json!({ "text": format!("{error:#}") })),
+        }
+    } else if method == Method::Files {
+        anyhow::bail!("LINE's own files can only be read on an Android device (--android)");
+    }
+
+    let (mut screen, source) = connect_desktop()?;
+    report(
+        "started",
+        serde_json::json!({
+            "source": source,
+            "method": if method == Method::Export { "export" } else { "screen" },
+            "device": screen.describe(),
+        }),
+    );
+    let mut reader = Reader::new(screen.as_mut(), source, options, |_| {});
+    let read = reader.read_all(take)?;
+    report("finished", serde_json::json!({ "chats": read }));
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn rows(_: Option<usize>, _: u32, _: f64, _: bool, _: &str) -> Result<()> {
+    anyhow::bail!("only on a Mac")
+}
+
+#[cfg(target_os = "macos")]
+fn rows(open: Option<usize>, steps: u32, scroll: f64, text: bool, attribute: &str) -> Result<()> {
+    use glb_line_reader::ui::Screen;
+    let mut mac = glb_line_reader::macos::MacLine::connect()?;
+    mac.begin()?;
+    let root = mac.read()?;
+    let window = glb_line_reader::line::Window::of(&root);
+    let mut list = window.message_list.map(|n| n.frame);
+    if let Some(index) = open {
+        let chats = window.chat_list.expect("a chat list").frame;
+        let rows = mac.rows_in_view(chats)?;
+        let buttons: Vec<&Node> = rows
+            .iter()
+            .flat_map(|row| row.walk())
+            .filter(|n| n.role == Role::Button && !n.text().is_empty())
+            .collect();
+        mac.press(buttons[index].handle)?;
+        std::thread::sleep(std::time::Duration::from_millis(2000));
+        let root = mac.read()?;
+        list = glb_line_reader::line::Window::of(&root)
+            .message_list
+            .map(|n| n.frame);
+    }
+    let list = list.expect("a message list");
+    println!("list {:.0}..{:.0}", list.y, list.bottom());
+    for step in 0..=steps {
+        let rows = mac.raw_rows(list, attribute, text);
+        let line: Vec<String> = rows
+            .iter()
+            .map(|(y, h, t)| {
+                let mark = match t {
+                    Some(true) => "T",
+                    Some(false) => "-",
+                    None => "",
+                };
+                format!("{y:.0}+{h:.0}{mark}")
+            })
+            .collect();
+        println!("step {step}: {} rows: {}", rows.len(), line.join(" "));
+        if step < steps {
+            mac.scroll(list, scroll)?;
+            std::thread::sleep(std::time::Duration::from_millis(900));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn press(_: &str, _: Option<&str>) -> Result<()> {
+    anyhow::bail!("only on a Mac")
+}
+
+#[cfg(target_os = "macos")]
+fn press(label: &str, then: Option<&str>) -> Result<()> {
+    use glb_line_reader::ui::Screen;
+    let mut mac = glb_line_reader::macos::MacLine::connect()?;
+    mac.begin()?;
+    let root = mac.read()?;
+    let button = root
+        .walk()
+        .into_iter()
+        .find(|n| n.text() == label)
+        .map(|n| n.handle)
+        .expect("an element with that label");
+    println!("actions: {:?}", mac.actions(button)?);
+    mac.press(button)?;
+    let show = |mac: &mut glb_line_reader::macos::MacLine| {
+        let mut windows = Vec::new();
+        for _ in 0..8 {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            windows = mac.read_other_windows();
+            windows.retain(|w| w.frame.width > 5.0);
+            if !windows.is_empty() {
+                break;
+            }
+        }
+        for window in &windows {
+            for node in window.walk() {
+                println!(
+                    "{} label={:?} value={:?} [{:.0},{:.0} {:.0}x{:.0}] #{}",
+                    node.native_role,
+                    node.label,
+                    node.value,
+                    node.frame.x,
+                    node.frame.y,
+                    node.frame.width,
+                    node.frame.height,
+                    node.handle
+                );
+            }
+        }
+        windows
+    };
+    let windows = show(&mut mac);
+    if let Some(then) = then {
+        let item = windows
+            .iter()
+            .flat_map(|w| w.walk())
+            .find(|n| n.text() == then)
+            .map(|n| n.handle)
+            .expect("an item with that label");
+        println!("actions: {:?}", mac.actions(item)?);
+        mac.press(item)?;
+        println!("--- after {then}");
+        show(&mut mac);
+        println!("{}", mac.window_state());
+    }
+    // Leave LINE in front: what opened would close otherwise.
+    std::mem::forget(mac);
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn windows(
+    _: Option<u16>,
+    _: Option<usize>,
+    _: u64,
+    _: Option<usize>,
+    _: Option<String>,
+) -> Result<()> {
+    anyhow::bail!("only on a Mac")
+}
+
+#[cfg(target_os = "macos")]
+fn windows(
+    key: Option<u16>,
+    press: Option<usize>,
+    flags: u64,
+    set: Option<usize>,
+    text: Option<String>,
+) -> Result<()> {
+    let mut mac = glb_line_reader::macos::MacLine::connect()?;
+    if let (Some(field), Some(text)) = (set, text) {
+        mac.read_other_windows();
+        mac.set_value(field, &text)?;
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    if let Some(press) = press {
+        use glb_line_reader::ui::Screen;
+        mac.read_other_windows();
+        mac.press(press)?;
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+    }
+    if let Some(key) = key {
+        mac.key(key, flags, true)?;
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+    }
+    for window in mac.read_other_windows() {
+        for node in window.walk() {
+            if matches!(node.native_role.as_str(), "AXSheet" | "AXPopUpButton") {
+                println!(
+                    "  attributes of {}: {:?}",
+                    node.native_role,
+                    mac.attributes(node.handle)
+                );
+                for name in [
+                    "AXDocument",
+                    "AXURL",
+                    "AXFilename",
+                    "AXIdentifier",
+                    "AXHelp",
+                ] {
+                    println!("  {name}={:?}", mask(&mac.text_of(node.handle, name)));
+                }
+            }
+            if node.role == Role::Other && node.label.is_empty() && node.native_role != "AXSheet" {
+                continue;
+            }
+            println!(
+                "{} label={:?} value={:?} [{:.0},{:.0} {:.0}x{:.0}] #{}",
+                node.native_role,
+                node.label,
+                mask(&node.value),
+                node.frame.x,
+                node.frame.y,
+                node.frame.width,
+                node.frame.height,
+                node.handle
+            );
+        }
+    }
+    Ok(())
+}

@@ -129,6 +129,7 @@ struct AppState {
     login_throttle: Arc<std::sync::Mutex<auth::LoginThrottle>>,
     vault_throttle: Arc<std::sync::Mutex<auth::LoginThrottle>>,
     loopback_host_guard: bool,
+    line_app: Arc<handlers::line_app::LineApp>,
 }
 
 impl AppState {
@@ -215,9 +216,11 @@ pub fn build_router(cfg: ApiConfig) -> Router {
         login_throttle: Arc::default(),
         vault_throttle: Arc::default(),
         loopback_host_guard: cfg.loopback_host_guard,
+        line_app: Arc::default(),
     };
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
         runtime.spawn(housekeeping(state.clone()));
+        runtime.spawn(handlers::line_app::schedule(state.clone()));
     }
 
     let cors = CorsLayer::new()
@@ -336,6 +339,8 @@ fn protected_routes(state: &AppState) -> Router<AppState> {
         .route("/chats/{chat_id}/media", post(media::attach))
         .route("/chats/{chat_id}/media/save", post(media::save))
         .route("/chats/{chat_id}/media/{*media_path}", get(media::serve))
+        .route("/line-app/status", get(handlers::line_app::status))
+        .route("/line-app/sync", post(handlers::line_app::sync))
         .route("/collector/status", get(collector::status))
         .route("/collector/login", post(collector::login))
         .route("/collector/logout", post(collector::logout))

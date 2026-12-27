@@ -15,7 +15,11 @@ use std::path::{Path, PathBuf};
 
 pub(crate) async fn capabilities(State(state): State<AppState>) -> Json<Capabilities> {
     let edition = state.store().edition();
-    let mut collectors = vec!["txt-import".to_string(), "chrome-ext".to_string()];
+    let mut collectors = vec![
+        "txt-import".to_string(),
+        "chrome-ext".to_string(),
+        "line-app".to_string(),
+    ];
     if edition == Edition::Server {
         collectors.push("bot".to_string());
     }

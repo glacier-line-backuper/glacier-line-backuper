@@ -6,6 +6,7 @@ members = [
     "crates/glb-collector-txt",
     "crates/glb-collector-chrome",
     "crates/glb-collector-bot",
+    "crates/glb-line-reader",
     "crates/glb-store",
     "crates/glb-mcp",
     "crates/glb-api",

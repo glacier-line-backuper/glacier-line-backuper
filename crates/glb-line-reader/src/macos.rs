@@ -1,0 +1,984 @@
+//! LINE for Mac, read through the accessibility interface of macOS.
+//!
+//! The program that runs this needs the user's permission under System Settings → Privacy &
+//! Security → Accessibility. LINE's window may be covered by other windows, but it has to be
+//! open: a closed window has nothing to read.
+
+use crate::ui::{Frame, Node, Role, Screen};
+use anyhow::{Context, Result, bail};
+use std::ffi::{CString, c_char, c_void};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+type CfRef = *const c_void;
+const UTF8: u32 = 0x0800_0100;
+const AX_VALUE_POINT: u32 = 1;
+const AX_VALUE_SIZE: u32 = 2;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct Pair {
+    a: f64,
+    b: f64,
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFBooleanTrue: CfRef;
+    static kCFBooleanFalse: CfRef;
+    fn CFRelease(cf: CfRef);
+    fn CFRetain(cf: CfRef) -> CfRef;
+    fn CFGetTypeID(cf: CfRef) -> usize;
+    fn CFStringGetTypeID() -> usize;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFStringCreateWithCString(alloc: CfRef, text: *const c_char, encoding: u32) -> CfRef;
+    fn CFStringGetLength(text: CfRef) -> isize;
+    fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
+    fn CFStringGetCString(text: CfRef, buffer: *mut c_char, size: isize, encoding: u32) -> u8;
+    fn CFArrayGetCount(array: CfRef) -> isize;
+    fn CFArrayGetValueAtIndex(array: CfRef, index: isize) -> CfRef;
+    fn CFDictionaryGetValue(dictionary: CfRef, key: CfRef) -> CfRef;
+    fn CFNumberGetValue(number: CfRef, kind: isize, out: *mut c_void) -> u8;
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrusted() -> u8;
+    fn AXUIElementCreateApplication(pid: i32) -> CfRef;
+    fn AXUIElementCreateSystemWide() -> CfRef;
+    fn AXUIElementGetPid(element: CfRef, pid: *mut i32) -> i32;
+    fn AXUIElementCopyElementAtPosition(app: CfRef, x: f32, y: f32, element: *mut CfRef) -> i32;
+    fn AXUIElementSetMessagingTimeout(element: CfRef, seconds: f32) -> i32;
+    fn AXUIElementCopyAttributeValue(element: CfRef, attribute: CfRef, value: *mut CfRef) -> i32;
+    fn AXUIElementCopyActionNames(element: CfRef, names: *mut CfRef) -> i32;
+    fn AXUIElementCopyAttributeNames(element: CfRef, names: *mut CfRef) -> i32;
+    fn AXUIElementPerformAction(element: CfRef, action: CfRef) -> i32;
+    fn AXUIElementSetAttributeValue(element: CfRef, attribute: CfRef, value: CfRef) -> i32;
+    fn AXValueGetValue(value: CfRef, kind: u32, out: *mut c_void) -> u8;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    static kCGWindowOwnerPID: CfRef;
+    static kCGWindowNumber: CfRef;
+    static kCGWindowLayer: CfRef;
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> CfRef;
+    fn CGEventCreateScrollWheelEvent2(
+        source: CfRef,
+        units: u32,
+        wheel_count: u32,
+        wheel1: i32,
+        wheel2: i32,
+        wheel3: i32,
+    ) -> CfRef;
+    fn CGEventSetLocation(event: CfRef, location: Pair);
+    fn CGEventSetIntegerValueField(event: CfRef, field: u32, value: i64);
+    fn CGEventCreateKeyboardEvent(source: CfRef, key: u16, down: bool) -> CfRef;
+    fn CGEventSetFlags(event: CfRef, flags: u64);
+    fn CGEventPostToPid(pid: i32, event: CfRef);
+    fn CGEventPost(tap: u32, event: CfRef);
+    fn CGWarpMouseCursorPosition(position: Pair) -> i32;
+}
+
+/// Where an event enters so that it reaches whatever has the keyboard.
+const SESSION_TAP: u32 = 1;
+/// Scroll by pixels.
+const SCROLL_UNIT_PIXEL: u32 = 0;
+/// The fields of a mouse event that name the window it is meant for.
+const FIELD_WINDOW_UNDER_POINTER: u32 = 91;
+const FIELD_WINDOW_THAT_CAN_HANDLE: u32 = 92;
+/// `kCFNumberSInt64Type`
+const NUMBER_I64: isize = 4;
+
+/// An owned Core Foundation object.
+struct Cf(CfRef);
+
+impl Cf {
+    fn new(raw: CfRef) -> Option<Self> {
+        (!raw.is_null()).then(|| Self(raw))
+    }
+
+    fn string(text: &str) -> Self {
+        let c = CString::new(text).expect("attribute names hold no NUL");
+        // SAFETY: `c` is a valid C string for the duration of the call; the result is owned.
+        Self(unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), UTF8) })
+    }
+}
+
+impl Drop for Cf {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an object this value owns one reference of.
+        unsafe { CFRelease(self.0) }
+    }
+}
+
+fn to_string(raw: CfRef) -> Option<String> {
+    // SAFETY: `raw` is a live Core Foundation object; the buffer is as large as CF asks for.
+    unsafe {
+        if raw.is_null() || CFGetTypeID(raw) != CFStringGetTypeID() {
+            return None;
+        }
+        let size = CFStringGetMaximumSizeForEncoding(CFStringGetLength(raw), UTF8) + 1;
+        let mut buffer = vec![0u8; size as usize];
+        if CFStringGetCString(raw, buffer.as_mut_ptr().cast(), size, UTF8) == 0 {
+            return None;
+        }
+        let end = buffer.iter().position(|b| *b == 0).unwrap_or(buffer.len());
+        buffer.truncate(end);
+        String::from_utf8(buffer).ok()
+    }
+}
+
+fn attribute(element: CfRef, name: &str) -> Option<Cf> {
+    let name = Cf::string(name);
+    let mut value: CfRef = std::ptr::null();
+    // SAFETY: both are live objects; on success `value` is an object the caller owns.
+    let err = unsafe { AXUIElementCopyAttributeValue(element, name.0, &mut value) };
+    if err == 0 { Cf::new(value) } else { None }
+}
+
+fn text_attribute(element: CfRef, name: &str) -> String {
+    attribute(element, name)
+        .and_then(|value| to_string(value.0))
+        .unwrap_or_default()
+}
+
+fn pair_attribute(element: CfRef, name: &str, kind: u32) -> Pair {
+    let mut pair = Pair::default();
+    if let Some(value) = attribute(element, name) {
+        // SAFETY: `pair` has the layout of both CGPoint and CGSize; a value of another kind
+        // leaves it untouched and returns false.
+        unsafe { AXValueGetValue(value.0, kind, (&raw mut pair).cast()) };
+    }
+    pair
+}
+
+/// The elements of an array attribute, each retained.
+fn elements(array: &Cf) -> Vec<Cf> {
+    // SAFETY: the array is live; every item is retained before the array can go away.
+    unsafe {
+        if CFGetTypeID(array.0) != CFArrayGetTypeID() {
+            return Vec::new();
+        }
+        (0..CFArrayGetCount(array.0))
+            .filter_map(|i| Cf::new(CFRetain(CFArrayGetValueAtIndex(array.0, i))))
+            .collect()
+    }
+}
+
+fn names(array: Option<Cf>) -> Vec<String> {
+    let Some(array) = array else {
+        return Vec::new();
+    };
+    // SAFETY: as in `elements`; the strings are only read while the array lives.
+    unsafe {
+        if CFGetTypeID(array.0) != CFArrayGetTypeID() {
+            return Vec::new();
+        }
+        (0..CFArrayGetCount(array.0))
+            .filter_map(|i| to_string(CFArrayGetValueAtIndex(array.0, i)))
+            .collect()
+    }
+}
+
+fn role_of(native: &str) -> Role {
+    match native {
+        "AXWindow" => Role::Window,
+        "AXList" | "AXTable" | "AXOutline" => Role::List,
+        "AXRow" | "AXCell" => Role::Row,
+        "AXStaticText" => Role::Text,
+        "AXButton" | "AXRadioButton" | "AXCheckBox" | "AXMenuButton" | "AXPopUpButton" => {
+            Role::Button
+        }
+        "AXTextField" | "AXTextArea" | "AXSearchField" => Role::Edit,
+        _ => Role::Other,
+    }
+}
+
+/// How far apart the points are at which a list is asked for its rows; less than a row is high.
+const ROW_PROBE_STEP: f64 = 12.0;
+
+/// Deeper than LINE's screens go; a guard against a tree that points back into itself.
+const MAX_DEPTH: usize = 40;
+
+/// LINE for Mac.
+pub struct MacLine {
+    app: Cf,
+    pid: i32,
+    /// The elements of the latest reading, by handle.
+    handles: Vec<Cf>,
+    /// The lists of the latest reading of the window.
+    lists: Vec<(Frame, Cf)>,
+    /// The app that was in front before LINE was brought forward, to put it back.
+    was_in_front: Option<Cf>,
+}
+
+fn set_flag(element: CfRef, name: &str, on: bool) -> bool {
+    let name = Cf::string(name);
+    // SAFETY: all are live objects; the booleans are constants of the system.
+    let value = unsafe { if on { kCFBooleanTrue } else { kCFBooleanFalse } };
+    unsafe { AXUIElementSetAttributeValue(element, name.0, value) == 0 }
+}
+
+/// The number the window server knows the process's largest ordinary window by.
+fn window_number(pid: i32) -> Option<i64> {
+    // SAFETY: the list is an owned array of dictionaries that live as long as it does; the keys
+    // are constants of the system and the values are read as numbers only if present.
+    unsafe {
+        let list = Cf::new(CGWindowListCopyWindowInfo(0, 0))?;
+        let number = |dictionary: CfRef, key: CfRef| {
+            let value = CFDictionaryGetValue(dictionary, key);
+            let mut out: i64 = 0;
+            (!value.is_null() && CFNumberGetValue(value, NUMBER_I64, (&raw mut out).cast()) != 0)
+                .then_some(out)
+        };
+        (0..CFArrayGetCount(list.0))
+            .map(|i| CFArrayGetValueAtIndex(list.0, i))
+            .filter(|w| {
+                number(*w, kCGWindowOwnerPID) == Some(i64::from(pid))
+                    && number(*w, kCGWindowLayer) == Some(0)
+            })
+            .filter_map(|w| number(w, kCGWindowNumber))
+            .next()
+    }
+}
+
+/// The app that has the keyboard, unless it is the given process.
+fn app_in_front(except: i32) -> Option<Cf> {
+    // SAFETY: creates an owned reference to the system-wide accessibility object.
+    let system = Cf::new(unsafe { AXUIElementCreateSystemWide() })?;
+    let app = attribute(system.0, "AXFocusedApplication")?;
+    let mut pid = 0;
+    // SAFETY: `app` is a live accessibility element and `pid` a valid place to write to.
+    unsafe { AXUIElementGetPid(app.0, &mut pid) };
+    (pid != except).then_some(app)
+}
+
+impl MacLine {
+    /// Find the running LINE app.
+    pub fn connect() -> Result<Self> {
+        // SAFETY: takes no arguments and only reads the permission state.
+        if unsafe { AXIsProcessTrusted() } == 0 {
+            bail!(
+                "macOS has not allowed this program to read other apps' windows. Allow it under \
+                 System Settings → Privacy & Security → Accessibility, then try again"
+            );
+        }
+        let pid = line_pid().context("LINE for Mac is not running")?;
+        // SAFETY: creates an owned reference to the app's accessibility object; a wrong pid only
+        // makes later calls fail.
+        let app = Cf::new(unsafe { AXUIElementCreateApplication(pid) })
+            .context("could not open LINE's accessibility object")?;
+        // SAFETY: `app` is live. A busy LINE must not hang the reader for good.
+        unsafe { AXUIElementSetMessagingTimeout(app.0, 10.0) };
+        Ok(Self {
+            app,
+            pid,
+            handles: Vec::new(),
+            lists: Vec::new(),
+            was_in_front: None,
+        })
+    }
+
+    fn main_window(&self) -> Result<Cf> {
+        if let Some(window) = attribute(self.app.0, "AXMainWindow") {
+            return Ok(window);
+        }
+        // Without a main window, the largest one: LINE also has small helper windows.
+        let windows = attribute(self.app.0, "AXWindows")
+            .map(|array| elements(&array))
+            .unwrap_or_default();
+        windows
+            .into_iter()
+            .max_by(|a, b| {
+                let area = |w: &Cf| {
+                    let size = pair_attribute(w.0, "AXSize", AX_VALUE_SIZE);
+                    size.a * size.b
+                };
+                area(a).total_cmp(&area(b))
+            })
+            .context("LINE has no open window. Open LINE's main window and leave it open")
+    }
+
+    fn node(&mut self, element: Cf, depth: usize) -> Node {
+        let raw = element.0;
+        let mut native_role = text_attribute(raw, "AXRole");
+        if native_role.is_empty() && std::env::var_os("GLB_READER_TRACE").is_some() {
+            let name = Cf::string("AXRole");
+            let mut value: CfRef = std::ptr::null();
+            // SAFETY: as in `attribute`; a value that does come back is released.
+            let err = unsafe { AXUIElementCopyAttributeValue(raw, name.0, &mut value) };
+            drop(Cf::new(value));
+            let mut names: CfRef = std::ptr::null();
+            // SAFETY: as in `attributes`.
+            let err2 = unsafe { AXUIElementCopyAttributeNames(raw, &mut names) };
+            native_role = format!("!{err}/{err2}:{:?}", crate::macos::names(Cf::new(names)));
+        }
+        let mut label = text_attribute(raw, "AXTitle");
+        if label.is_empty() {
+            label = text_attribute(raw, "AXDescription");
+        }
+        let position = pair_attribute(raw, "AXPosition", AX_VALUE_POINT);
+        let size = pair_attribute(raw, "AXSize", AX_VALUE_SIZE);
+        // A list's rows are not read here: see `rows_in_view`.
+        let children = if depth < MAX_DEPTH && role_of(&native_role) != Role::List {
+            attribute(raw, "AXChildren")
+                .map(|array| elements(&array))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let value = text_attribute(raw, "AXValue");
+        if role_of(&native_role) == Role::List {
+            // SAFETY: `raw` is live; the list is kept under a reference of its own.
+            if let Some(list) = Cf::new(unsafe { CFRetain(raw) }) {
+                let frame = Frame {
+                    x: position.a,
+                    y: position.b,
+                    width: size.a,
+                    height: size.b,
+                };
+                self.lists.push((frame, list));
+            }
+        }
+        let handle = self.handles.len();
+        self.handles.push(element);
+        Node {
+            role: role_of(&native_role),
+            native_role,
+            label,
+            value,
+            frame: Frame {
+                x: position.a,
+                y: position.b,
+                width: size.a,
+                height: size.b,
+            },
+            handle,
+            children: children
+                .into_iter()
+                .map(|child| self.node(child, depth + 1))
+                .collect(),
+        }
+    }
+
+    /// The rows in view, found by asking what is at a point, down the list.
+    fn rows_by_probing(&mut self, list: Frame) -> Vec<Node> {
+        let at = std::env::var("GLB_READER_PROBE_X")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.4);
+        let x = (list.x + list.width * at) as f32;
+        let trace = std::env::var_os("GLB_READER_TRACE").is_some();
+        let mut rows: Vec<Node> = Vec::new();
+        let mut y = list.y + 3.0;
+        while y < list.bottom() - 1.0 {
+            let mut raw: CfRef = std::ptr::null();
+            // SAFETY: `app` is live; on success `raw` is an element the caller owns.
+            let err =
+                unsafe { AXUIElementCopyElementAtPosition(self.app.0, x, y as f32, &mut raw) };
+            let found = if err == 0 { Cf::new(raw) } else { None };
+            let Some(element) = found else {
+                y += ROW_PROBE_STEP;
+                continue;
+            };
+            let node = self.node(element, MAX_DEPTH - 2);
+            let below = node.frame.bottom();
+            if trace {
+                eprintln!("  at {y:.0}: {} {:?}", node.native_role, node.frame);
+            }
+            let is_new = rows
+                .last()
+                .is_none_or(|last| (last.frame.y - node.frame.y).abs() > 0.5);
+            // A point between rows answers with the pane around them.
+            let is_row = matches!(node.role, Role::Row | Role::Button | Role::Text);
+            let is_row = is_row && node.frame.height > 1.0;
+            if is_new && is_row {
+                rows.push(node);
+            }
+            y = if is_row && below > y {
+                below + 2.0
+            } else {
+                y + ROW_PROBE_STEP
+            };
+        }
+        rows
+    }
+
+    fn element(&self, handle: usize) -> Result<CfRef> {
+        self.handles
+            .get(handle)
+            .map(|cf| cf.0)
+            .context("that element is from an older reading of the screen")
+    }
+
+    /// What the system says can be done with an element, for diagnosis.
+    pub fn actions(&self, handle: usize) -> Result<Vec<String>> {
+        let element = self.element(handle)?;
+        let mut raw: CfRef = std::ptr::null();
+        // SAFETY: `element` is live; on success `raw` is an array the caller owns.
+        unsafe { AXUIElementCopyActionNames(element, &mut raw) };
+        Ok(names(Cf::new(raw)))
+    }
+
+    /// Which attributes an element has, for diagnosis.
+    pub fn attributes(&self, handle: usize) -> Result<Vec<String>> {
+        let element = self.element(handle)?;
+        let mut raw: CfRef = std::ptr::null();
+        // SAFETY: as in `actions`.
+        unsafe { AXUIElementCopyAttributeNames(element, &mut raw) };
+        Ok(names(Cf::new(raw)))
+    }
+
+    /// The rows of the list nearest to `list` as the list itself hands them out: for each its
+    /// top, its height and, if asked for, whether it holds text. For diagnosis.
+    pub fn raw_rows(
+        &self,
+        list: Frame,
+        attribute_name: &str,
+        with_text: bool,
+    ) -> Vec<(f64, f64, Option<bool>)> {
+        let near = |frame: &Frame| (frame.x - list.x).abs() + (frame.y - list.y).abs();
+        let Some((_, element)) = self
+            .lists
+            .iter()
+            .min_by(|a, b| near(&a.0).total_cmp(&near(&b.0)))
+        else {
+            return Vec::new();
+        };
+        let rows = attribute(element.0, attribute_name)
+            .map(|array| elements(&array))
+            .unwrap_or_default();
+        rows.iter()
+            .map(|row| {
+                let p = pair_attribute(row.0, "AXPosition", AX_VALUE_POINT);
+                let s = pair_attribute(row.0, "AXSize", AX_VALUE_SIZE);
+                let text = with_text.then(|| {
+                    attribute(row.0, "AXChildren")
+                        .map(|array| elements(&array))
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|child| !text_attribute(child.0, "AXValue").is_empty())
+                });
+                (p.b, s.b, text)
+            })
+            .collect()
+    }
+
+    /// Every window of the app other than the main one: menus, dialogs.
+    pub fn read_other_windows(&mut self) -> Vec<Node> {
+        let main = self.main_window().ok();
+        let main_frame = main.as_ref().map(|w| {
+            (
+                pair_attribute(w.0, "AXPosition", AX_VALUE_POINT).a,
+                pair_attribute(w.0, "AXSize", AX_VALUE_SIZE).a,
+            )
+        });
+        let mut found = Vec::new();
+        // The panel that asks where to save a file belongs to a helper process of the system.
+        for pid in save_panel_pids() {
+            // SAFETY: as in `connect`.
+            let Some(helper) = Cf::new(unsafe { AXUIElementCreateApplication(pid) }) else {
+                continue;
+            };
+            let windows = attribute(helper.0, "AXWindows")
+                .map(|array| elements(&array))
+                .unwrap_or_default();
+            for window in windows {
+                found.push(self.node(window, 0));
+            }
+        }
+        // SAFETY: creates an owned reference to the system-wide accessibility object.
+        let system = Cf::new(unsafe { AXUIElementCreateSystemWide() });
+        let focused = [
+            attribute(self.app.0, "AXFocusedWindow"),
+            system
+                .as_ref()
+                .and_then(|system| attribute(system.0, "AXFocusedUIElement"))
+                .and_then(|element| attribute(element.0, "AXWindow")),
+        ];
+        for window in focused.into_iter().flatten() {
+            let frame = (
+                pair_attribute(window.0, "AXPosition", AX_VALUE_POINT).a,
+                pair_attribute(window.0, "AXSize", AX_VALUE_SIZE).a,
+            );
+            if Some(frame) != main_frame {
+                found.push(self.node(window, 0));
+            }
+        }
+        for name in ["AXWindows", "AXChildren"] {
+            let windows = attribute(self.app.0, name)
+                .map(|array| elements(&array))
+                .unwrap_or_default();
+            for window in windows {
+                let frame = (
+                    pair_attribute(window.0, "AXPosition", AX_VALUE_POINT).a,
+                    pair_attribute(window.0, "AXSize", AX_VALUE_SIZE).a,
+                );
+                let role = text_attribute(window.0, "AXRole");
+                if Some(frame) == main_frame || role == "AXMenuBar" {
+                    continue;
+                }
+                found.push(self.node(window, 0));
+            }
+        }
+        found
+    }
+
+    /// Press a key in LINE, with the Command (`0x10_0000`) or Shift (`0x2_0000`) key held if
+    /// `flags` says so. The key goes straight to LINE, whichever app is in front.
+    pub fn key(&self, code: u16, flags: u64, to_front: bool) -> Result<()> {
+        for down in [true, false] {
+            // SAFETY: creates an owned event, or null; posting copies it.
+            let event =
+                Cf::new(unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), code, down) })
+                    .context("could not create a key event")?;
+            unsafe {
+                CGEventSetFlags(event.0, flags);
+                if to_front {
+                    CGEventPost(SESSION_TAP, event.0);
+                } else {
+                    CGEventPostToPid(self.pid, event.0);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        Ok(())
+    }
+
+    /// A text attribute of an element, empty if it has none. For diagnosis.
+    pub fn text_of(&self, handle: usize, name: &str) -> String {
+        self.element(handle)
+            .map(|element| text_attribute(element, name))
+            .unwrap_or_default()
+    }
+
+    /// Put text into a field.
+    pub fn set_value(&self, handle: usize, text: &str) -> Result<()> {
+        let element = self.element(handle)?;
+        let name = Cf::string("AXValue");
+        let value = Cf::string(text);
+        // SAFETY: all three are live objects.
+        let err = unsafe { AXUIElementSetAttributeValue(element, name.0, value.0) };
+        if err != 0 {
+            bail!("the field did not take the text (accessibility error {err})");
+        }
+        Ok(())
+    }
+
+    /// The state of the app and its window, for diagnosis.
+    pub fn window_state(&self) -> String {
+        let flag = |element: CfRef, name: &str| match attribute(element, name) {
+            // SAFETY: only compares the pointer with the system's constant.
+            Some(value) => (value.0 == unsafe { kCFBooleanTrue }).to_string(),
+            None => "?".to_string(),
+        };
+        let window = self.main_window().ok();
+        let of_window = |name: &str| window.as_ref().map_or("?".to_string(), |w| flag(w.0, name));
+        format!(
+            "app hidden={} frontmost={}; window minimized={} main={}",
+            flag(self.app.0, "AXHidden"),
+            flag(self.app.0, "AXFrontmost"),
+            of_window("AXMinimized"),
+            of_window("AXMain"),
+        )
+    }
+
+    /// Perform one of the system's actions on an element.
+    pub fn perform(&self, handle: usize, action: &str) -> Result<()> {
+        let element = self.element(handle)?;
+        let name = Cf::string(action);
+        // SAFETY: both objects are live.
+        let err = unsafe { AXUIElementPerformAction(element, name.0) };
+        if err != 0 {
+            bail!("LINE did not accept {action} (accessibility error {err})");
+        }
+        Ok(())
+    }
+}
+
+/// What LINE calls the menu item that saves a chat as a text file, in its languages.
+const SAVE_CHAT_LABELS: [&str; 8] = [
+    "儲存聊天",
+    "保存聊天",
+    "Save chat",
+    "Save Chat",
+    "トーク履歴を保存",
+    "トークを保存",
+    "บันทึกแชท",
+    "대화 저장",
+];
+
+const KEY_G: u16 = 5;
+const KEY_RETURN: u16 = 36;
+const KEY_ESCAPE: u16 = 53;
+const COMMAND: u64 = 0x10_0000;
+const SHIFT: u64 = 0x2_0000;
+
+fn pause(milliseconds: u64) {
+    std::thread::sleep(std::time::Duration::from_millis(milliseconds));
+}
+
+/// The elements below one, parents before children. What a file browser lists is left out.
+fn below(element: &Cf, depth: usize, found: &mut Vec<Cf>) {
+    if depth > 12 {
+        return;
+    }
+    let children = attribute(element.0, "AXChildren")
+        .map(|array| elements(&array))
+        .unwrap_or_default();
+    for child in children {
+        let role = text_attribute(child.0, "AXRole");
+        let listing = matches!(
+            role.as_str(),
+            "AXBrowser" | "AXOutline" | "AXTable" | "AXList" | "AXScrollArea"
+        );
+        // SAFETY: `child` is live; the copy pushed is a reference of its own.
+        if let Some(copy) = Cf::new(unsafe { CFRetain(child.0) }) {
+            found.push(copy);
+        }
+        if !listing {
+            below(&child, depth + 1, found);
+        }
+    }
+}
+
+impl MacLine {
+    /// The sheet that has the keyboard, if any: the panel that asks where to save, or the small
+    /// one on it that asks for a folder.
+    fn sheet(&self) -> Option<Cf> {
+        // The panel belongs to a helper of the system, so LINE itself may not know of it: what
+        // has the keyboard on the whole screen is asked too.
+        // SAFETY: creates an owned reference to the system-wide accessibility object.
+        let system = Cf::new(unsafe { AXUIElementCreateSystemWide() });
+        let candidates = [
+            attribute(self.app.0, "AXFocusedWindow"),
+            system
+                .as_ref()
+                .and_then(|system| attribute(system.0, "AXFocusedUIElement"))
+                .and_then(|element| attribute(element.0, "AXWindow")),
+        ];
+        if std::env::var_os("GLB_READER_TRACE").is_some() {
+            let roles: Vec<String> = candidates
+                .iter()
+                .map(|c| {
+                    c.as_ref()
+                        .map_or("-".to_string(), |w| text_attribute(w.0, "AXRole"))
+                })
+                .collect();
+            eprintln!("focused: {roles:?}");
+        }
+        candidates
+            .into_iter()
+            .flatten()
+            .find(|window| text_attribute(window.0, "AXRole") == "AXSheet")
+    }
+
+    fn width(sheet: &Cf) -> f64 {
+        pair_attribute(sheet.0, "AXSize", AX_VALUE_SIZE).a
+    }
+
+    /// Wait for a sheet; with `other_than`, for one of another width than that. The panel that
+    /// asks where to save and the small one that asks for a folder are told apart that way.
+    fn wait_for_sheet(&self, other_than: Option<f64>, same_as: Option<f64>) -> Option<Cf> {
+        for _ in 0..30 {
+            if let Some(sheet) = self.sheet() {
+                let width = Self::width(&sheet);
+                let fits = other_than.is_none_or(|w| (w - width).abs() > 1.0)
+                    && same_as.is_none_or(|w| (w - width).abs() <= 1.0);
+                if fits {
+                    return Some(sheet);
+                }
+            }
+            pause(200);
+        }
+        None
+    }
+
+    /// The button a sheet is confirmed with.
+    fn confirm_button(sheet: &Cf) -> Option<Cf> {
+        attribute(sheet.0, "AXDefaultButton").or_else(|| {
+            let mut all = Vec::new();
+            below(sheet, 0, &mut all);
+            all.into_iter()
+                .rfind(|element| text_attribute(element.0, "AXRole") == "AXButton")
+        })
+    }
+
+    fn first_field(sheet: &Cf, filled: bool) -> Option<Cf> {
+        let mut all = Vec::new();
+        below(sheet, 0, &mut all);
+        all.into_iter().find(|element| {
+            text_attribute(element.0, "AXRole") == "AXTextField"
+                && (!filled || !text_attribute(element.0, "AXValue").is_empty())
+        })
+    }
+
+    fn put(element: &Cf, text: &str) -> bool {
+        let name = Cf::string("AXValue");
+        let value = Cf::string(text);
+        // SAFETY: all three are live objects.
+        unsafe { AXUIElementSetAttributeValue(element.0, name.0, value.0) == 0 }
+    }
+
+    fn do_press(element: &Cf) -> bool {
+        let action = Cf::string("AXPress");
+        // SAFETY: both objects are live.
+        unsafe { AXUIElementPerformAction(element.0, action.0) == 0 }
+    }
+
+    /// Close whatever sheet is open, so that LINE is left as it was found.
+    fn dismiss_sheets(&self) {
+        for _ in 0..3 {
+            let Some(sheet) = self.sheet() else { return };
+            match attribute(sheet.0, "AXCancelButton") {
+                Some(cancel) => {
+                    Self::do_press(&cancel);
+                }
+                None => {
+                    let _ = self.key(KEY_ESCAPE, 0, true);
+                }
+            }
+            pause(500);
+        }
+    }
+
+    /// Open the menu of the chat on screen and choose "save chat" in it.
+    fn choose_save_chat(&mut self) -> Result<()> {
+        for _ in 0..8 {
+            let root = self.read()?;
+            let window = crate::line::Window::of(&root);
+            let more = window
+                .menu_button(&root)
+                .context("could not find the menu button of the chat")?;
+            self.press(more)?;
+            // The items of the menu take a moment to get their names, and sometimes never do
+            // until the menu is opened again.
+            for _ in 0..5 {
+                pause(300);
+                let menus = self.read_other_windows();
+                let item = menus
+                    .iter()
+                    .flat_map(|menu| menu.walk())
+                    .find(|n| SAVE_CHAT_LABELS.contains(&n.text()))
+                    .map(|n| n.handle);
+                if std::env::var_os("GLB_READER_TRACE").is_some() {
+                    let names: Vec<String> = menus
+                        .iter()
+                        .flat_map(|menu| menu.walk())
+                        .map(|n| format!("{}:{}", n.native_role, n.text().chars().count()))
+                        .collect();
+                    eprintln!("menu: found={item:?} {names:?}");
+                }
+                if let Some(item) = item {
+                    pause(200);
+                    return self.press(item);
+                }
+            }
+            self.key(KEY_ESCAPE, 0, true)?;
+            pause(400);
+        }
+        bail!("could not find \"Save chat\" in the menu of the chat")
+    }
+
+    fn save_open_chat(&mut self, folder: &Path, name: &str) -> Result<PathBuf> {
+        let target = folder.join(format!("{name}.txt"));
+        self.dismiss_sheets();
+        self.choose_save_chat()?;
+        let panel = self
+            .wait_for_sheet(None, None)
+            .context("LINE did not ask where to save the chat")?;
+        let panel_width = Self::width(&panel);
+        // The panel opens in the folder used last. The folder is set through the panel's own
+        // "go to folder", which takes a path.
+        pause(500);
+        self.key(KEY_G, COMMAND | SHIFT, true)?;
+        let go_to = self
+            .wait_for_sheet(Some(panel_width), None)
+            .context("the save panel did not ask for a folder")?;
+        let field = Self::first_field(&go_to, false).context("no field to put the folder into")?;
+        if !Self::put(&field, &folder.to_string_lossy()) {
+            bail!("the save panel did not take the folder");
+        }
+        pause(500);
+        self.key(KEY_RETURN, 0, true)?;
+        let panel = self
+            .wait_for_sheet(None, Some(panel_width))
+            .context("the save panel did not go to the folder")?;
+        pause(500);
+        let field = Self::first_field(&panel, true).context("no field for the file name")?;
+        if !Self::put(&field, name) {
+            bail!("the save panel did not take the file name");
+        }
+        pause(300);
+        // The panel is confirmed with its button; if the button does not answer, with Return.
+        let mut confirmed = false;
+        for _ in 0..4 {
+            let Some(panel) = self.sheet() else { break };
+            if Self::confirm_button(&panel).is_some_and(|save| Self::do_press(&save)) {
+                confirmed = true;
+                break;
+            }
+            pause(400);
+        }
+        if !confirmed {
+            self.key(KEY_RETURN, 0, true)?;
+        }
+        for _ in 0..100 {
+            if target.is_file() && self.sheet().is_none() {
+                // LINE may still be writing: wait until the size holds.
+                let size = |path: &Path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                let mut before = size(&target);
+                loop {
+                    pause(300);
+                    let now = size(&target);
+                    if now == before {
+                        return Ok(target);
+                    }
+                    before = now;
+                }
+            }
+            pause(200);
+        }
+        bail!("LINE did not write the file")
+    }
+}
+
+impl Screen for MacLine {
+    fn read(&mut self) -> Result<Node> {
+        self.handles.clear();
+        self.lists.clear();
+        let window = self.main_window()?;
+        Ok(self.node(window, 0))
+    }
+
+    fn press(&mut self, handle: usize) -> Result<()> {
+        self.perform(handle, "AXPress")
+    }
+
+    fn set_text(&mut self, handle: usize, text: &str) -> Result<()> {
+        self.set_value(handle, text)
+    }
+
+    fn scroll(&mut self, list: Frame, pixels: f64) -> Result<bool> {
+        // LINE's lists offer no scrolling of their own to the accessibility interface, and keys
+        // would move the selection. So the wheel is turned for them, in an event that names
+        // LINE's window and goes straight to LINE: the pointer stays where it is.
+        let Some(window) = window_number(self.pid) else {
+            return Ok(false);
+        };
+        let middle = Pair {
+            a: list.x + list.width / 2.0,
+            b: list.y + list.height / 2.0,
+        };
+        let mode = std::env::var("GLB_READER_SCROLL").unwrap_or_default();
+        let lines = mode.contains("lines");
+        let amount = if lines {
+            (pixels / 40.0).round() as i32
+        } else {
+            pixels.round() as i32
+        };
+        // SAFETY: creates an owned event, or null; the calls below get a live event.
+        let event = Cf::new(unsafe {
+            CGEventCreateScrollWheelEvent2(
+                std::ptr::null(),
+                if lines { 1 } else { SCROLL_UNIT_PIXEL },
+                1,
+                amount,
+                0,
+                0,
+            )
+        })
+        .context("could not create a scroll event")?;
+        // SAFETY: `event` is live; posting copies it.
+        unsafe {
+            if mode.contains("pid") {
+                CGEventSetLocation(event.0, middle);
+                CGEventSetIntegerValueField(event.0, FIELD_WINDOW_UNDER_POINTER, window);
+                CGEventSetIntegerValueField(event.0, FIELD_WINDOW_THAT_CAN_HANDLE, window);
+                CGEventPostToPid(self.pid, event.0);
+            } else {
+                if mode.contains("warp") {
+                    CGWarpMouseCursorPosition(middle);
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+                CGEventPost(if mode.contains("hid") { 0 } else { SESSION_TAP }, event.0);
+            }
+        }
+        Ok(true)
+    }
+
+    fn rows_in_view(&mut self, list: Frame) -> Result<Vec<Node>> {
+        self.handles.clear();
+        Ok(self.rows_by_probing(list))
+    }
+
+    fn begin(&mut self) -> Result<()> {
+        // LINE only fills in its lists while its window is being drawn, and macOS stops the
+        // drawing of a window that is covered completely. So LINE comes to the front for the
+        // time of the reading.
+        if self.was_in_front.is_none() {
+            self.was_in_front = app_in_front(self.pid);
+        }
+        let window = self.main_window()?;
+        set_flag(window.0, "AXMinimized", false);
+        set_flag(self.app.0, "AXHidden", false);
+        set_flag(self.app.0, "AXFrontmost", true);
+        let raise = Cf::string("AXRaise");
+        // SAFETY: both objects are live.
+        unsafe { AXUIElementPerformAction(window.0, raise.0) };
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        // A panel left open by an earlier run would cover the lists.
+        self.dismiss_sheets();
+        Ok(())
+    }
+
+    fn end(&mut self) {
+        if let Some(app) = self.was_in_front.take() {
+            set_flag(app.0, "AXFrontmost", true);
+        }
+    }
+
+    fn save_chat(&mut self, folder: &Path, name: &str) -> Result<Option<PathBuf>> {
+        let saved = self.save_open_chat(folder, name);
+        if saved.is_err() {
+            self.dismiss_sheets();
+        }
+        saved.map(Some)
+    }
+
+    fn describe(&self) -> String {
+        format!("LINE for Mac (process {})", self.pid)
+    }
+}
+
+/// The process of LINE's main program.
+fn line_pid() -> Option<i32> {
+    let out = Command::new("/usr/bin/pgrep")
+        .args(["-x", "LINE"])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|line| line.trim().parse().ok())
+}
+
+impl Drop for MacLine {
+    fn drop(&mut self) {
+        Screen::end(self);
+    }
+}
+
+/// The processes that show the system's panel for choosing where to save a file.
+fn save_panel_pids() -> Vec<i32> {
+    let Ok(out) = Command::new("/usr/bin/pgrep")
+        .args(["-f", "openAndSavePanelService"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect()
+}

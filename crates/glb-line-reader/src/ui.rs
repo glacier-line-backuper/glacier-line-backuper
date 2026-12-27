@@ -1,0 +1,129 @@
+//! What a LINE app shows, as a tree of elements, whichever system it runs on.
+//!
+//! Every system has its own way to read the screen of another program (the accessibility
+//! interface on macOS and Windows, the layout dump on Android). The readers under this module
+//! turn each into the same [`Node`] tree, so that everything that understands LINE's screens is
+//! written once.
+
+use anyhow::Result;
+use std::path::{Path, PathBuf};
+
+/// The few kinds of element LINE's screens are told apart by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Window,
+    List,
+    Row,
+    Text,
+    Button,
+    /// A field text is typed into.
+    Edit,
+    Other,
+}
+
+/// Where an element is on the screen, in the system's own units.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Frame {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Frame {
+    pub fn bottom(&self) -> f64 {
+        self.y + self.height
+    }
+}
+
+/// One element of the screen.
+#[derive(Debug, Clone)]
+pub struct Node {
+    pub role: Role,
+    /// The role as the system names it, for diagnosis.
+    pub native_role: String,
+    /// What the element is called: a button's label, a row's description.
+    pub label: String,
+    /// What the element holds: the text of a message, of a field.
+    pub value: String,
+    pub frame: Frame,
+    /// Names this element in [`Screen::press`] and the like, until the next [`Screen::read`].
+    pub handle: usize,
+    pub children: Vec<Node>,
+}
+
+impl Node {
+    /// The name the app itself gives the element, where the platform tells it.
+    pub fn id(&self) -> &str {
+        self.native_role.split_once('#').map_or("", |(_, id)| id)
+    }
+
+    /// The label, or the value where there is no label.
+    pub fn text(&self) -> &str {
+        if self.label.is_empty() {
+            &self.value
+        } else {
+            &self.label
+        }
+    }
+
+    /// This element and everything below it, parents before children.
+    pub fn walk(&self) -> Vec<&Node> {
+        let mut found = Vec::new();
+        let mut open = vec![self];
+        while let Some(node) = open.pop() {
+            found.push(node);
+            open.extend(node.children.iter().rev());
+        }
+        found
+    }
+}
+
+/// The LINE app on one device.
+pub trait Screen {
+    /// Make LINE readable for a while: on a computer this brings its window to the front.
+    fn begin(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Put back what [`Screen::begin`] changed.
+    fn end(&mut self) {}
+
+    /// Read LINE's main window: what its parts are and where. The rows of its lists are not
+    /// to be taken from here but from [`Screen::rows_in_view`].
+    fn read(&mut self) -> Result<Node>;
+
+    /// The rows of a list that are in view right now, from the top down. Each is read with what
+    /// is inside it.
+    fn rows_in_view(&mut self, list: Frame) -> Result<Vec<Node>>;
+
+    /// Activate an element the way a click would. The handle is of the latest call of
+    /// [`Screen::read`] or [`Screen::rows_in_view`], whichever came last.
+    fn press(&mut self, handle: usize) -> Result<()>;
+
+    /// Put text into a field, replacing what is there. The handle is as for [`Screen::press`].
+    fn set_text(&mut self, handle: usize, text: &str) -> Result<()>;
+
+    /// Move a list's contents down by so many units of [`Frame`] (negative: up), so that with a
+    /// positive number earlier rows come into view. `Ok(false)` if this device cannot do that.
+    fn scroll(&mut self, list: Frame, distance: f64) -> Result<bool>;
+
+    /// Have LINE itself save the chat on screen as a text file `name`.txt in `folder`, where the
+    /// app can do that: it is all of the chat, in LINE's own words. `Ok(None)` where it cannot.
+    fn save_chat(&mut self, _folder: &Path, _name: &str) -> Result<Option<PathBuf>> {
+        Ok(None)
+    }
+
+    /// Leave the chat on screen for the chat list, on a device that shows one of them at a
+    /// time. `Ok(false)` where both are on screen.
+    fn back(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// A short name of the device and reader, for messages.
+    /// The day it is where the app runs.
+    fn today(&self) -> chrono::NaiveDate {
+        chrono::Local::now().date_naive()
+    }
+    fn describe(&self) -> String;
+}

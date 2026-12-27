@@ -301,7 +301,12 @@ fn resolve_timestamp(ndt: NaiveDateTime, offset: Option<FixedOffset>) -> DateTim
 }
 
 fn parse_header_title(line: &str) -> Option<String> {
-    let rest = line.strip_prefix("[LINE]")?.trim();
+    let Some(rest) = line.strip_prefix("[LINE]") else {
+        // LINE for Android in English heads a chat between two people without the mark.
+        let title = strip_title_decoration(line);
+        return (title != line).then(|| title.to_string());
+    };
+    let rest = rest.trim();
     (!rest.is_empty()).then(|| strip_title_decoration(rest).to_string())
 }
 
@@ -322,7 +327,12 @@ fn clean_filename_title(stem: &str) -> String {
 /// lands in the same chat as automatically collected messages.
 fn strip_title_decoration(s: &str) -> &str {
     const SUFFIXES: [&str; 4] = ["的聊天記錄", "的聊天紀錄", "的聊天", "のトーク履歴"];
-    const PREFIXES: [&str; 2] = ["Chat history with ", "Chat with "];
+    const PREFIXES: [&str; 4] = [
+        "Chat history with ",
+        "Chat history in ",
+        "Chat with ",
+        "Chat in ",
+    ];
     let title = SUFFIXES
         .iter()
         .find_map(|suffix| s.strip_suffix(suffix))
@@ -430,6 +440,22 @@ fn classify_txt_body(body: &str) -> MessageType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_english_headers_of_the_android_app_name_the_chat() {
+        let two = "\u{feff}Chat history with Alice\nSaved on: 12/26/2026, 11:59\u{202f}PM\n\nSat, 12/26/2026\n21:41\tAlice\thi\n21:42\tMe\t[Sticker]\n";
+        let parsed = parse_line_txt(two, None, &ParseOptions::default()).unwrap();
+        assert_eq!(parsed.chat.title, "Alice");
+        assert_eq!(parsed.messages.len(), 2);
+        let group = "[LINE] Chat in Book club\nSaved on: 12/26/2026, 11:59\u{202f}PM\n\nSat, 12/26/2026\n21:41\tAlice\thi\n";
+        assert_eq!(
+            parse_line_txt(group, None, &ParseOptions::default())
+                .unwrap()
+                .chat
+                .title,
+            "Book club"
+        );
+    }
 
     #[test]
     fn parses_mac_desktop_txt_sample() {

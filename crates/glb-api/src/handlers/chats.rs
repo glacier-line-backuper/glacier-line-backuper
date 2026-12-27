@@ -119,21 +119,31 @@ pub(crate) async fn search(
 
 #[derive(Deserialize)]
 pub(crate) struct ImportTxtRequest {
-    content: String,
-    filename: Option<String>,
-    chat_title: Option<String>,
+    pub(crate) content: String,
+    pub(crate) filename: Option<String>,
+    pub(crate) chat_title: Option<String>,
 }
 
 pub(crate) async fn import_txt(
     State(state): State<AppState>,
     Json(req): Json<ImportTxtRequest>,
 ) -> Result<Json<ImportResult>, ApiError> {
+    Ok(Json(import_transcript(&state, req).await?))
+}
+
+/// Take a chat transcript in one of LINE's text formats into the backup: only messages that are
+/// not there yet are added. Used for files the user imports and for what the reader of the LINE
+/// app hands over.
+pub(crate) async fn import_transcript(
+    state: &AppState,
+    req: ImportTxtRequest,
+) -> Result<ImportResult, ApiError> {
     let store = state.store();
     let parsed = blocking(move || parse_import(&store, req))
         .await
         .map_err(ApiError::into_bad_request)?;
     let collector = state.collector();
-    let result = state
+    state
         .with_store(move |store| {
             let existing = store.read_messages_jsonl_on_disk(&parsed.chat.chat_id)?;
             let imported_for_verify = parsed.messages.clone();
@@ -141,8 +151,7 @@ pub(crate) async fn import_txt(
             collector.resolve_history_gaps_verified(&res.chat_id, &existing, &imported_for_verify);
             Ok(res)
         })
-        .await?;
-    Ok(Json(result))
+        .await
 }
 
 fn parse_import(

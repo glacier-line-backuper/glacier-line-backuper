@@ -369,6 +369,37 @@ pub struct CollectorConfig {
     pub keep_browser_running: bool,
     #[serde(default)]
     pub paused_until: Option<DateTime<FixedOffset>>,
+    /// Where automatic backups take the chats from.
+    #[serde(default)]
+    pub source: BackupSource,
+    /// Which LINE app the reader reads, when the source is the LINE app.
+    #[serde(default)]
+    pub line_app_device: LineAppDevice,
+    /// The serial number of the Android device, if several are connected.
+    #[serde(default)]
+    pub line_app_android_serial: Option<String>,
+}
+
+/// Which LINE app the reader reads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineAppDevice {
+    /// LINE for macOS or Windows on the computer this program runs on.
+    #[default]
+    Computer,
+    /// LINE on an Android phone, tablet, emulator or container, reached through `adb`.
+    Android,
+}
+
+/// Where automatic backups take the chats from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupSource {
+    /// LINE's Chrome extension in a browser of its own, signed in with a QR code.
+    #[default]
+    ChromeExtension,
+    /// The LINE app that is signed in on this device, read by the separate reader program.
+    LineApp,
 }
 
 /// Closing the idle browser saves memory, but the LINE login has to survive it. That is proven
@@ -397,6 +428,9 @@ impl Default for CollectorConfig {
             preserve_unread_badge: false,
             keep_browser_running: default_keep_browser_running(),
             paused_until: None,
+            source: BackupSource::default(),
+            line_app_device: LineAppDevice::default(),
+            line_app_android_serial: None,
         }
     }
 }

@@ -1,0 +1,1139 @@
+//! LINE's screens, and how the chats are read off them.
+
+pub mod parse;
+pub mod phone;
+
+use crate::ui::{Frame, Node, Role, Screen};
+use anyhow::{Context, Result};
+use chrono::NaiveDate;
+use parse::{Item, Sender};
+use regex::Regex;
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::LazyLock;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+/// A chat as the chat list shows it.
+#[derive(Debug, Clone)]
+pub struct ChatRow {
+    pub handle: usize,
+    /// What tells the row from the others. On a computer LINE's one-sentence description of
+    /// the row: title, member count, unread count, the latest message, its date.
+    pub label: String,
+    fields: Vec<String>,
+    /// The title, where the app tells it apart from the rest.
+    title: Option<String>,
+    /// Whether the row shows unread messages, where the app tells.
+    unread: Option<bool>,
+    last: Option<NaiveDate>,
+}
+
+impl ChatRow {
+    /// A row that is known by one sentence only.
+    fn described(node: &Node) -> Self {
+        Self::of_label(node.handle, node.text())
+    }
+
+    fn of_label(handle: usize, label: &str) -> Self {
+        let fields: Vec<String> = label.split(", ").map(str::to_string).collect();
+        Self {
+            handle,
+            last: fields.iter().rev().find_map(|f| parse::parse_date(f)),
+            fields,
+            label: label.to_string(),
+            title: None,
+            unread: None,
+        }
+    }
+
+    /// The title, as far as the row lets it be told from the rest.
+    pub fn title_hint(&self) -> &str {
+        self.title.as_deref().unwrap_or(&self.fields[0])
+    }
+
+    /// Whether this is the chat with that title.
+    pub fn is_titled(&self, title: &str) -> bool {
+        match &self.title {
+            Some(own) => own == title,
+            None => self.label == title || self.label.starts_with(&format!("{title}, ")),
+        }
+    }
+
+    /// The day of the latest message, when the row tells it.
+    pub fn last_date(&self) -> Option<NaiveDate> {
+        self.last
+    }
+
+    /// Whether the row may carry unread messages; opening the chat would mark them as read.
+    /// In a one-sentence description a bare number is either that or the size of an open chat.
+    pub fn may_have_unread(&self) -> bool {
+        if let Some(unread) = self.unread {
+            return unread;
+        }
+        let inner = &self.fields[1..self.fields.len().saturating_sub(1).max(1)];
+        inner.iter().any(|f| {
+            !f.is_empty()
+                && f.chars()
+                    .all(|c| c.is_ascii_digit() || c == ',' || c == '+')
+        })
+    }
+}
+
+/// The parts of LINE's main window.
+pub struct Window<'a> {
+    pub chat_list: Option<&'a Node>,
+    pub message_list: Option<&'a Node>,
+    /// The title of the open chat.
+    pub title: Option<String>,
+    /// What to press to get to the chat list, where it is on a screen of its own.
+    pub chats_tab: Option<usize>,
+}
+
+static RE_TITLE_COUNT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?s)(.+?), [\d,]+ ?(?:人|名|members?)?$").unwrap());
+
+fn strip_member_count(label: &str) -> String {
+    match RE_TITLE_COUNT.captures(label) {
+        Some(c) => c[1].to_string(),
+        None => label.to_string(),
+    }
+}
+
+impl<'a> Window<'a> {
+    /// Tell the parts of the window: on a phone by the names of the elements, on a computer by
+    /// where they are (the chat list is the left list, the messages the right one, the title
+    /// the first named button above the messages).
+    pub fn of(root: &'a Node) -> Self {
+        if let Some(window) = phone::window(root) {
+            return window;
+        }
+        let all = root.walk();
+        let mut lists: Vec<&Node> = all
+            .iter()
+            .copied()
+            .filter(|n| n.role == Role::List && n.frame.width > 50.0 && n.frame.height > 50.0)
+            .collect();
+        lists.sort_by(|a, b| a.frame.x.total_cmp(&b.frame.x));
+        let chat_list = lists.first().copied();
+        let message_list = if lists.len() > 1 {
+            lists.last().copied()
+        } else {
+            None
+        };
+        let title = message_list.and_then(|messages| {
+            all.iter()
+                .filter(|n| {
+                    n.role == Role::Button
+                        && !n.text().is_empty()
+                        && n.frame.bottom() <= messages.frame.y + 1.0
+                        && n.frame.x >= messages.frame.x
+                })
+                .min_by(|a, b| a.frame.x.total_cmp(&b.frame.x))
+                .map(|n| strip_member_count(n.text()))
+        });
+        Self {
+            chat_list,
+            message_list,
+            title,
+            chats_tab: None,
+        }
+    }
+}
+
+impl Window<'_> {
+    /// The field that searches the chats: the one right above the chat list.
+    pub fn search_field(&self, root: &Node) -> Option<usize> {
+        let chats = self.chat_list?;
+        root.walk()
+            .into_iter()
+            .filter(|n| {
+                n.role == Role::Edit
+                    && n.frame.y < chats.frame.y
+                    && n.frame.x >= chats.frame.x - 1.0
+                    && n.frame.x < chats.frame.x + chats.frame.width
+            })
+            .max_by(|a, b| a.frame.y.total_cmp(&b.frame.y))
+            .map(|n| n.handle)
+    }
+
+    /// The button that opens the menu of the open chat: the last one in the row of buttons
+    /// above the messages.
+    pub fn menu_button(&self, root: &Node) -> Option<usize> {
+        let messages = self.message_list?;
+        root.walk()
+            .into_iter()
+            .filter(|n| {
+                n.role == Role::Button
+                    && n.frame.bottom() <= messages.frame.y + 1.0
+                    && n.frame.x >= messages.frame.x
+            })
+            .max_by(|a, b| a.frame.x.total_cmp(&b.frame.x))
+            .map(|n| n.handle)
+    }
+}
+
+/// The chat a row of the chat list stands for.
+fn chat_row(row: &Node, today: NaiveDate) -> Option<ChatRow> {
+    phone::chat_row(row, today).or_else(|| {
+        row.walk()
+            .into_iter()
+            .find(|n| n.role == Role::Button && !n.text().is_empty())
+            .map(ChatRow::described)
+    })
+}
+
+/// What a row of the message list says.
+fn row_text(row: &Node) -> Option<&str> {
+    row.walk()
+        .into_iter()
+        .find(|n| n.role == Role::Text && !n.text().is_empty())
+        .map(|n| n.text())
+}
+
+/// What one row of a chat holds.
+#[derive(Debug, Clone, PartialEq)]
+enum Entry {
+    /// LINE's one-sentence description of the row, still to be taken apart.
+    Sentence(String),
+    Item(Item),
+}
+
+/// A row as it was seen in one look at a list.
+#[derive(Debug, Clone, PartialEq)]
+struct Seen {
+    /// What the row reads as: rows are told apart and found again by it.
+    text: String,
+    top: f64,
+    height: f64,
+    entry: Entry,
+}
+
+impl Seen {
+    /// The day this row starts, if it is a day divider.
+    fn day(&self, today: NaiveDate) -> Option<NaiveDate> {
+        match &self.entry {
+            Entry::Sentence(text) => parse::parse_date(text),
+            Entry::Item(Item::Date(date)) => Some(*date),
+            Entry::Item(Item::DayWithoutYear { month, day }) => {
+                parse::latest_not_after(*month, *day, today)
+            }
+            Entry::Item(_) => None,
+        }
+    }
+}
+
+/// Which rows at the edges of a list to take.
+#[derive(Clone, Copy)]
+struct Edges {
+    top: bool,
+    bottom: bool,
+}
+
+/// What is known of the place where the rows are read.
+#[derive(Clone, Copy)]
+struct View {
+    list: Frame,
+    screen_width: f64,
+    today: NaiveDate,
+}
+
+fn seen(rows: &[Node], view: View, edges: Edges) -> Vec<Seen> {
+    let mut all = Vec::new();
+    for row in rows {
+        let found = phone::entries(row, view.today, view.screen_width);
+        if found.is_empty() {
+            if let Some(text) = row_text(row) {
+                all.push(Seen {
+                    text: text.to_string(),
+                    top: row.frame.y,
+                    height: row.frame.height,
+                    entry: Entry::Sentence(text.to_string()),
+                });
+            }
+            continue;
+        }
+        for one in found {
+            // A phone tells only the part of a row that is in view: a row cut off by the edge
+            // of the list may lack its sender or its time, and its place is not its real one.
+            let cut_at_top = one.frame.y <= view.list.y + 1.0;
+            let cut_at_bottom = one.frame.bottom() >= view.list.bottom() - 1.0;
+            if (cut_at_top && !edges.top) || (cut_at_bottom && !edges.bottom) {
+                continue;
+            }
+            all.push(Seen {
+                text: format!("{:?}", one.item),
+                top: one.frame.y,
+                height: one.frame.height,
+                entry: Entry::Item(one.item),
+            });
+        }
+    }
+    all
+}
+
+/// A row with its place in the whole chat.
+#[derive(Debug, Clone)]
+struct Placed {
+    /// Where the row's top is, counted in the units of the screen from where the first look
+    /// had it.
+    at: f64,
+    height: f64,
+    entry: Entry,
+}
+
+/// The rows of one chat, gathered from many looks at a list that is moved in between.
+///
+/// A list shows only the rows in view, and the same words may stand in several rows (three
+/// photos in a row read the same). So the looks are joined by place, not by words: rows seen in
+/// two looks tell how far the list has moved, and that puts every row of the new look in its
+/// place.
+#[derive(Default)]
+struct Strip {
+    rows: Vec<Placed>,
+    /// Added to a row's place on screen to get its place in the chat.
+    offset: f64,
+    last: Vec<Seen>,
+    /// How often a look shared no row with the one before, so that rows may be missing.
+    gaps: usize,
+}
+
+const SAME_PLACE: f64 = 3.0;
+
+impl Strip {
+    /// How far the rows moved down the screen between the last look and this one.
+    ///
+    /// Every pair of rows that read the same proposes a distance. A distance is possible if it
+    /// lays the two looks over each other without a contradiction: wherever both looks cover the
+    /// same place, they show the same row. Among the possible ones the one nearest to `expected`
+    /// wins, since rows that read the same (photos in a row) allow several.
+    fn movement(&self, now: &[Seen], expected: f64) -> Option<f64> {
+        let same = |a: &Seen, b: &Seen| a.text == b.text && (a.height - b.height).abs() < 1.0;
+        let span = |rows: &[Seen]| {
+            (
+                rows.first().map_or(0.0, |r| r.top),
+                rows.last().map_or(0.0, |r| r.top),
+            )
+        };
+        let (now_first, now_last) = span(now);
+        let possible = |moved: f64| {
+            self.last.iter().all(|old| {
+                let at = old.top + moved;
+                // A row that would lie outside the new look says nothing.
+                at < now_first - SAME_PLACE
+                    || at > now_last + SAME_PLACE
+                    || now
+                        .iter()
+                        .any(|new| same(old, new) && (new.top - at).abs() < SAME_PLACE)
+            })
+        };
+        let mut best: Option<f64> = None;
+        for old in &self.last {
+            for new in now.iter().filter(|new| same(old, new)) {
+                let moved = new.top - old.top;
+                if possible(moved)
+                    && best.is_none_or(|other| (moved - expected).abs() < (other - expected).abs())
+                {
+                    best = Some(moved);
+                }
+            }
+        }
+        best
+    }
+
+    /// How far the rows moved since the last look, if this look can be joined to it.
+    fn joins(&self, now: &[Seen], expected: f64) -> Option<f64> {
+        if self.last.is_empty() || now.is_empty() {
+            Some(0.0)
+        } else {
+            self.movement(now, expected)
+        }
+    }
+
+    /// Take in one look. `expected` is how far the list was asked to move since the last one.
+    /// Returns how far it did move (if that could be told) and how many rows are new.
+    fn add(&mut self, now: Vec<Seen>, expected: f64) -> (Option<f64>, usize) {
+        if now.is_empty() {
+            return (Some(0.0), 0);
+        }
+        let moved = self.joins(&now, expected);
+        match moved {
+            Some(moved) => self.offset -= moved,
+            None => {
+                // Nothing in common with the last look: put this one clear of everything known,
+                // on the side the list was moved to, and remember that rows may be missing.
+                self.gaps += 1;
+                let span = now.last().map_or(0.0, |r| r.top + r.height) - now[0].top;
+                self.offset = if expected >= 0.0 {
+                    let first = self.rows.iter().map(|r| r.at).fold(f64::INFINITY, f64::min);
+                    first - span - 10_000.0 - now[0].top
+                } else {
+                    let end = self
+                        .rows
+                        .iter()
+                        .map(|r| r.at + r.height)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    end + 10_000.0 - now[0].top
+                };
+            }
+        }
+        let mut gained = 0;
+        for row in &now {
+            let at = row.top + self.offset;
+            if !self
+                .rows
+                .iter()
+                .any(|known| (known.at - at).abs() < SAME_PLACE)
+            {
+                self.rows.push(Placed {
+                    at,
+                    height: row.height,
+                    entry: row.entry.clone(),
+                });
+                gained += 1;
+            }
+        }
+        self.last = now;
+        (moved, gained)
+    }
+
+    fn oldest_first(mut self) -> Vec<Entry> {
+        self.rows.sort_by(|a, b| a.at.total_cmp(&b.at));
+        self.rows.into_iter().map(|row| row.entry).collect()
+    }
+}
+
+/// One line of a chat, as it is handed to the backup.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Line {
+    pub date: NaiveDate,
+    /// `HH:MM`; a notice takes the time of the message before it.
+    pub time: String,
+    /// Absent for a notice, empty for a message of the signed-in user.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
+    pub text: String,
+    /// The name LINE's servers know the message by, where the reader can tell it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// When the message was sent, in milliseconds since 1970, where the reader can tell it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
+}
+
+/// One chat, as it is handed to the backup.
+#[derive(Debug, Serialize)]
+pub struct Transcript {
+    pub format: &'static str,
+    /// Which reader made this, e.g. `line-mac`.
+    pub source: String,
+    pub title: String,
+    /// The name of the signed-in user, where the reader can tell it. Their own messages have
+    /// an empty sender.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub own_name: Option<String>,
+    /// False if reading stopped before the beginning of what the app holds.
+    pub reached_start: bool,
+    /// How often the list jumped while it was read, so that messages may be missing there.
+    pub gaps: usize,
+    pub lines: Vec<Line>,
+}
+
+pub const FORMAT: &str = "glb-line-transcript/1";
+
+/// One chat, read.
+#[derive(Debug)]
+pub enum Chat {
+    /// LINE saved it as a text file itself.
+    Saved { title: String, file: PathBuf },
+    /// It was read off the screen.
+    Read(Transcript),
+}
+
+/// Turn the gathered rows into lines. Rows before the first day divider have no date and are
+/// left out; with `since`, so are earlier days. `title` names the sender where a chat between
+/// two people does not.
+fn to_lines(
+    entries: Vec<Entry>,
+    since: Option<NaiveDate>,
+    today: NaiveDate,
+    title: &str,
+) -> Vec<Line> {
+    let mut senders: Vec<String> = Vec::new();
+    let mut items: Vec<Item> = Vec::new();
+    for entry in entries {
+        let item = match entry {
+            Entry::Sentence(row) => parse::parse_row(&row, &senders),
+            Entry::Item(item) => item,
+        };
+        if let Item::Message {
+            sender: Sender::Named(name),
+            ..
+        } = &item
+            && !senders.contains(name)
+        {
+            senders.push(name.clone());
+        }
+        items.push(item);
+    }
+    // A divider without a year is the latest such day that is not after the divider below it.
+    let mut limit = today;
+    for item in items.iter_mut().rev() {
+        match item {
+            Item::Date(date) => limit = *date,
+            Item::DayWithoutYear { month, day } => {
+                if let Some(date) = parse::latest_not_after(*month, *day, limit) {
+                    limit = date;
+                    *item = Item::Date(date);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut lines = Vec::new();
+    let mut day: Option<NaiveDate> = None;
+    let mut last_time = "00:00".to_string();
+    // Who wrote the message before, if it was not the user.
+    let mut before: Option<String> = None;
+    for item in items {
+        match item {
+            Item::Date(date) => {
+                day = Some(date);
+                last_time = "00:00".to_string();
+            }
+            Item::DayWithoutYear { .. } => {}
+            Item::Message { sender, text, time } => {
+                let sender = match sender {
+                    Sender::Me => String::new(),
+                    Sender::Named(name) => name,
+                    Sender::Unnamed => before.clone().unwrap_or_else(|| title.to_string()),
+                };
+                before = (!sender.is_empty()).then(|| sender.clone());
+                let Some(date) = day else { continue };
+                last_time = time.format("%H:%M").to_string();
+                lines.push(Line {
+                    date,
+                    time: last_time.clone(),
+                    sender: Some(sender),
+                    text,
+                    id: None,
+                    at: None,
+                });
+            }
+            Item::Notice(text) => {
+                let Some(date) = day else { continue };
+                if text.is_empty() {
+                    continue;
+                }
+                lines.push(Line {
+                    date,
+                    time: last_time.clone(),
+                    sender: None,
+                    text,
+                    id: None,
+                    at: None,
+                });
+            }
+        }
+    }
+    if let Some(since) = since {
+        lines.retain(|line| line.date >= since);
+    }
+    lines
+}
+
+/// What to read.
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// Leave out days before this one, and chats whose latest message is older.
+    pub since: Option<NaiveDate>,
+    /// Only chats with one of these titles; empty for all.
+    pub only: Vec<String>,
+    /// Leave out chats with one of these titles.
+    pub except: Vec<String>,
+    /// Leave out chats that may have unread messages, so that reading marks nothing as read.
+    pub skip_unread: bool,
+    /// Stop after this many chats.
+    pub max_chats: Option<usize>,
+    /// Give up on one chat after this long, keeping what was read.
+    pub per_chat: Option<Duration>,
+    /// Where LINE is to save chats, where it can do that itself.
+    pub folder: PathBuf,
+    /// Whether to have LINE save a chat as a text file itself (`Wanted`: where it can, `Only`:
+    /// or not at all) or to read the chat off the screen.
+    pub saving: Saving,
+}
+
+/// Whether LINE is asked to write a chat into a text file itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Saving {
+    /// Where the app can; the screen is read where it cannot.
+    #[default]
+    Wanted,
+    /// Never: the screen is read.
+    Never,
+    /// Or the chat is not read at all.
+    Only,
+}
+
+const SETTLE: Duration = Duration::from_millis(450);
+
+/// Reads the chats of one LINE app.
+pub struct Reader<'a> {
+    screen: &'a mut dyn Screen,
+    source: String,
+    options: Options,
+    /// Told about progress, one sentence at a time.
+    progress: Box<dyn FnMut(&str) + 'a>,
+    today: NaiveDate,
+    screen_width: f64,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(
+        screen: &'a mut dyn Screen,
+        source: &str,
+        options: Options,
+        progress: impl FnMut(&str) + 'a,
+    ) -> Self {
+        Self {
+            screen,
+            source: source.to_string(),
+            options,
+            progress: Box::new(progress),
+            today: chrono::Local::now().date_naive(),
+            screen_width: 0.0,
+        }
+    }
+
+    fn wanted(&self, row: &ChatRow) -> bool {
+        let titled = |title: &String| row.is_titled(title);
+        if !self.options.only.is_empty() && !self.options.only.iter().any(titled) {
+            return false;
+        }
+        if self.options.except.iter().any(titled) {
+            return false;
+        }
+        if self.options.skip_unread && row.may_have_unread() {
+            return false;
+        }
+        match (self.options.since, row.last_date()) {
+            (Some(since), Some(last)) => last >= since,
+            _ => true,
+        }
+    }
+
+    /// Read every wanted chat and hand each to `sink` as soon as it is read.
+    pub fn read_all(&mut self, mut sink: impl FnMut(Chat) -> Result<()>) -> Result<usize> {
+        self.screen.begin()?;
+        self.today = self.screen.today();
+        let outcome = self.read_chats(&mut sink);
+        self.screen.end();
+        outcome
+    }
+
+    /// Where the parts of the window are, and the title of the open chat.
+    fn look(&mut self) -> Result<(Option<Frame>, Option<Frame>, Option<String>)> {
+        let mut root = self.screen.read()?;
+        // A notice over the screen hides everything else: close it and look again.
+        for _ in 0..3 {
+            let window = Window::of(&root);
+            if window.chat_list.is_some() || window.message_list.is_some() {
+                break;
+            }
+            let Some(button) = phone::notice_button(&root) else {
+                break;
+            };
+            self.screen.press(button)?;
+            sleep(SETTLE * 2);
+            root = self.screen.read()?;
+        }
+        self.screen_width = root.frame.width;
+        let window = Window::of(&root);
+        Ok((
+            window.chat_list.map(|n| n.frame),
+            window.message_list.map(|n| n.frame),
+            window.title,
+        ))
+    }
+
+    /// Type into the field that searches the chats; an empty text shows all chats again.
+    fn search(&mut self, text: &str) -> Result<bool> {
+        // After a menu or a panel closes, the window takes a moment to be readable again.
+        let mut field = None;
+        for _ in 0..12 {
+            let root = self.screen.read()?;
+            field = Window::of(&root).search_field(&root);
+            if field.is_some() {
+                break;
+            }
+            sleep(SETTLE);
+        }
+        let Some(field) = field else {
+            return Ok(false);
+        };
+        self.screen.set_text(field, text)?;
+        sleep(SETTLE * 3);
+        Ok(true)
+    }
+
+    /// Read the chats that were asked for by title, finding each through LINE's search: the
+    /// chat list cannot be moved from outside, so a chat further down is out of reach otherwise.
+    fn read_named_chats(
+        &mut self,
+        sink: &mut dyn FnMut(Chat) -> Result<()>,
+    ) -> Result<Option<usize>> {
+        let titles = self.options.only.clone();
+        let mut done = 0;
+        for (index, title) in titles.iter().enumerate() {
+            if !self.search(title)? {
+                if index == 0 {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let (chat_list, ..) = self.look()?;
+            let Some(list) = chat_list else { continue };
+            let rows: Vec<ChatRow> = self.chat_rows(list)?;
+            if std::env::var_os("GLB_READER_TRACE").is_some() {
+                eprintln!("search for {:?}:", crate::mask(title));
+                for row in &rows {
+                    eprintln!(
+                        "   {:?} wanted={}",
+                        crate::mask(&row.label),
+                        self.wanted(row)
+                    );
+                }
+            }
+            let found = rows
+                .iter()
+                .find(|row| row.is_titled(title) && self.wanted(row));
+            if let Some(row) = found {
+                done += 1;
+                let chat = self.read_chat(row, done)?;
+                (self.progress)(&format!("read chat {done}"));
+                sink(chat)?;
+            }
+        }
+        self.search("")?;
+        Ok(Some(done))
+    }
+
+    fn read_chats(&mut self, sink: &mut dyn FnMut(Chat) -> Result<()>) -> Result<usize> {
+        if !self.options.only.is_empty() {
+            let outcome = self.read_named_chats(sink);
+            if outcome.is_err() {
+                // Leave LINE showing all chats again.
+                let _ = self.search("");
+            }
+            if let Some(done) = outcome? {
+                return Ok(done);
+            }
+        }
+        let mut done: Vec<String> = Vec::new();
+        let mut unchanged = 0;
+        let mut before: Vec<String> = Vec::new();
+        loop {
+            let list = self.show_chat_list()?;
+            let rows = self.chat_rows(list)?;
+            let next = rows
+                .iter()
+                .find(|row| !done.contains(&row.label) && self.wanted(row));
+            if let Some(row) = next {
+                done.push(row.label.clone());
+                let chat = self.read_chat(row, done.len())?;
+                (self.progress)(&format!("read chat {}", done.len()));
+                sink(chat)?;
+                let all_named =
+                    !self.options.only.is_empty() && done.len() >= self.options.only.len();
+                if all_named || self.options.max_chats.is_some_and(|max| done.len() >= max) {
+                    break;
+                }
+                continue;
+            }
+            // The list is in the order of the latest message: below a chat that is too old
+            // there are only older ones.
+            if let (Some(since), Some(last)) =
+                (self.options.since, rows.last().and_then(ChatRow::last_date))
+                && last < since
+            {
+                break;
+            }
+            // Nothing left among the chats in view: move the list on, until it moves no more.
+            let labels: Vec<String> = rows.into_iter().map(|row| row.label).collect();
+            unchanged = if labels == before { unchanged + 1 } else { 0 };
+            if unchanged >= 2 {
+                break;
+            }
+            before = labels;
+            if !self.screen.scroll(list, -(list.height * 0.7))? {
+                break;
+            }
+            sleep(SETTLE);
+        }
+        // Leave the app where it was found: at its chat list.
+        let _ = self.show_chat_list();
+        Ok(done.len())
+    }
+
+    fn chat_rows(&mut self, list: Frame) -> Result<Vec<ChatRow>> {
+        let today = self.today;
+        Ok(self
+            .screen
+            .rows_in_view(list)?
+            .iter()
+            .filter_map(|row| chat_row(row, today))
+            .collect())
+    }
+
+    /// Get to the chat list and tell where it is. Where a chat fills the whole screen, that
+    /// means leaving the chat.
+    fn show_chat_list(&mut self) -> Result<Frame> {
+        // After a menu or a panel closes, the window takes a moment to be readable again.
+        for attempt in 0..14 {
+            let root = self.screen.read()?;
+            self.screen_width = root.frame.width;
+            let window = Window::of(&root);
+            if let Some(list) = window.chat_list {
+                return Ok(list.frame);
+            }
+            let (in_a_chat, tab) = (window.message_list.is_some(), window.chats_tab);
+            let notice = phone::notice_button(&root);
+            if let (false, Some(button)) = (in_a_chat, notice) {
+                self.screen.press(button)?;
+            } else if in_a_chat {
+                self.screen.back()?;
+            } else if let Some(tab) = tab {
+                self.screen.press(tab)?;
+            } else if attempt % 4 == 3 {
+                // Something else is in front: bring LINE's own screen back.
+                self.screen.begin()?;
+            }
+            sleep(SETTLE * 2);
+        }
+        anyhow::bail!("LINE's chat list is not on screen. Open the Chats tab of LINE")
+    }
+
+    /// Open one chat and read it from the newest message back.
+    fn read_chat(&mut self, row: &ChatRow, number: usize) -> Result<Chat> {
+        self.screen.press(row.handle)?;
+        let (title, list) = self.wait_for_chat(row)?;
+        let folder = self.options.folder.clone();
+        if self.options.saving != Saving::Never {
+            if let Some(file) = self
+                .screen
+                .save_chat(&folder, &format!("chat-{number:04}"))?
+            {
+                return Ok(Chat::Saved { title, file });
+            }
+            if self.options.saving == Saving::Only {
+                anyhow::bail!("This LINE app cannot export a chat as a text file here");
+            }
+        }
+        let started = Instant::now();
+        let out_of_time = |options: &Options| {
+            options
+                .per_chat
+                .is_some_and(|limit| started.elapsed() > limit)
+        };
+        let trace = std::env::var_os("GLB_READER_TRACE").is_some();
+
+        let view = View {
+            list,
+            screen_width: self.screen_width,
+            today: self.today,
+        };
+        let both = Edges {
+            top: true,
+            bottom: true,
+        };
+        let inner = Edges {
+            top: false,
+            bottom: false,
+        };
+
+        // To the newest message first: LINE may open a chat further up.
+        let mut before = Vec::new();
+        for _ in 0..200 {
+            let now = seen(&self.screen.rows_in_view(list)?, view, both);
+            if now == before || out_of_time(&self.options) {
+                break;
+            }
+            before = now;
+            self.screen.scroll(list, -list.height * 3.0)?;
+            sleep(SETTLE);
+        }
+
+        // Then back in time, a part of a screen at a time, until the app has nothing older.
+        let full_step = (list.height * 0.5).round();
+        let mut step = full_step;
+        let mut strip = Strip::default();
+        let mut expected = 0.0;
+        let mut reached_start = false;
+        let mut still = 0;
+        let mut still_since = Instant::now();
+        // How often in a row a look could not be joined to the one before.
+        let mut lost = 0;
+        // The list stands at its end now, so the row at its lower edge is whole.
+        let mut edges = Edges {
+            top: false,
+            bottom: true,
+        };
+        loop {
+            let now = seen(&self.screen.rows_in_view(list)?, view, edges);
+            edges = inner;
+            // The list went further than this look can be joined to the last one (LINE put
+            // older messages in, or pictures took their room): go back towards the last look
+            // until one joins, then on in smaller steps, rather than lose what lies between.
+            if strip.joins(&now, expected).is_none() && lost < 6 {
+                lost += 1;
+                step = (step / 2.0).round().max((list.height * 0.15).round());
+                if trace {
+                    eprintln!("no row in common: back");
+                }
+                self.screen.scroll(list, -(list.height * 0.3).round())?;
+                sleep(SETTLE);
+                expected = 0.0;
+                continue;
+            }
+            lost = 0;
+            let oldest_day_in_view = now.iter().find_map(|row| row.day(self.today));
+            let (moved, gained) = strip.add(now, expected);
+            if trace {
+                eprintln!("moved {moved:?} gained {gained} rows {}", strip.rows.len());
+            }
+            if let (Some(since), Some(day)) = (self.options.since, oldest_day_in_view)
+                && day < since
+            {
+                break;
+            }
+            // At the beginning LINE may still be fetching older messages: give it a few tries.
+            still = if gained == 0 && moved.is_some_and(|m| m.abs() < 1.0) {
+                still + 1
+            } else {
+                0
+            };
+            if still <= 1 {
+                still_since = Instant::now();
+            }
+            // Five looks where looking is quick, three where each takes seconds.
+            if still >= 5 || (still >= 3 && still_since.elapsed() > Duration::from_secs(4)) {
+                reached_start = true;
+                // The list stands at its beginning, so the row at its upper edge is whole.
+                let top = Edges {
+                    top: true,
+                    bottom: false,
+                };
+                strip.add(seen(&self.screen.rows_in_view(list)?, view, top), 0.0);
+                break;
+            }
+            if out_of_time(&self.options) {
+                break;
+            }
+            if moved.is_some() {
+                step = (step * 1.5).round().min(full_step);
+            }
+            expected = step;
+            self.screen.scroll(list, step)?;
+            sleep(if still > 0 { SETTLE * 2 } else { SETTLE });
+        }
+
+        let gaps = strip.gaps;
+        let lines = to_lines(strip.oldest_first(), self.options.since, self.today, &title);
+        Ok(Chat::Read(Transcript {
+            format: FORMAT,
+            source: self.source.clone(),
+            title,
+            own_name: None,
+            reached_start,
+            gaps,
+            lines,
+        }))
+    }
+
+    /// Wait until the chat that was asked for is the one on screen; its title and where its
+    /// messages are.
+    fn wait_for_chat(&mut self, row: &ChatRow) -> Result<(String, Frame)> {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut last = None;
+        loop {
+            sleep(SETTLE);
+            if let (_, Some(list), Some(title)) = self.look()? {
+                if row.is_titled(&title) {
+                    return Ok((title, list));
+                }
+                last = Some((title, list));
+            }
+            if Instant::now() > deadline {
+                // A title LINE words differently in the two places: trust the click.
+                return last.context("LINE did not open the chat that was asked for");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A look at rows of 50 units each, the first at `top`.
+    fn look(top: f64, texts: &[&str]) -> Vec<Seen> {
+        texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Seen {
+                text: text.to_string(),
+                top: top + 50.0 * i as f64,
+                height: 50.0,
+                entry: Entry::Sentence(text.to_string()),
+            })
+            .collect()
+    }
+
+    fn texts(strip: Strip) -> Vec<String> {
+        strip
+            .oldest_first()
+            .into_iter()
+            .map(|entry| match entry {
+                Entry::Sentence(text) => text,
+                Entry::Item(item) => format!("{item:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn looks_at_a_moving_list_join_into_one_chat() {
+        let mut strip = Strip::default();
+        assert_eq!(
+            strip.add(look(100.0, &["c", "d", "e"]), 0.0),
+            (Some(0.0), 3)
+        );
+        // Moved down by 100: two older rows came into view.
+        assert_eq!(
+            strip.add(look(100.0, &["a", "b", "c"]), 90.0),
+            (Some(100.0), 2)
+        );
+        // Did not move: the beginning of the chat.
+        assert_eq!(
+            strip.add(look(100.0, &["a", "b", "c"]), 90.0),
+            (Some(0.0), 0)
+        );
+        assert_eq!(strip.gaps, 0);
+        assert_eq!(texts(strip), ["a", "b", "c", "d", "e"]);
+    }
+
+    #[test]
+    fn rows_that_read_the_same_are_told_apart_by_place() {
+        // Five photos in a row, three in view at a time; the list was asked to move by 100.
+        let mut strip = Strip::default();
+        strip.add(look(100.0, &["photo", "photo", "end"]), 0.0);
+        assert_eq!(
+            strip
+                .add(look(100.0, &["photo", "photo", "photo"]), 100.0)
+                .1,
+            2
+        );
+        assert_eq!(
+            strip
+                .add(look(100.0, &["start", "photo", "photo"]), 100.0)
+                .1,
+            2
+        );
+        assert_eq!(
+            texts(strip),
+            ["start", "photo", "photo", "photo", "photo", "photo", "end"]
+        );
+    }
+
+    #[test]
+    fn a_jump_without_a_common_row_is_counted() {
+        let mut strip = Strip::default();
+        strip.add(look(100.0, &["x", "y"]), 0.0);
+        assert_eq!(strip.add(look(100.0, &["a", "b"]), 100.0), (None, 2));
+        assert_eq!(strip.gaps, 1);
+        assert_eq!(texts(strip), ["a", "b", "x", "y"]);
+    }
+
+    #[test]
+    fn rows_become_dated_lines() {
+        let rows = [
+            "Alice, before any divider, 下午 1:00",
+            "2026年12月26日",
+            "Alice, old, 下午 1:00",
+            "2026年12月27日",
+            "Alice, hi, 上午 9:05",
+            "Alice已收回訊息",
+            ", mine, 上午 9:06",
+        ];
+        let day = NaiveDate::from_ymd_opt(2026, 12, 27);
+        let entries = rows
+            .into_iter()
+            .map(|row| Entry::Sentence(row.to_string()))
+            .collect();
+        let lines = to_lines(entries, day, day.unwrap(), "Alice");
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            (lines[0].time.as_str(), lines[0].sender.as_deref()),
+            ("09:05", Some("Alice"))
+        );
+        assert_eq!(
+            (lines[1].time.as_str(), lines[1].sender.as_deref()),
+            ("09:05", None)
+        );
+        assert_eq!(lines[2].sender.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_phone_leaves_out_years_and_names() {
+        let at = |h| chrono::NaiveTime::from_hms_opt(h, 0, 0).unwrap();
+        let said = |sender, text: &str, h| {
+            Entry::Item(Item::Message {
+                sender,
+                text: text.to_string(),
+                time: at(h),
+            })
+        };
+        let entries = vec![
+            Entry::Item(Item::DayWithoutYear { month: 12, day: 30 }),
+            said(Sender::Named("Bob".into()), "one", 9),
+            said(Sender::Unnamed, "two", 10),
+            Entry::Item(Item::DayWithoutYear { month: 1, day: 2 }),
+            said(Sender::Me, "three", 11),
+            said(Sender::Unnamed, "four", 12),
+        ];
+        let today = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let lines = to_lines(entries, None, today, "Carol");
+        let got: Vec<(String, &str)> = lines
+            .iter()
+            .map(|l| (l.date.to_string(), l.sender.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("2025-12-30".to_string(), "Bob"),
+                ("2025-12-30".to_string(), "Bob"),
+                ("2026-01-02".to_string(), ""),
+                ("2026-01-02".to_string(), "Carol"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_member_count_is_not_part_of_the_title() {
+        assert_eq!(strip_member_count("讀書會, 12人"), "讀書會");
+        assert_eq!(strip_member_count("Open chat, 7,819"), "Open chat");
+        assert_eq!(strip_member_count("Alice"), "Alice");
+    }
+
+    #[test]
+    fn a_bare_number_in_a_chat_row_may_be_unread_messages() {
+        let row = |label: &str| ChatRow::of_label(0, label);
+        assert!(row("Alice, 3, see you, 2026年12月26日").may_have_unread());
+        assert!(!row("Alice, see you, 2026年12月26日").may_have_unread());
+        assert!(!row("讀書會, 12人, ok, 2026年12月26日").may_have_unread());
+        assert_eq!(
+            row("A, b, 2026年12月26日").last_date(),
+            NaiveDate::from_ymd_opt(2026, 12, 26)
+        );
+    }
+}

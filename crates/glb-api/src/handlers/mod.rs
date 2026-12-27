@@ -3,6 +3,7 @@ pub(crate) mod archive;
 pub(crate) mod chats;
 pub(crate) mod collector;
 pub(crate) mod encryption;
+pub(crate) mod line_app;
 pub(crate) mod mcp;
 pub(crate) mod media;
 pub(crate) mod public;
