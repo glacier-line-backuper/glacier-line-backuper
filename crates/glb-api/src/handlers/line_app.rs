@@ -35,6 +35,10 @@ pub(crate) struct Run {
     /// Chats that were read but could not be taken in.
     pub failed_chats: usize,
     pub error: Option<String>,
+    /// The way of reading the reader ended up using (`files`, `export`, `screen`, `ocr`).
+    pub method: Option<String>,
+    /// What the reader said on the way, such as why the first way of reading did not work.
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -92,6 +96,12 @@ struct Event {
     file: Option<String>,
     #[serde(default)]
     title: Option<String>,
+    /// With `started`: the way of reading that is being used.
+    #[serde(default)]
+    method: Option<String>,
+    /// With `note`: what the reader has to say, such as why a way of reading did not work.
+    #[serde(default)]
+    text: Option<String>,
 }
 
 /// A chat the reader read off the screen itself.
@@ -158,6 +168,12 @@ fn reader_arguments(config: &CollectorConfig, out: &Path, days: Option<u32>) -> 
     ]);
     if let Some(days) = days {
         arguments.extend(["--days".to_string(), days.to_string()]);
+    }
+    if config.line_app_method != glb_model::LineAppMethod::Auto {
+        arguments.extend([
+            "--method".to_string(),
+            config.line_app_method.as_argument().to_string(),
+        ]);
     }
     if !config.select_all_chats {
         for title in &config.selected_chat_titles {
@@ -267,6 +283,16 @@ async fn run_reader(state: &AppState, line_app: &LineApp, days: Option<u32>) -> 
                 continue;
             };
             if event.event != "chat" {
+                let mut status = line_app.lock();
+                let run = status.run.get_or_insert_with(Run::default);
+                match event.event.as_str() {
+                    "started" => run.method = event.method,
+                    "note" => {
+                        tracing::warn!("The reader of the LINE app: {:?}", event.text);
+                        run.note = event.text;
+                    }
+                    _ => {}
+                }
                 continue;
             }
             let taken = take_in(state, &folder, &event, own_name.as_deref()).await;

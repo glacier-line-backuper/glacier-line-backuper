@@ -597,17 +597,7 @@ impl MacLine {
     }
 }
 
-/// What LINE calls the menu item that saves a chat as a text file, in its languages.
-const SAVE_CHAT_LABELS: [&str; 8] = [
-    "儲存聊天",
-    "保存聊天",
-    "Save chat",
-    "Save Chat",
-    "トーク履歴を保存",
-    "トークを保存",
-    "บันทึกแชท",
-    "대화 저장",
-];
+use crate::line::SAVE_CHAT_LABELS;
 
 const KEY_G: u16 = 5;
 const KEY_RETURN: u16 = 36;

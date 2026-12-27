@@ -61,10 +61,11 @@ static RE_DATE_EN: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// `..., 下午 7:41` at the end of a row, in the forms LINE uses.
+/// `..., 下午 7:41` at the end of a row, in the forms LINE uses. After the time of a message of
+/// the user's own LINE says whether it was read (`, 已讀`, in a group `, 已讀 3`).
 static RE_TIME_TAIL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?s)^(?P<body>.*), (?:(?P<pre>上午|下午|午前|午後|AM|PM|am|pm) ?)?(?P<h>\d{1,2}):(?P<min>\d{2})(?: ?(?P<post>AM|PM|am|pm))?$",
+        r"(?s)^(?P<body>.*), (?:(?P<pre>上午|下午|午前|午後|AM|PM|am|pm) ?)?(?P<h>\d{1,2}):(?P<min>\d{2})(?: ?(?P<post>AM|PM|am|pm))?(?P<read>, (?:已讀|已读|Read|既読|อ่านแล้ว|읽음)(?: ?\d+)?)?$",
     )
     .unwrap()
 });
@@ -225,6 +226,20 @@ pub fn parse_row(value: &str, known_senders: &[String]) -> Item {
         return Item::Notice(value.trim().to_string());
     };
     let body = c.name("body").map_or("", |m| m.as_str());
+    if c.name("read").is_some() {
+        // Only the user's own messages say whether they were read, and those have no name
+        // in front: all of it is the text.
+        let text = if body.is_empty() {
+            MEDIA_PLACEHOLDER
+        } else {
+            body
+        };
+        return Item::Message {
+            sender: Sender::Me,
+            text: text.to_string(),
+            time,
+        };
+    }
     if let Some((sender, text)) = parse_reply(body) {
         return Item::Message {
             sender: Sender::of(&sender),
@@ -297,6 +312,24 @@ mod tests {
             parse_row("Alice, ok, 9:30 PM", &[]),
             message("Alice", "ok", 21, 30)
         );
+    }
+
+    #[test]
+    fn a_message_of_the_users_own_says_whether_it_was_read() {
+        assert_eq!(
+            parse_row("好, 我到了, 下午 9:41, 已讀", &[]),
+            message("", "好, 我到了", 21, 41)
+        );
+        assert_eq!(
+            parse_row("ok, 上午 9:05, 已讀 3", &[]),
+            message("", "ok", 9, 5)
+        );
+        assert_eq!(
+            parse_row("on my way, 9:05 PM, Read", &[]),
+            message("", "on my way", 21, 5)
+        );
+        // Not read yet: nothing tells it from a row of somebody else but the missing name.
+        assert_eq!(parse_row("ok, 上午 9:05", &[]), message("", "ok", 9, 5));
     }
 
     #[test]

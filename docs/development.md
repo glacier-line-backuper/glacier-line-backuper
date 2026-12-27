@@ -13,11 +13,13 @@ glacier-line-backuper/
 │   ├── glb-store/             正本讀寫、索引、垃圾桶、冷儲存、加密、匯出
 │   ├── glb-mcp/               本機 MCP Server
 │   ├── glb-api/               共用 HTTP API（axum）與封存上傳
+│   ├── glb-line-reader/       讀取 LINE 應用程式的獨立程式（Windows、macOS、Android）
 │   ├── glb-server/            伺服器版主程式與告警
 │   └── glb-poc/               早期技術驗證用 CLI
 ├── apps/
 │   ├── desktop/               桌面版（Tauri v2）
 │   └── server/                伺服器版 Dockerfile、docker-compose 與 NAS 範本
+├── deploy/android/            在 Docker 裡執行 Android 的映像檔（供讀取程式使用）
 ├── rules/chrome-ext.json      LINE 擴充功能的選擇器規則包
 ├── web/                       共用的 React + TypeScript 介面（含展示版）
 ├── site/                      官方網站（靜態頁面）
@@ -48,6 +50,16 @@ GLB_AUTH_PASSWORD=<至少 8 碼的密碼> cargo run -p glb-server
 cd apps/server && cp .env.example .env   # 填入密碼
 docker compose up -d --build
 ```
+
+### 讀取 LINE 應用程式的程式
+
+```bash
+cargo build --release -p glb-line-reader
+```
+
+建出的 `target/release/glb-line-reader` 放在桌面版或伺服器版執行檔旁邊，或以 `GLB_LINE_READER` 指定路徑。它也能單獨執行：`glb-line-reader sync --out <資料夾>` 會把讀到的聊天寫進資料夾，並在標準輸出逐行回報 JSON 事件；加上 `--android` 讀取以 `adb` 連接的裝置，`--method` 選擇讀取方式。`probe`、`chats` 等子指令用來診斷，輸出的文字預設會遮蔽。使用方式與各平台的狀態見 [從 LINE 應用程式備份](line-app.md)。
+
+Windows 版可以在 Linux 上交叉編譯（`x86_64-pc-windows-gnu`，需要 MinGW-w64）。
 
 伺服器版的環境變數（`GLB_BIND`、`GLB_BACKUP_DIR`、`GLB_INDEX_PATH`、`GLB_COLLECTOR_DIR`、`GLB_WEB_DIR` 等）見 `crates/glb-server/src/main.rs` 與 [伺服器版說明](../apps/server/README.md)。
 

@@ -76,6 +76,17 @@ impl AndroidLine {
         Ok(out.stdout)
     }
 
+    /// The picture of the screen, as a PNG.
+    pub fn screenshot(&self) -> Result<Vec<u8>> {
+        self.bytes("screencap -p")
+    }
+
+    /// Touch the screen at one place.
+    pub fn tap(&mut self, x: f64, y: f64) -> Result<()> {
+        self.latest = None;
+        self.shell(&format!("input tap {x:.0} {y:.0}")).map(drop)
+    }
+
     /// How a command is to be worded so that it may read an app's private folder, if the
     /// device allows that at all: an emulator, a container running Android, a rooted phone.
     fn as_owner(&self) -> Option<&'static str> {
@@ -331,10 +342,8 @@ impl Screen for AndroidLine {
             .frames
             .get(handle)
             .context("that element is from an older reading of the screen")?;
-        let x = frame.x + frame.width / 2.0;
-        let y = frame.y + frame.height / 2.0;
-        self.latest = None;
-        self.shell(&format!("input tap {x:.0} {y:.0}")).map(drop)
+        let (x, y) = (frame.x + frame.width / 2.0, frame.y + frame.height / 2.0);
+        self.tap(x, y)
     }
 
     fn set_text(&mut self, _handle: usize, _text: &str) -> Result<()> {

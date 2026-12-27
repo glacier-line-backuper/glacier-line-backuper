@@ -378,6 +378,39 @@ pub struct CollectorConfig {
     /// The serial number of the Android device, if several are connected.
     #[serde(default)]
     pub line_app_android_serial: Option<String>,
+    /// How the reader reads the LINE app.
+    #[serde(default)]
+    pub line_app_method: LineAppMethod,
+}
+
+/// How the reader gets at the chats of the LINE app.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineAppMethod {
+    /// The best that works on the device.
+    #[default]
+    Auto,
+    /// Have LINE write each chat into a text file itself.
+    Export,
+    /// Read what LINE tells of its window, as a screen reader does.
+    Screen,
+    /// Read LINE's own databases (Android, where the device allows it).
+    Files,
+    /// Recognize the text in pictures of the screen (Android).
+    Ocr,
+}
+
+impl LineAppMethod {
+    /// The name the reader program knows it by.
+    pub fn as_argument(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Export => "export",
+            Self::Screen => "screen",
+            Self::Files => "files",
+            Self::Ocr => "ocr",
+        }
+    }
 }
 
 /// Which LINE app the reader reads.
@@ -431,6 +464,7 @@ impl Default for CollectorConfig {
             source: BackupSource::default(),
             line_app_device: LineAppDevice::default(),
             line_app_android_serial: None,
+            line_app_method: LineAppMethod::default(),
         }
     }
 }

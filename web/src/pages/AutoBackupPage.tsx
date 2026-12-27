@@ -3,6 +3,7 @@ import { LoginCard } from "../components/collector/LoginCard";
 import { RemoteChatsCard } from "../components/collector/RemoteChatsCard";
 import { ScheduleCard } from "../components/collector/ScheduleCard";
 import { SessionCard } from "../components/collector/SessionCard";
+import { SourceCard } from "../components/collector/SourceCard";
 import { useApp } from "../AppContext";
 import { CollectorController } from "../hooks/useCollector";
 import { formatTimestamp } from "../lib/format";
@@ -23,6 +24,7 @@ export function AutoBackupPage({
   const connected =
     collector?.phase === "logged_in" || collector?.phase === "syncing";
   const historyGaps = collector?.history_gaps ?? [];
+  const fromLineApp = collector?.config.source === "line_app";
   return (
     <div className="page-wrap">
       <h1 className="page-title">{t.autoTitle}</h1>
@@ -156,7 +158,13 @@ export function AutoBackupPage({
         </div>
       )}
 
-      {collector && connected ? (
+      {collector && (
+        <SourceCard collector={collector} collectorCtl={collectorCtl} />
+      )}
+
+      {collector && fromLineApp ? (
+        <ScheduleCard collector={collector} collectorCtl={collectorCtl} />
+      ) : collector && connected ? (
         <>
           <SessionCard collector={collector} collectorCtl={collectorCtl} />
           <ScheduleCard collector={collector} collectorCtl={collectorCtl} />

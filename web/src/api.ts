@@ -278,6 +278,36 @@ export interface CollectorConfig {
   preserve_unread_badge?: boolean;
   keep_browser_running?: boolean;
   paused_until: string | null;
+  source?: BackupSource;
+  line_app_device?: LineAppDevice;
+  line_app_android_serial?: string | null;
+  line_app_method?: LineAppMethod;
+}
+
+/** Where automatic backups take the chats from. */
+export type BackupSource = 'chrome_extension' | 'line_app';
+export type LineAppDevice = 'computer' | 'android';
+export type LineAppMethod = 'auto' | 'export' | 'screen' | 'files' | 'ocr';
+
+export interface LineAppRun {
+  started_at: string | null;
+  finished_at: string | null;
+  chats: number;
+  messages_added: number;
+  failed_chats: number;
+  error: string | null;
+  /** The way of reading that was used in the end. */
+  method?: LineAppMethod | null;
+  /** What the reader said on the way, such as why its first way of reading did not work. */
+  note?: string | null;
+}
+
+export interface LineAppStatus {
+  /** Whether the reader program is installed next to this one. */
+  available: boolean;
+  running: boolean;
+  run: LineAppRun | null;
+  last_success: string | null;
 }
 
 export interface ChatLinkItem {
@@ -751,6 +781,12 @@ export const api = {
       body: JSON.stringify({ mode }),
     }),
   getCollectorStatus: () => apiFetch<CollectorStatus>('/api/collector/status'),
+  getLineAppStatus: () => apiFetch<LineAppStatus>('/api/line-app/status'),
+  syncLineApp: () =>
+    apiFetch<LineAppStatus>('/api/line-app/sync', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
   startCollectorLogin: () =>
     apiFetch<CollectorStatus>('/api/collector/login', { method: 'POST' }),
   stopCollectorLogout: () =>

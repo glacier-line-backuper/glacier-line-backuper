@@ -2,6 +2,17 @@
 
 本檔記錄每個版本對使用者有影響的變更。
 
+## 未發布
+
+### 功能
+- 新的備份來源：直接讀取已登入的 LINE 應用程式（Windows、macOS、Android），用來接替將於 2027 年 1 月 26 日結束服務的「Chrome 版 LINE」。可在「自動備份 → 備份來源」與原本的來源自由切換，共用同一份備份並自動去除重複。讀取由獨立的程式 `glb-line-reader` 負責，尚未隨安裝檔發布。說明見 [docs/line-app.md](docs/line-app.md)。
+- 四種讀取方式可以選擇：讓 LINE 自己匯出文字檔、透過輔助功能讀取畫面內容、讀取 LINE 的資料檔（Android）、畫面辨識（Android，需要 Tesseract）。選「自動」時使用該裝置上最好的方式，並顯示實際用了哪一種。
+- 新增在 Docker 裡執行 Android 的映像檔（`deploy/android/`），沒有螢幕的 Linux 主機與 NAS 也能從 LINE 應用程式備份，不需要 Play 商店或 Google 帳號。
+- 匯入 TXT 認得 Android 版 LINE 英文介面匯出檔的標頭。
+
+### 已知限制
+- 從 LINE 應用程式備份目前只有文字；照片、影片與檔案本體尚未支援。
+
 ## 0.2.0
 
 > **重要**：LINE 已[公告](https://help.line.me/line/smartphone?contentId=200001456)「Chrome 版 LINE」將於 2027 年 1 月 26 日結束服務。自動備份透過它登入，屆時將無法再備份新訊息；請在那之前完成一次完整備份。已備份的資料與其餘功能不受影響。

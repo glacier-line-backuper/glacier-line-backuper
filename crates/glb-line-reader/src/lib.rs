@@ -8,10 +8,13 @@
 pub mod android;
 pub mod files;
 pub mod line;
+pub mod ocr;
 pub mod ui;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(windows)]
+pub mod windows;
 
 use anyhow::Result;
 
@@ -43,9 +46,15 @@ pub fn connect_desktop() -> Result<(Box<dyn ui::Screen>, &'static str)> {
     {
         Ok((Box::new(macos::MacLine::connect()?), "line-mac"))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     {
-        anyhow::bail!("reading the LINE app is not available on this system yet")
+        Ok((Box::new(windows::WinLine::connect()?), "line-windows"))
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        anyhow::bail!(
+            "LINE has no app for this system. Read LINE on an Android device instead (--android)"
+        )
     }
 }
 

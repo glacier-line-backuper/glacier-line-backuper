@@ -25,6 +25,7 @@ enum Method {
     Screen,
     Export,
     Files,
+    Ocr,
 }
 
 /// The device chosen on the command line.
@@ -67,9 +68,16 @@ enum Command {
         chat_seconds: Option<u64>,
         /// How to read. `screen`: look at LINE's window. `export`: have LINE write each chat
         /// into a text file itself. `files`: read LINE's own databases, opening no chat
-        /// (Android only, on a device that allows it). `auto`: the best that works here
+        /// (Android only, on a device that allows it). `ocr`: recognize the text in pictures
+        /// of the screen (Android only; needs Tesseract). `auto`: the best that works here
         #[arg(long, value_enum, default_value_t = Method::Auto)]
         method: Method,
+        /// For `--method ocr`: how Tesseract is run
+        #[arg(long, default_value = "tesseract", env = "GLB_OCR")]
+        ocr: String,
+        /// For `--method ocr`: the languages of the chats, as Tesseract names them
+        #[arg(long, default_value = "chi_tra+eng", env = "GLB_OCR_LANGUAGES")]
+        ocr_languages: String,
     },
     /// Show how the message list hands out its rows while it is moved (diagnosis, Mac only)
     Rows {
@@ -143,6 +151,8 @@ fn main() -> Result<()> {
             max_chats,
             chat_seconds,
             method,
+            ocr,
+            ocr_languages,
         } => sync(
             out,
             days,
@@ -152,6 +162,7 @@ fn main() -> Result<()> {
             max_chats,
             chat_seconds,
             method,
+            (ocr, ocr_languages),
         ),
         Command::Chats { scroll } => chats(scroll),
         Command::Windows {
@@ -324,6 +335,7 @@ fn sync(
     max_chats: Option<usize>,
     chat_seconds: Option<u64>,
     method: Method,
+    ocr: (String, String),
 ) -> Result<()> {
     use glb_line_reader::line::{Chat, Options, Reader, Saving};
     let android = matches!(DEVICE.get(), Some(glb_line_reader::Device::Android(_)));
@@ -341,7 +353,7 @@ fn sync(
         folder: out.clone(),
         saving: match method {
             Method::Export => Saving::Only,
-            Method::Screen => Saving::Never,
+            Method::Screen | Method::Ocr => Saving::Never,
             // A phone's export needs what reading its files needs, and those were tried first.
             _ if android => Saving::Never,
             _ => Saving::Wanted,
@@ -417,12 +429,34 @@ fn sync(
         anyhow::bail!("LINE's own files can only be read on an Android device (--android)");
     }
 
-    let (mut screen, source) = connect_desktop()?;
+    let (mut screen, source) = if method == Method::Ocr {
+        let glb_line_reader::Device::Android(serial) = DEVICE.get().expect("set in main") else {
+            anyhow::bail!(
+                "reading LINE from pictures of its screen is only there for an Android device \
+                 (--android)"
+            );
+        };
+        let phone = glb_line_reader::android::AndroidLine::connect(serial.clone())?;
+        let recognizer = glb_line_reader::ocr::Tesseract::new(&ocr.0, &ocr.1)?;
+        let screen: Box<dyn glb_line_reader::ui::Screen> = Box::new(
+            glb_line_reader::ocr::RecognizedPhone::new(phone, Box::new(recognizer)),
+        );
+        (screen, "line-android")
+    } else {
+        connect_desktop()?
+    };
     report(
         "started",
         serde_json::json!({
             "source": source,
-            "method": if method == Method::Export { "export" } else { "screen" },
+            "method": match method {
+                Method::Export => "export",
+                Method::Ocr => "ocr",
+                // On a computer LINE is asked to save each chat; the screen is read only
+                // where a chat cannot be saved.
+                Method::Auto if !android => "export",
+                _ => "screen",
+            },
             "device": screen.describe(),
         }),
     );

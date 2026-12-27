@@ -14,6 +14,19 @@ use std::sync::LazyLock;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+/// What LINE for computers calls the menu item that saves a chat as a text file, in its
+/// languages.
+pub const SAVE_CHAT_LABELS: [&str; 8] = [
+    "儲存聊天",
+    "保存聊天",
+    "Save chat",
+    "Save Chat",
+    "トーク履歴を保存",
+    "トークを保存",
+    "บันทึกแชท",
+    "대화 저장",
+];
+
 /// A chat as the chat list shows it.
 #[derive(Debug, Clone)]
 pub struct ChatRow {
@@ -23,10 +36,10 @@ pub struct ChatRow {
     pub label: String,
     fields: Vec<String>,
     /// The title, where the app tells it apart from the rest.
-    title: Option<String>,
+    pub(crate) title: Option<String>,
     /// Whether the row shows unread messages, where the app tells.
-    unread: Option<bool>,
-    last: Option<NaiveDate>,
+    pub(crate) unread: Option<bool>,
+    pub(crate) last: Option<NaiveDate>,
 }
 
 impl ChatRow {
@@ -158,16 +171,26 @@ impl Window<'_> {
     }
 
     /// The button that opens the menu of the open chat: the last one in the row of buttons
-    /// above the messages.
+    /// right above the messages. (Further up there may be the buttons of the window itself.)
     pub fn menu_button(&self, root: &Node) -> Option<usize> {
         let messages = self.message_list?;
-        root.walk()
+        let above: Vec<&Node> = root
+            .walk()
             .into_iter()
             .filter(|n| {
                 n.role == Role::Button
                     && n.frame.bottom() <= messages.frame.y + 1.0
                     && n.frame.x >= messages.frame.x
+                    && n.frame.x < messages.frame.x + messages.frame.width
             })
+            .collect();
+        let lowest = above
+            .iter()
+            .map(|n| n.frame.bottom())
+            .max_by(f64::total_cmp)?;
+        above
+            .into_iter()
+            .filter(|n| n.frame.bottom() > lowest - 24.0)
             .max_by(|a, b| a.frame.x.total_cmp(&b.frame.x))
             .map(|n| n.handle)
     }

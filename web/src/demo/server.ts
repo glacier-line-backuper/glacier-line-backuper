@@ -342,6 +342,9 @@ export function demoRequest(pathWithQuery: string, method: string, body: unknown
       return {};
     case 'GET /collector/status':
       return collector;
+    case 'GET /line-app/status':
+    case 'POST /line-app/sync':
+      return { available: false, running: false, run: null, last_success: null };
     case 'GET /collector/chats':
       return demoRemoteChats(chats);
     case 'POST /collector/config':
