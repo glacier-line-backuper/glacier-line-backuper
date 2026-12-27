@@ -758,6 +758,10 @@ impl Screen for RecognizedPhone {
         self.phone.waits_for_rest()
     }
 
+    fn reading_chat(&mut self, title: &str) {
+        self.phone.reading_chat(title);
+    }
+
     fn describe(&self) -> String {
         format!(
             "{}, read by {}",
@@ -1135,6 +1139,10 @@ impl Screen for HybridPhone {
 
     fn waits_for_rest(&self) -> bool {
         self.phone.waits_for_rest()
+    }
+
+    fn reading_chat(&mut self, title: &str) {
+        self.phone.reading_chat(title);
     }
 
     fn describe(&self) -> String {

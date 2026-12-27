@@ -98,6 +98,9 @@ pub trait Screen {
         false
     }
 
+    /// Told before a chat is read, with its title: for a screen that keeps something by chat.
+    fn reading_chat(&mut self, _title: &str) {}
+
     /// Read LINE's main window: what its parts are and where. The rows of its lists are not
     /// to be taken from here but from [`Screen::rows_in_view`].
     fn read(&mut self) -> Result<Node>;

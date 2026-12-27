@@ -73,6 +73,8 @@ pub struct WinLine {
     title_bar: f64,
     /// How large the window LINE shows a photo in was when the run first saw it.
     viewer_home: Option<(i32, i32)>,
+    /// Where pictures of rows are kept with what LINE tells of them, if asked for.
+    pieces: Option<Pieces>,
 }
 
 fn text(value: windows::core::Result<BSTR>) -> String {
@@ -128,6 +130,7 @@ impl WinLine {
                 was_small: false,
                 lists: Vec::new(),
                 viewer_home: None,
+                pieces: Pieces::from_env(),
                 title_bar: 0.0,
             })
         }
@@ -732,13 +735,25 @@ impl Screen for WinLine {
     fn rows_in_view(&mut self, list: Frame) -> Result<Vec<Node>> {
         let root = self.read()?;
         let near = |frame: &Frame| (frame.x - list.x).abs() + (frame.y - list.y).abs();
-        Ok(root
+        let rows = root
             .walk()
             .into_iter()
             .filter(|n| n.role == Role::List)
             .min_by(|a, b| near(&a.frame).total_cmp(&near(&b.frame)))
             .map(|n| n.children.clone())
-            .unwrap_or_default())
+            .unwrap_or_default();
+        if let Some(pieces) = &mut self.pieces
+            && let Err(error) = pieces.keep(self.hwnd, &rows, list)
+        {
+            eprintln!("pieces: {error:#}");
+        }
+        Ok(rows)
+    }
+
+    fn reading_chat(&mut self, title: &str) {
+        if let Some(pieces) = &mut self.pieces {
+            pieces.chat = (!title.is_empty()).then(|| mark_of(title));
+        }
     }
 
     fn press(&mut self, handle: usize) -> Result<()> {
@@ -973,5 +988,120 @@ impl Screen for WinLine {
 
     fn describe(&self) -> String {
         "LINE for Windows".to_string()
+    }
+}
+
+/// A short name for a text that does not give the text away.
+fn mark_of(text: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// Pictures of the rows of a chat with what LINE tells of each: what a reader of text can be
+/// taught and judged with. Only kept when `GLB_READER_PIECES` names a folder; everything
+/// stays in that folder.
+struct Pieces {
+    folder: std::path::PathBuf,
+    /// The chat being read, by a mark of its title.
+    chat: Option<String>,
+    /// The rows kept already.
+    known: std::collections::HashSet<String>,
+}
+
+impl Pieces {
+    fn from_env() -> Option<Self> {
+        let folder = std::path::PathBuf::from(std::env::var_os("GLB_READER_PIECES")?);
+        std::fs::create_dir_all(folder.join("rows")).ok()?;
+        Some(Self {
+            folder,
+            chat: None,
+            known: std::collections::HashSet::new(),
+        })
+    }
+
+    /// Keep the rows that are whole in view, each once.
+    fn keep(&mut self, window: HWND, rows: &[Node], list: Frame) -> Result<()> {
+        use std::io::Write;
+        let Some(chat) = self.chat.clone() else {
+            return Ok(());
+        };
+        let wanted: Vec<&Node> = rows
+            .iter()
+            .filter(|row| {
+                let f = row.frame;
+                f.y >= list.y && f.bottom() <= list.bottom() && f.height >= 8.0 && f.width >= 8.0
+            })
+            .filter(|row| row.walk().iter().any(|n| !n.text().trim().is_empty()))
+            .collect();
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let picture = crate::winocr::picture_at(window, 1)?;
+        let (wide, high) = (picture.width as usize, picture.height as usize);
+        let mut index = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.folder.join("rows.jsonl"))?;
+        for row in wanted {
+            let told: Vec<&Node> = row
+                .walk()
+                .into_iter()
+                .filter(|n| !n.text().trim().is_empty())
+                .collect();
+            let words: String = told.iter().map(|n| n.text()).collect::<Vec<_>>().join("\n");
+            let name = mark_of(&format!("{chat}|{}|{words}", row.frame.height));
+            if !self.known.insert(name.clone()) {
+                continue;
+            }
+            let left = (row.frame.x - f64::from(picture.place.left)).max(0.0) as usize;
+            let top = (row.frame.y - f64::from(picture.place.top)).max(0.0) as usize;
+            let right = (left + row.frame.width as usize).min(wide);
+            let bottom = (top + row.frame.height as usize).min(high);
+            if right <= left + 8 || bottom <= top + 8 {
+                continue;
+            }
+            let mut pixels = Vec::with_capacity((right - left) * (bottom - top) * 3);
+            for y in top..bottom {
+                for x in left..right {
+                    let at = (y * wide + x) * 4;
+                    // The window's picture is blue, green, red.
+                    pixels.extend([
+                        picture.points[at + 2],
+                        picture.points[at + 1],
+                        picture.points[at],
+                    ]);
+                }
+            }
+            let png = crate::vlm::encode(&pixels, (right - left) as u32, (bottom - top) as u32)?;
+            std::fs::write(self.folder.join("rows").join(format!("{name}.png")), png)?;
+            let parts: Vec<serde_json::Value> = told
+                .iter()
+                .map(|n| {
+                    serde_json::json!({
+                        "role": n.native_role,
+                        "label": n.label,
+                        "value": n.value,
+                        "x": n.frame.x - row.frame.x,
+                        "y": n.frame.y - row.frame.y,
+                        "width": n.frame.width,
+                        "height": n.frame.height,
+                    })
+                })
+                .collect();
+            writeln!(
+                index,
+                "{}",
+                serde_json::json!({
+                    "file": format!("{name}.png"),
+                    "chat": chat,
+                    "width": right - left,
+                    "height": bottom - top,
+                    "parts": parts,
+                })
+            )?;
+        }
+        Ok(())
     }
 }

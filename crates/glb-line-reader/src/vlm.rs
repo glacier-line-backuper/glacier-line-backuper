@@ -327,7 +327,7 @@ impl Picture {
     }
 }
 
-fn encode(pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+pub(crate) fn encode(pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     let mut png = Vec::new();
     let mut encoder = png::Encoder::new(&mut png, width, height);
     encoder.set_color(png::ColorType::Rgb);

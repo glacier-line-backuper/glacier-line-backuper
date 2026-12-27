@@ -1266,6 +1266,8 @@ impl<'a> Reader<'a> {
     /// Get to the chat list and tell where it is. Where a chat fills the whole screen, that
     /// means leaving the chat.
     fn show_chat_list(&mut self) -> Result<Frame> {
+        // No chat is being read while the list of chats is looked at.
+        self.screen.reading_chat("");
         // After a menu or a panel closes, the window takes a moment to be readable again.
         for attempt in 0..14 {
             let root = self.screen.read()?;
@@ -1417,6 +1419,7 @@ impl<'a> Reader<'a> {
     fn read_chat(&mut self, row: &ChatRow, number: usize) -> Result<Chat> {
         self.screen.press(row.handle)?;
         let (title, list) = self.wait_for_chat(row)?;
+        self.screen.reading_chat(&title);
         let folder = self.options.folder.clone();
         if self.options.saving != Saving::Never {
             if let Some(file) = self
