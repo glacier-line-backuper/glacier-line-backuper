@@ -16,6 +16,7 @@
 - Android 上「讀取畫面內容」快了約一倍，也更完整：讀取程式改用自己的小型輔助程式取得畫面與捲動（不需要 root、不安裝應用程式），比畫面還高的長訊息以前會被跳過，現在分段讀進來再拼回一則。
 - Android 裝置的時區與電腦不同時，從裝置讀到的時間會依裝置的時區換算，不再差幾個小時。
 - 實驗功能（僅命令列）：`--ocr http://主機:埠` 讓混合式讀取改用你自己機器上的視覺模型（例如 llama.cpp 執行的 PaddleOCR-VL）辨識文字，畫面不會送到別處。
+- 實驗功能（僅命令列）：`deploy/ocr/` 把 PP-OCRv6／PP-OCRv5 文字辨識包成本機服務，混合式讀取可以用它辨識文字，不需要顯示卡。
 - 實驗功能（僅命令列）：混合式讀取（`--method hybrid`，版面取自 App、文字取自畫面辨識）與 `glb-line-reader compare`（Windows 內建文字辨識與視窗內容的對照）。
 - 新增在 Docker 裡執行 Android 的映像檔（`deploy/android/`），沒有螢幕的 Linux 主機與 NAS 也能從 LINE 應用程式備份，不需要 Play 商店或 Google 帳號。
 - 匯入 TXT 認得 Android 版 LINE 英文介面匯出檔的標頭。
