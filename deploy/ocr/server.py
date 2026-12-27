@@ -6,6 +6,8 @@ words in it. Nothing is kept and nothing leaves this program.
 
     GLB_OCR_MODEL   which models: PP-OCRv6_small (default), PP-OCRv6_tiny,
                     PP-OCRv6_medium, PP-OCRv5_mobile, PP-OCRv5_server
+    GLB_OCR_REC_DIR a folder with a recognition model of your own (one fine-tuned from the
+                    model named above and exported by PaddleOCR), used in its place
     GLB_OCR_PORT    where to listen (default 8080)
     GLB_OCR_LINE    pieces no higher than this many pixels are read as one line without
                     looking for lines first, which is several times faster (default 0: never)
@@ -26,17 +28,19 @@ from PIL import Image
 MODEL = os.environ.get("GLB_OCR_MODEL", "PP-OCRv6_small")
 PORT = int(os.environ.get("GLB_OCR_PORT", "8080"))
 ONE_LINE = int(os.environ.get("GLB_OCR_LINE", "0"))
+REC_DIR = os.environ.get("GLB_OCR_REC_DIR") or None
 
 # The detector of PaddlePaddle 3.3 fails with oneDNN on, so it is left off for it.
 WHOLE = PaddleOCR(
     text_detection_model_name=f"{MODEL}_det",
     text_recognition_model_name=f"{MODEL}_rec",
+    text_recognition_model_dir=REC_DIR,
     use_doc_orientation_classify=False,
     use_doc_unwarping=False,
     use_textline_orientation=False,
     enable_mkldnn=False,
 )
-LINE = TextRecognition(model_name=f"{MODEL}_rec")
+LINE = TextRecognition(model_name=f"{MODEL}_rec", model_dir=REC_DIR)
 # The models answer one question at a time.
 TURN = threading.Lock()
 

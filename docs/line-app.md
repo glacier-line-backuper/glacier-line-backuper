@@ -135,7 +135,7 @@ docker run -d --name glb-ocr -p 127.0.0.1:8096:8080 -v glb-ocr-models:/root/.pad
 glb-line-reader sync --android --method hybrid --ocr http://127.0.0.1:8096 --out 資料夾
 ```
 
-模型在服務第一次啟動時從 PaddlePaddle 的模型庫下載，之後留在資料卷裡。預設是 PP-OCRv6 small（偵測與辨識合計約 32 MB），可用環境變數 `GLB_OCR_MODEL` 換成 `PP-OCRv6_tiny`、`PP-OCRv6_medium`、`PP-OCRv5_mobile` 或 `PP-OCRv5_server`。`GLB_OCR_LINE=100` 會把不高於 100 像素的小塊直接當成一行來讀，省掉找行的步驟。
+模型在服務第一次啟動時從 PaddlePaddle 的模型庫下載，之後留在資料卷裡。預設是 PP-OCRv6 small（偵測與辨識合計約 32 MB），可用環境變數 `GLB_OCR_MODEL` 換成 `PP-OCRv6_tiny`、`PP-OCRv6_medium`、`PP-OCRv5_mobile` 或 `PP-OCRv5_server`。`GLB_OCR_LINE=100` 會把不高於 100 像素的小塊直接當成一行來讀，省掉找行的步驟。`GLB_OCR_REC_DIR` 指向一個資料夾時，改用那裡的辨識模型（例如自己用 PaddleOCR 微調後匯出的）。
 
 開發時用同一批從 Android 畫面裁下來的文字比過（8 個聊天，每種元素最多 200 張，全部經由這個服務；CPU 同時還在執行 Android 模擬器，所以時間只能互相比較）：
 
