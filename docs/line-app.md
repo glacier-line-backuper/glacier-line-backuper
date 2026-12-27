@@ -46,6 +46,8 @@ LINE 已公告「Chrome 版 LINE」將於 2027 年 1 月 26 日結束服務，�
 
 在「備份來源」選「Android 裝置上的 LINE」；同時接了多台裝置時填入序號（`adb devices` 列出的那一欄）。
 
+想一次補齊過去的文字記錄，可以把 LINE 的雲端備份還原到一台可讀取資料檔的 Android 上再讀進來，見[從 LINE 的雲端備份取回完整文字記錄（手動）](restore-from-cloud-backup.md)。
+
 ### Android 讀畫面的作法
 
 讀取程式第一次讀畫面時，會把一個很小的輔助程式（原始碼在 `crates/glb-line-reader/android-helper/`，約 8 KB）放到裝置的 `/data/local/tmp/` 並以 `adb shell` 的身分執行，不需要 root，也不會安裝任何應用程式。它做兩件事：把畫面上的內容交給讀取程式（每次約 0.1 秒；Android 內建的 `uiautomator dump` 每次要 2 秒以上），以及照指定的距離捲動聊天，並回報聊天實際捲了多少（Android 9 以上）。輔助程式啟動不了的裝置會自動改用 Android 內建的指令，只是比較慢；設定環境變數 `GLB_READER_NO_HELPER` 可以強制這麼做。
