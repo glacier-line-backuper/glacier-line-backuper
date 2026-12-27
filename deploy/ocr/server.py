@@ -8,6 +8,8 @@ words in it. Nothing is kept and nothing leaves this program.
                     PP-OCRv6_medium, PP-OCRv5_mobile, PP-OCRv5_server
     GLB_OCR_REC_DIR a folder with a recognition model of your own (one fine-tuned from the
                     model named above and exported by PaddleOCR), used in its place
+    GLB_OCR_BREAK   a line that ends this many line heights before the widest line is
+                    followed by a line break of the writer (default 1.5)
     GLB_OCR_PORT    where to listen (default 8080)
     GLB_OCR_LINE    pieces no higher than this many pixels are read as one line without
                     looking for lines first, which is several times faster (default 0: never)
@@ -29,6 +31,10 @@ MODEL = os.environ.get("GLB_OCR_MODEL", "PP-OCRv6_small")
 PORT = int(os.environ.get("GLB_OCR_PORT", "8080"))
 ONE_LINE = int(os.environ.get("GLB_OCR_LINE", "0"))
 REC_DIR = os.environ.get("GLB_OCR_REC_DIR") or None
+# How many heights of a line one must end before the widest for a line break to follow it.
+# Signs no space comes before: a line that begins with one goes on a word (an address, mostly).
+CLOSING = set("./?&=_#%:;,)!]}")
+BREAK = float(os.environ.get("GLB_OCR_BREAK", "1.5"))
 
 # The detector of PaddlePaddle 3.3 fails with oneDNN on, so it is left off for it.
 WHOLE = PaddleOCR(
@@ -51,16 +57,28 @@ def wide(character):
 
 
 def joined(lines):
-    """The lines of a piece as one text: wrapped lines of Chinese have nothing between
-    them, those of words a space."""
+    """The lines of a piece as one text. `lines` are (box, text) from the top down.
+
+    A line that ends well before the right edge of the widest one was ended by the writer:
+    a line break follows it. Any other was only wrapped by the screen: wrapped lines of
+    Chinese have nothing between them, those of words a space.
+    """
+    lines = [(box, text.strip()) for box, text in lines if text.strip()]
+    if not lines:
+        return ""
+    right = max(box[2] for box, _ in lines)
     text = ""
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        if text and not (wide(text[-1]) or wide(line[0])):
-            text += " "
+    before = None
+    for box, line in lines:
+        if before is not None:
+            high = before[3] - before[1]
+            same_row = abs((box[1] + box[3]) - (before[1] + before[3])) < high
+            if not same_row and right - before[2] > high * BREAK:
+                text += "\n"
+            elif not (wide(text[-1]) or wide(line[0]) or line[0] in CLOSING):
+                text += " "
         text += line
+        before = box
     return text
 
 
@@ -79,7 +97,7 @@ def read(picture):
             line[0][0],
         ),
     )
-    return joined(text for _, text in lines)
+    return joined(lines)
 
 
 def picture_of(request):
