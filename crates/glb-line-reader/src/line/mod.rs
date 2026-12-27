@@ -364,6 +364,66 @@ impl Placed {
     }
 }
 
+/// Lay what a list tells now over what it told before, both in the order of the chat: the
+/// rows the two have in common are found by what they read as. Whether they had any in common;
+/// if not, `now` is taken to be older, since the list is only ever moved towards its beginning.
+fn laid_over(known: Vec<Seen>, now: Vec<Seen>) -> (Vec<Seen>, bool) {
+    if known.is_empty() || now.is_empty() {
+        return (if now.is_empty() { known } else { now }, true);
+    }
+    // Every pair of rows that read the same says by how many rows `now` begins before
+    // `known`. What most pairs say holds: single rows may read differently from one time to
+    // the next (how many have read a message), and rows that read the same (photos) say
+    // several things.
+    let mut votes: std::collections::HashMap<isize, usize> = std::collections::HashMap::new();
+    let mut places: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (at, row) in now.iter().enumerate() {
+        places.entry(row.text.as_str()).or_default().push(at);
+    }
+    for (at, row) in known.iter().enumerate() {
+        for other in places.get(row.text.as_str()).into_iter().flatten() {
+            *votes.entry(*other as isize - at as isize).or_default() += 1;
+        }
+    }
+    let best = votes
+        .iter()
+        .max_by_key(|(ahead, count)| (**count, -ahead.abs()))
+        .map(|(ahead, count)| (*ahead, *count));
+    if std::env::var_os("GLB_READER_TRACE").is_some() {
+        let mut top: Vec<_> = votes.iter().map(|(a, c)| (*c, *a)).collect();
+        top.sort_by(|a, b| b.cmp(a));
+        top.truncate(4);
+        eprintln!(
+            "laid over: known {} now {} votes {top:?}",
+            known.len(),
+            now.len()
+        );
+    }
+    if let Some((ahead, count)) = best
+        && (count >= 3 || count == known.len().min(now.len()))
+    {
+        return if ahead >= 0 {
+            // `now` begins `ahead` rows before `known`: it is taken as it is, and what
+            // `known` holds beyond its end is kept.
+            let have = now.len() - (ahead as usize).min(now.len());
+            let mut all = now;
+            all.extend(known.into_iter().skip(have));
+            (all, true)
+        } else {
+            // `now` begins later: what `known` holds before it is kept.
+            let before = ((-ahead) as usize).min(known.len());
+            let end = before + now.len();
+            let mut all: Vec<Seen> = known.iter().take(before).cloned().collect();
+            all.extend(now);
+            all.extend(known.into_iter().skip(end));
+            (all, true)
+        };
+    }
+    let mut all = now;
+    all.extend(known);
+    (all, false)
+}
+
 /// The rows of one chat, gathered from many looks at a list that is moved in between.
 ///
 /// A list shows only the rows in view, and the same words may stand in several rows (three
@@ -1415,6 +1475,77 @@ impl<'a> Reader<'a> {
             self.settle();
         }
 
+        // A list that tells all its rows, in view or not, is not gone through screen by
+        // screen. It is only moved towards its beginning so that LINE fetches what is older,
+        // and what it tells then is laid over what it told before, by the order of the rows.
+        if self.screen.tells_all_rows() {
+            let mut all: Vec<Seen> = Vec::new();
+            let mut gaps = 0;
+            let mut still = 0;
+            let mut away = 0;
+            let mut reached_start = false;
+            loop {
+                let now = seen(&self.screen.rows_in_view(list)?, view, both);
+                let before = all.len();
+                let oldest_day = now.iter().find_map(|row| row.day(self.today));
+                // Whether the list stands at its beginning: LINE fetches older messages only
+                // once it does, and high rows (photos) take many turns of the wheel.
+                let first_top = now.first().map(|row| row.top);
+                let at_top = first_top.is_none_or(|top| top >= list.y - 2.0);
+                let joined;
+                (all, joined) = laid_over(all, now);
+                if !joined {
+                    gaps += 1;
+                }
+                if trace {
+                    eprintln!(
+                        "told {} rows, {} more; first at {first_top:?}, list from {}",
+                        all.len(),
+                        all.len() - before.min(all.len()),
+                        list.y
+                    );
+                }
+                if let (Some(since), Some(day)) = (self.options.since, oldest_day)
+                    && day < since
+                {
+                    break;
+                }
+                if all.len() != before {
+                    still = 0;
+                    away = 0;
+                } else if at_top {
+                    still += 1;
+                } else {
+                    away += 1;
+                }
+                // LINE takes its time to fetch older messages: a few tries before it is
+                // believed to have none.
+                if still >= 4 {
+                    reached_start = true;
+                    break;
+                }
+                // A list that will not go to its beginning: what is there is kept.
+                if away >= 60 {
+                    break;
+                }
+                if out_of_time(&self.options) || !self.screen.scroll(list, list.height * 4.0)? {
+                    break;
+                }
+                sleep(if still > 0 { SETTLE * 2 } else { SETTLE });
+            }
+            let entries = all.into_iter().map(|row| row.entry).collect();
+            let lines = to_lines(entries, self.options.since, self.today, &title);
+            return Ok(Chat::Read(Transcript {
+                format: FORMAT,
+                source: self.source.clone(),
+                title,
+                own_name: None,
+                reached_start,
+                gaps,
+                lines,
+            }));
+        }
+
         // Then back in time, a part of a screen at a time, until the app has nothing older.
         let full_step = (list.height * 0.5).round();
         let mut step = full_step;
@@ -1632,6 +1763,35 @@ mod tests {
         strip.add(first, 0.0);
         strip.add(look(80.0, &["a", "b"]), -20.0);
         assert_eq!(texts(strip), ["a", "b"]);
+    }
+
+    #[test]
+    fn what_a_list_tells_is_laid_over_what_it_told_before() {
+        let read = |rows: &[Seen]| rows.iter().map(|r| r.text.clone()).collect::<Vec<_>>();
+        let look = |texts: &[&str]| look(0.0, texts);
+        // Older rows were put in before the known ones.
+        let (all, joined) = laid_over(look(&["c", "d", "e"]), look(&["a", "b", "c", "d", "e"]));
+        assert!(joined);
+        assert_eq!(read(&all), ["a", "b", "c", "d", "e"]);
+        // The list dropped its newest rows as it took in older ones.
+        let (all, joined) = laid_over(
+            look(&["c", "d", "e", "f"]),
+            look(&["a", "b", "c", "d", "e"]),
+        );
+        assert!(joined);
+        assert_eq!(read(&all), ["a", "b", "c", "d", "e", "f"]);
+        // Nothing new.
+        let (all, joined) = laid_over(look(&["a", "b", "c"]), look(&["a", "b", "c"]));
+        assert!(joined);
+        assert_eq!(read(&all), ["a", "b", "c"]);
+        // A newer row came in at the end.
+        let (all, joined) = laid_over(look(&["a", "b", "c", "d"]), look(&["b", "c", "d", "e"]));
+        assert!(joined);
+        assert_eq!(read(&all), ["a", "b", "c", "d", "e"]);
+        // Nothing in common: what is told now is older.
+        let (all, joined) = laid_over(look(&["x", "y", "z"]), look(&["a", "b", "c"]));
+        assert!(!joined);
+        assert_eq!(read(&all), ["a", "b", "c", "x", "y", "z"]);
     }
 
     fn texts(strip: Strip) -> Vec<String> {

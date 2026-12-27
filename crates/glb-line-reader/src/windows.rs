@@ -765,9 +765,35 @@ impl Screen for WinLine {
         Ok(())
     }
 
-    /// The lists cannot be moved from outside; they need not be, since they tell all their rows.
-    fn scroll(&mut self, _list: Frame, _distance: f64) -> Result<bool> {
-        Ok(false)
+    /// A list tells all the rows it holds, in view or not. But LINE puts older messages into
+    /// a chat only as the list is moved to where they would be, so the wheel is turned over
+    /// it: told to LINE's window as messages, which leaves the pointer and the keyboard to the
+    /// user.
+    fn scroll(&mut self, list: Frame, distance: f64) -> Result<bool> {
+        let at = (
+            (list.x + list.width / 2.0) as isize,
+            (list.y + list.height / 2.0) as isize,
+        );
+        // One notch of the wheel moves a list by a few rows.
+        let mut notches = (distance.abs() / 100.0).ceil().clamp(1.0, 60.0) as isize;
+        let turn = if distance > 0.0 { 120 } else { -120 };
+        // SAFETY: as in `file_dialog`.
+        unsafe {
+            // The wheel is told where it is in the places of the screen.
+            let place = LPARAM((at.1 << 16) | (at.0 & 0xffff));
+            while notches > 0 {
+                let now = notches.min(6);
+                notches -= now;
+                PostMessageW(
+                    Some(self.hwnd),
+                    WM_MOUSEWHEEL,
+                    WPARAM((((turn * now) & 0xffff) << 16) as usize),
+                    place,
+                )?;
+                sleep(Duration::from_millis(40));
+            }
+        }
+        Ok(true)
     }
 
     fn shows_photos(&self) -> bool {
