@@ -406,6 +406,7 @@ async fn take_in(
     folder: &Path,
     event: &Event,
     own_name: Option<&str>,
+    latest: &mut Option<(String, String)>,
 ) -> Result<Taken> {
     let name = plain_name(event.file.as_deref().context("the reader named no file")?)?;
     let path = folder.join(name);
@@ -424,6 +425,18 @@ async fn take_in(
             with_files = Some(transcript);
             (content, title)
         }
+        // Pictures of the photos of the chat that was handed over just before: nothing to
+        // take in, only files for messages that are there already.
+        "pictures" => {
+            let transcript: Transcript = serde_json::from_slice(&bytes)?;
+            let chat_id = latest
+                .as_ref()
+                .filter(|(title, _)| *title == transcript.title)
+                .map(|(_, chat_id)| chat_id.clone())
+                .context("pictures came without the chat they belong to")?;
+            let files = attach_media(state, folder, &chat_id, &transcript).await?;
+            return Ok(Taken { messages: 0, files });
+        }
         other => bail!("the reader handed over something unknown: {other}"),
     };
     let result = import_transcript(
@@ -437,6 +450,13 @@ async fn take_in(
     )
     .await
     .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    *latest = Some((
+        event
+            .title
+            .clone()
+            .unwrap_or_else(|| result.chat_title.clone()),
+        result.chat_id.clone(),
+    ));
     let mut files = 0;
     if let Some(transcript) = &with_files {
         // A file that does not find its message is no reason to call the chat failed.
@@ -576,6 +596,8 @@ async fn run_device(
             text
         });
         let mut lines = BufReader::new(stdout).lines();
+        // The chat taken in last, by its title, with the name the backup knows it by.
+        let mut latest: Option<(String, String)> = None;
         while let Some(line) = lines.next_line().await? {
             let Ok(event) = serde_json::from_str::<Event>(&line) else {
                 continue;
@@ -597,12 +619,14 @@ async fn run_device(
                 }
                 continue;
             }
-            let taken = take_in(state, &folder, &event, own_name.as_deref()).await;
+            let pictures = event.kind == "pictures";
+            let taken = take_in(state, &folder, &event, own_name.as_deref(), &mut latest).await;
             let mut status = line_app.lock();
             let run = status.run.get_or_insert_with(Run::default);
             match taken {
                 Ok(taken) => {
-                    run.chats += 1;
+                    // Pictures belong to a chat that was counted already.
+                    run.chats += usize::from(!pictures);
                     run.messages_added += taken.messages;
                     run.files_added += taken.files;
                 }

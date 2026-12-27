@@ -495,8 +495,13 @@ pub const FORMAT: &str = "glb-line-transcript/1";
 /// One chat, read.
 #[derive(Debug)]
 pub enum Chat {
-    /// LINE saved it as a text file itself.
-    Saved { title: String, file: PathBuf },
+    /// LINE saved it as a text file itself. With it may come pictures of its photos: a
+    /// transcript of nothing but the messages that are photos.
+    Saved {
+        title: String,
+        file: PathBuf,
+        pictures: Option<Transcript>,
+    },
     /// It was read off the screen.
     Read(Transcript),
 }
@@ -618,6 +623,114 @@ pub struct Options {
     /// The file that keeps what the chat list said about each chat when it was read, so that
     /// a chat nothing was written in since is left out. `None`: every chat is read.
     pub known: Option<PathBuf>,
+    /// Whether to take pictures of the photos of a chat LINE saved as text, where the device
+    /// can show them.
+    pub photos: bool,
+}
+
+/// How many photos of one chat are pictured in one run: each takes a few seconds.
+const PHOTOS_PER_CHAT: usize = 40;
+
+/// What a line of a chat LINE saved as text stands for, where that is a file: LINE writes a
+/// word in place of the photo, video, sticker or file.
+fn stands_for(text: &str) -> Option<&'static str> {
+    let text = text.trim();
+    let word = text
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(text);
+    Some(match word {
+        "照片" | "圖片" | "图片" | "写真" | "Photo" | "Photos" | "รูป" | "사진" => {
+            "image"
+        }
+        "影片" | "视频" | "動画" | "Video" | "Videos" | "วิดีโอ" | "동영상" => {
+            "video"
+        }
+        "貼圖" | "贴图" | "スタンプ" | "Sticker" | "Stickers" | "สติกเกอร์" | "스티커" => {
+            "sticker"
+        }
+        "檔案" | "文件" | "ファイル" | "File" | "ไฟล์" | "파일" => "file",
+        "語音訊息" | "语音信息" | "ボイスメッセージ" | "Voice message" | "Audio" => {
+            "audio"
+        }
+        _ => return None,
+    })
+}
+
+static RE_SAVED_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?P<time>(?:(?:上午|下午|午前|午後|AM|PM|am|pm) ?)?\d{1,2}:\d{2}(?: ?(?:AM|PM|am|pm))?)[\t ](?P<rest>.*)$",
+    )
+    .unwrap()
+});
+
+/// The messages of a chat LINE saved as text that stand for files, in the order they were
+/// written: the day, the minute and what kind of file.
+pub fn saved_files(text: &str) -> Vec<(NaiveDate, String, &'static str)> {
+    let mut day = None;
+    let mut found = Vec::new();
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(date) = line
+            .split(['\t', ' ', '('])
+            .next()
+            .and_then(parse::parse_date)
+        {
+            day = Some(date);
+            continue;
+        }
+        let (Some(day), Some(c)) = (day, RE_SAVED_LINE.captures(line)) else {
+            continue;
+        };
+        let Some(time) = parse::parse_clock(&c["time"]) else {
+            continue;
+        };
+        // Tabs part the time, the sender and the message; where LINE parts them with spaces,
+        // the message is what comes last.
+        let rest = &c["rest"];
+        let said = match rest.rsplit_once('\t') {
+            Some((_, said)) => said,
+            None => rest.rsplit_once(' ').map_or(rest, |(_, said)| said),
+        };
+        if let Some(kind) = stands_for(said) {
+            found.push((day, time.format("%H:%M").to_string(), kind));
+        }
+    }
+    found
+}
+
+/// Which rows of a chat on screen are which photos of the chat as LINE saved it. `rows` are
+/// the rows the app calls a photo, each with its day and minute. Where a minute has as many of
+/// them as the saved chat has photos in that minute, they are the same ones in the same order;
+/// where not (an album, a row not told yet), that minute is left out, so that no picture lands
+/// on the wrong message.
+pub fn photo_rows(
+    rows: &[(NaiveDate, String, usize)],
+    saved: &[(NaiveDate, String, &'static str)],
+) -> Vec<(NaiveDate, String, Option<usize>)> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < rows.len() {
+        let (day, minute) = (rows[at].0, rows[at].1.clone());
+        let on_screen: Vec<usize> = rows[at..]
+            .iter()
+            .take_while(|row| row.0 == day && row.1 == minute)
+            .map(|row| row.2)
+            .collect();
+        at += on_screen.len();
+        let written = saved
+            .iter()
+            .filter(|message| message.0 == day && message.1 == minute && message.2 == "image")
+            .count();
+        if written == on_screen.len() {
+            found.extend(
+                on_screen
+                    .into_iter()
+                    .map(|row| (day, minute.clone(), Some(row))),
+            );
+        }
+    }
+    found
 }
 
 /// Whether LINE is asked to write a chat into a text file itself.
@@ -916,6 +1029,128 @@ impl<'a> Reader<'a> {
         anyhow::bail!("LINE's chat list is not on screen. Open the Chats tab of LINE")
     }
 
+    /// Pictures of the photos of the chat on screen, which LINE has just saved as text into
+    /// `file`: only those among the rows the app tells right now, the latest ones.
+    fn pictures(
+        &mut self,
+        title: &str,
+        file: &std::path::Path,
+        list: Frame,
+        number: usize,
+    ) -> Result<Option<Transcript>> {
+        let saved = saved_files(&String::from_utf8_lossy(&std::fs::read(file)?));
+        if !saved.iter().any(|message| message.2 == "image") {
+            if std::env::var_os("GLB_READER_TRACE").is_some() {
+                eprintln!("photos: none in the saved chat ({} files)", saved.len());
+            }
+            return Ok(None);
+        }
+        // The rows without text, each with its day and minute.
+        let rows = self.screen.rows_in_view(list)?;
+        let mut day = None;
+        let mut bare: Vec<(NaiveDate, String, usize)> = Vec::new();
+        let mut own = Vec::new();
+        for row in &rows {
+            match parse::parse_row(row.text(), &[]) {
+                parse::Item::Date(date) => day = Some(date),
+                parse::Item::DayWithoutYear {
+                    month,
+                    day: of_month,
+                } => {
+                    day = parse::latest_not_after(month, of_month, self.today);
+                }
+                parse::Item::Message { sender, text, time }
+                    if stands_for(&text) == Some("image") =>
+                {
+                    if let Some(day) = day {
+                        bare.push((day, time.format("%H:%M").to_string(), row.handle));
+                        own.push((row.handle, sender == parse::Sender::Me));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if std::env::var_os("GLB_READER_TRACE").is_some() {
+            eprintln!(
+                "photos: the saved chat has {} files ({} photos), the screen {} rows that are photos of {}",
+                saved.len(),
+                saved.iter().filter(|m| m.2 == "image").count(),
+                bare.len(),
+                rows.len()
+            );
+        }
+        let mut photos = photo_rows(&bare, &saved);
+        if let Some(since) = self.options.since {
+            photos.retain(|photo| photo.0 >= since);
+        }
+        if photos.is_empty() {
+            return Ok(None);
+        }
+        // The latest ones, where there are more than can be taken in one run.
+        let most = std::env::var("GLB_READER_PHOTOS")
+            .ok()
+            .and_then(|most| most.trim().parse().ok())
+            .unwrap_or(PHOTOS_PER_CHAT);
+        let skip = photos.len().saturating_sub(most);
+        let folder = self.options.folder.clone();
+        let mut lines = Vec::new();
+        let mut taken = 0;
+        for (at, (day, minute, row)) in photos.into_iter().enumerate() {
+            let mut media = None;
+            if let (Some(row), true) = (row, at >= skip) {
+                if self.control.stopping() {
+                    break;
+                }
+                let mine = own.iter().any(|(handle, mine)| *handle == row && *mine);
+                let name = format!("media-{number:04}-{at:03}");
+                match self.screen.photo_of_row(row, mine, &folder, &name) {
+                    Ok(Some(file)) => {
+                        taken += 1;
+                        media = Some(Media {
+                            file: file
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default(),
+                            kind: "image",
+                            name: None,
+                            preview: true,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        if std::env::var_os("GLB_READER_TRACE").is_some() {
+                            eprintln!("photo: {error:#}");
+                        }
+                    }
+                }
+            }
+            lines.push(Line {
+                date: day,
+                time: minute,
+                sender: Some(String::new()),
+                text: "[照片]".to_string(),
+                id: None,
+                at: None,
+                media,
+            });
+        }
+        if std::env::var_os("GLB_READER_TRACE").is_some() {
+            eprintln!("photos: {taken} pictured of {} on screen", lines.len());
+        }
+        if taken == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Transcript {
+            format: FORMAT,
+            source: self.source.to_string(),
+            title: title.to_string(),
+            own_name: None,
+            reached_start: false,
+            gaps: 0,
+            lines,
+        }))
+    }
+
     /// Open one chat and read it from the newest message back.
     fn read_chat(&mut self, row: &ChatRow, number: usize) -> Result<Chat> {
         self.screen.press(row.handle)?;
@@ -926,7 +1161,24 @@ impl<'a> Reader<'a> {
                 .screen
                 .save_chat(&folder, &format!("chat-{number:04}"))?
             {
-                return Ok(Chat::Saved { title, file });
+                let pictures = if self.options.photos && self.screen.shows_photos() {
+                    match self.pictures(&title, &file, list, number) {
+                        Ok(pictures) => pictures,
+                        Err(error) => {
+                            if std::env::var_os("GLB_READER_TRACE").is_some() {
+                                eprintln!("photos: {error:#}");
+                            }
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                return Ok(Chat::Saved {
+                    title,
+                    file,
+                    pictures,
+                });
             }
             if self.options.saving == Saving::Only {
                 anyhow::bail!("This LINE app cannot export a chat as a text file here");
@@ -1236,6 +1488,60 @@ mod tests {
         assert_eq!(
             row("A, b, 2026年12月26日").last_date(),
             NaiveDate::from_ymd_opt(2026, 12, 26)
+        );
+    }
+}
+
+#[cfg(test)]
+mod photo_tests {
+    use super::*;
+
+    fn day(d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, d).unwrap()
+    }
+
+    #[test]
+    fn a_saved_chat_tells_which_messages_are_files() {
+        let text = "\u{feff}[LINE] 與小明的聊天\n儲存日期： 2026/12/27 12:00\n\n2026.12.26 星期六\n\
+                    09:05\t小明\t早\n09:06\t小明\t照片\n09:06\t小明\t貼圖\n下午 01:07\t阿華\t[Photo]\n\
+                    2026/12/27(日)\n10:00 小明 給我 照片\n10:01 小明 影片\n";
+        assert_eq!(
+            saved_files(text),
+            [
+                (day(26), "09:06".to_string(), "image"),
+                (day(26), "09:06".to_string(), "sticker"),
+                (day(26), "13:07".to_string(), "image"),
+                // Parted by spaces, a message that ends in the word cannot be told from a
+                // photo; such a minute then has more files than rows, and is left out.
+                (day(27), "10:00".to_string(), "image"),
+                (day(27), "10:01".to_string(), "video"),
+            ]
+        );
+    }
+
+    #[test]
+    fn rows_are_photos_only_where_the_saved_chat_agrees() {
+        let saved = [
+            (day(26), "09:06".to_string(), "image"),
+            (day(26), "09:06".to_string(), "sticker"),
+            (day(26), "13:07".to_string(), "image"),
+            (day(27), "10:00".to_string(), "image"),
+            (day(27), "10:00".to_string(), "image"),
+        ];
+        let rows = [
+            (day(26), "09:06".to_string(), 11),
+            (day(26), "13:07".to_string(), 13),
+            // One row for two photos: an album, or a row not told yet.
+            (day(27), "10:00".to_string(), 14),
+            // Nothing saved for this minute.
+            (day(27), "10:09".to_string(), 15),
+        ];
+        assert_eq!(
+            photo_rows(&rows, &saved),
+            [
+                (day(26), "09:06".to_string(), Some(11)),
+                (day(26), "13:07".to_string(), Some(13)),
+            ]
         );
     }
 }

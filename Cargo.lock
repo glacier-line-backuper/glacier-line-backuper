@@ -1786,6 +1786,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "png",
  "regex",
  "rusqlite",
  "serde",

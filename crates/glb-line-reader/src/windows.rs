@@ -15,7 +15,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -29,9 +29,10 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, FindWindowExW, GetClassNameW, GetDlgCtrlID, GetForegroundWindow,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SW_SHOWMINNOACTIVE,
-    SW_SHOWNOACTIVATE, SendMessageW, ShowWindow, WM_CLOSE, WM_COMMAND, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETTEXT, WindowFromPoint,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
+    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
+    SetWindowPos, ShowWindow, WM_CLOSE, WM_COMMAND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETTEXT, WindowFromPoint,
 };
 use windows::core::{BOOL, BSTR, PCWSTR, w};
 
@@ -70,6 +71,8 @@ pub struct WinLine {
     lists: Vec<Frame>,
     /// How high the strip at the top of the window is that holds its own buttons.
     title_bar: f64,
+    /// How large the window LINE shows a photo in was when the run first saw it.
+    viewer_home: Option<(i32, i32)>,
 }
 
 fn text(value: windows::core::Result<BSTR>) -> String {
@@ -124,6 +127,7 @@ impl WinLine {
                 front: None,
                 was_small: false,
                 lists: Vec::new(),
+                viewer_home: None,
                 title_bar: 0.0,
             })
         }
@@ -208,6 +212,15 @@ impl WinLine {
 
     /// LINE's windows of that kind (a menu that is open), other than the main one.
     fn windows_of(&self, class: &str) -> Vec<(HWND, IUIAutomationElement)> {
+        self.tops()
+            .into_iter()
+            .filter(|(_, _, own)| own == class)
+            .map(|(top, element, _)| (top, element))
+            .collect()
+    }
+
+    /// LINE's other windows that are to be seen, each with the name of its kind.
+    fn tops(&self) -> Vec<(HWND, IUIAutomationElement, String)> {
         let mut tops = Vec::new();
         let mut after = None;
         // SAFETY: as in `file_dialog`.
@@ -215,9 +228,9 @@ impl WinLine {
             while let Ok(window) = FindWindowExW(None, after, PCWSTR::null(), PCWSTR::null()) {
                 let mut process = 0u32;
                 GetWindowThreadProcessId(window, Some(&mut process));
-                if process == self.process
-                    && window != self.hwnd
+                if window != self.hwnd
                     && IsWindowVisible(window).as_bool()
+                    && (process == self.process || is_viewer(process))
                 {
                     tops.push(window);
                 }
@@ -231,9 +244,7 @@ impl WinLine {
             let Ok(element) = element else { continue };
             // SAFETY: as in `connect`.
             let own = text(unsafe { element.CurrentClassName() });
-            if own == class {
-                found.push((top, element));
-            }
+            found.push((top, element, own));
         }
         found
     }
@@ -265,6 +276,28 @@ impl WinLine {
     /// Press an element as a click of the mouse would, but told to LINE's window as messages:
     /// the pointer stays where it is, and LINE is not let in front of what the user works in,
     /// as it is when it is asked to act through UI Automation.
+    /// A click told to one of LINE's windows at a place on the screen, however that window is
+    /// covered. `twice` makes it a double click.
+    fn click_in(&self, window: HWND, frame: Frame, twice: bool) -> Result<()> {
+        let mut at = POINT {
+            x: (frame.x + frame.width / 2.0) as i32,
+            y: (frame.y + frame.height / 2.0) as i32,
+        };
+        // SAFETY: as in `click`.
+        unsafe {
+            let _ = ScreenToClient(window, &mut at);
+            let place = LPARAM(((at.y as isize) << 16) | (at.x as isize & 0xffff));
+            PostMessageW(Some(window), WM_MOUSEMOVE, WPARAM(0), place)?;
+            PostMessageW(Some(window), WM_LBUTTONDOWN, WPARAM(1), place)?;
+            PostMessageW(Some(window), WM_LBUTTONUP, WPARAM(0), place)?;
+            if twice {
+                PostMessageW(Some(window), WM_LBUTTONDBLCLK, WPARAM(1), place)?;
+                PostMessageW(Some(window), WM_LBUTTONUP, WPARAM(0), place)?;
+            }
+        }
+        Ok(())
+    }
+
     fn click(&self, handle: usize) -> Result<()> {
         let element = self.element(handle)?;
         // SAFETY: as in `connect`; the handles come from Windows and are only passed back.
@@ -447,6 +480,15 @@ impl WinLine {
                 .map(|n| n.handle);
             if !menus.is_empty() {
                 without += 1;
+                if without == 1 && std::env::var_os("GLB_READER_TRACE").is_some() {
+                    // The words of LINE's own menu, to find out what a new version calls
+                    // its items.
+                    for node in menus.iter().flat_map(|menu| menu.walk()) {
+                        if !node.text().is_empty() {
+                            eprintln!("menu item: {:?} {}", node.role, node.text());
+                        }
+                    }
+                }
             }
         }
         let Some(item) = item else {
@@ -548,7 +590,40 @@ impl WinLine {
     }
 }
 
-/// The field of a file dialog that takes the name of the file.
+/// The kind of window LINE shows one photo or video in.
+const VIEWER_WINDOW: &str = "MediaViewerWindow";
+
+/// The program LINE shows photos and videos with: a process of its own.
+const VIEWER: &str = "linemediaplayer.exe";
+
+/// Whether a process is LINE's viewer of photos and videos.
+fn is_viewer(process: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    // SAFETY: the handle is closed again; the buffer outlives the call that fills it.
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) else {
+            return false;
+        };
+        let mut path = [0u16; 1024];
+        let mut length = path.len() as u32;
+        let told = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(path.as_mut_ptr()),
+            &mut length,
+        );
+        let _ = CloseHandle(handle);
+        told.is_ok()
+            && String::from_utf16_lossy(&path[..length as usize])
+                .to_lowercase()
+                .ends_with(VIEWER)
+    }
+}
+
 fn name_field(dialog: HWND) -> Option<HWND> {
     unsafe extern "system" fn look(window: HWND, out: LPARAM) -> BOOL {
         let mut class = [0u16; 32];
@@ -588,6 +663,7 @@ impl Screen for WinLine {
         if self.front.is_none() {
             self.front = Some(crate::front::Watch::over(
                 self.process,
+                is_viewer,
                 self.control.clone(),
             ));
         }
@@ -692,6 +768,173 @@ impl Screen for WinLine {
     /// The lists cannot be moved from outside; they need not be, since they tell all their rows.
     fn scroll(&mut self, _list: Frame, _distance: f64) -> Result<bool> {
         Ok(false)
+    }
+
+    fn shows_photos(&self) -> bool {
+        true
+    }
+
+    fn photo_of_row(
+        &mut self,
+        handle: usize,
+        own: bool,
+        folder: &Path,
+        name: &str,
+    ) -> Result<Option<PathBuf>> {
+        let viewers = |line: &Self| -> Vec<(HWND, IUIAutomationElement)> {
+            line.tops()
+                .into_iter()
+                .filter(|(_, _, class)| class == VIEWER_WINDOW)
+                .map(|(top, element, _)| (top, element))
+                .collect()
+        };
+        // A viewer the user has open is theirs: nothing is done then.
+        if !viewers(self).is_empty() {
+            return Ok(None);
+        }
+        self.bring_into_view(handle)?;
+        sleep(Duration::from_millis(250));
+        // SAFETY: as in `connect`.
+        let row = unsafe { self.element(handle)?.CurrentBoundingRectangle()? };
+        let (left, right) = (f64::from(row.left), f64::from(row.right));
+        // The photo is at the side of who sent it, below the line with the name.
+        let y = f64::from(row.top) + f64::from(row.bottom - row.top) * 0.55;
+        let places = if own {
+            [right - 110.0, right - 220.0]
+        } else {
+            [left + 120.0, left + 230.0]
+        };
+        let mut viewer = None;
+        'places: for x in places {
+            for twice in [false, true] {
+                let at = Frame {
+                    x,
+                    y,
+                    width: 0.0,
+                    height: 0.0,
+                };
+                self.click_in(self.hwnd, at, twice)?;
+                let deadline = Instant::now() + Duration::from_millis(1800);
+                while Instant::now() < deadline {
+                    sleep(Duration::from_millis(150));
+                    if let Some(found) = viewers(self).into_iter().next() {
+                        viewer = Some(found);
+                        break 'places;
+                    }
+                }
+            }
+        }
+        let Some((viewer, element)) = viewer else {
+            trace("no viewer came up for the row");
+            return Ok(None);
+        };
+        // LINE opens the window smaller than it was closed, by the same amount each time: it
+        // is put back to what it was, so that neither the pictures nor the user's window
+        // shrink over a run.
+        let size_of = |window: HWND| {
+            let mut place = RECT::default();
+            // SAFETY: a plain call with a value that lives through it.
+            let _ = unsafe { GetWindowRect(window, &mut place) };
+            (place.right - place.left, place.bottom - place.top)
+        };
+        let resize = |window: HWND, (width, height): (i32, i32)| {
+            // SAFETY: a plain call; the window stays where and behind what it is.
+            let _ = unsafe {
+                SetWindowPos(
+                    window,
+                    None,
+                    0,
+                    0,
+                    width,
+                    height,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+        };
+        // LINE opens the window a little smaller than it was closed, unless its size was set
+        // while it was open: so it is set every time, to what it was when the run first saw
+        // it, and neither the pictures nor the user's window shrink over a run.
+        let came = size_of(viewer);
+        let home = *self.viewer_home.get_or_insert(came);
+        let settle = |window: HWND| {
+            resize(window, (home.0 + 1, home.1));
+            resize(window, home);
+        };
+        settle(viewer);
+        sleep(Duration::from_millis(250));
+        if std::env::var_os("GLB_READER_TRACE").is_some() {
+            let now = size_of(viewer);
+            eprintln!(
+                "viewer: came {}x{}, now {}x{}",
+                came.0, came.1, now.0, now.1
+            );
+        }
+        // The photo is fetched while the viewer is up: wait until its picture stands still.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut last = None;
+        let mut picture = None;
+        while Instant::now() < deadline {
+            sleep(Duration::from_millis(700));
+            // Just started, the viewer may take its old size again a moment later.
+            if size_of(viewer) != home {
+                settle(viewer);
+                last = None;
+                continue;
+            }
+            let Ok(now) = crate::winocr::picture_at(viewer, 1) else {
+                continue;
+            };
+            let mark = now.mark();
+            let still = last == Some(mark);
+            last = Some(mark);
+            picture = Some(now);
+            if still {
+                break;
+            }
+        }
+        // Below the photo the viewer may show a strip of the other photos of the chat; above
+        // it, its own title strip.
+        let strip = self
+            .children(&element)
+            .into_iter()
+            .filter_map(|child| {
+                // SAFETY: as in `connect`.
+                unsafe {
+                    (child.CurrentControlType().ok()? == UIA_ListControlTypeId)
+                        .then(|| child.CurrentBoundingRectangle().ok())
+                        .flatten()
+                }
+            })
+            .map(|list| list.top)
+            .min();
+        let mut saved = None;
+        if let Some(picture) = picture {
+            let below = strip.map_or(0, |top| (picture.place.bottom - top + 13).max(0) as usize);
+            let path = folder.join(format!("{name}.png"));
+            match picture.save_inside(26, below, &path) {
+                Ok(Some((width, height))) => {
+                    if std::env::var_os("GLB_READER_TRACE").is_some() {
+                        eprintln!(
+                            "photo pictured: {width}x{height} of a window {}x{}",
+                            picture.width, picture.height
+                        );
+                    }
+                    saved = Some(path);
+                }
+                Ok(None) => trace("the viewer showed nothing to keep"),
+                Err(error) => {
+                    let _ = std::fs::remove_file(&path);
+                    trace(&format!("the picture could not be written: {error:#}"));
+                }
+            }
+        }
+        // SAFETY: as in `file_dialog`.
+        let _ = unsafe { PostMessageW(Some(viewer), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !viewers(self).is_empty() {
+            sleep(Duration::from_millis(150));
+        }
+        Ok(saved)
     }
 
     fn save_chat(&mut self, folder: &Path, name: &str) -> Result<Option<PathBuf>> {

@@ -24,14 +24,14 @@ const WHOLE_CONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
 
 /// The picture of a window: where it is on the screen, how large, and its points as blue,
 /// green, red and one byte to spare, row by row from the top.
-struct Picture {
-    place: RECT,
-    width: i32,
-    height: i32,
+pub(crate) struct Picture {
+    pub(crate) place: RECT,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
     /// How many points of the picture one point of the window became: the writing of a window
     /// is small, and enlarged it is recognized far better.
-    scale: i32,
-    points: Vec<u8>,
+    pub(crate) scale: i32,
+    pub(crate) points: Vec<u8>,
 }
 
 /// How much the picture is enlarged before it is read; `GLB_OCR_SCALE` sets another (1 to 4).
@@ -44,7 +44,11 @@ fn scale() -> i32 {
 }
 
 fn picture_of(window: HWND) -> Result<Picture> {
-    let scale = scale();
+    picture_at(window, scale())
+}
+
+/// The picture of a window, each of its points made `scale` points wide and high.
+pub(crate) fn picture_at(window: HWND, scale: i32) -> Result<Picture> {
     let mut place = RECT::default();
     // SAFETY: plain calls of the window system with values that live through them; what is
     // made here is given back before leaving.
@@ -149,6 +153,99 @@ fn picture_of(window: HWND) -> Result<Picture> {
             scale,
             points: taken.context("the window gave no picture of itself")?,
         })
+    }
+}
+
+impl Picture {
+    /// Write a part of the picture as a PNG file: `top` rows left out above, `bottom` below,
+    /// and around what is left the margin of one colour the app puts around a photo. `None`
+    /// where nothing but that margin is there.
+    pub(crate) fn save_inside(
+        &self,
+        top: usize,
+        bottom: usize,
+        path: &std::path::Path,
+    ) -> Result<Option<(usize, usize)>> {
+        let (width, height) = (self.width as usize, self.height as usize);
+        if height <= top + bottom + 8 || width < 16 {
+            return Ok(None);
+        }
+        let point = |x: usize, y: usize| {
+            let at = (y * width + x) * 4;
+            [self.points[at], self.points[at + 1], self.points[at + 2]]
+        };
+        let (first, last) = (top, height - bottom);
+        let ground = point(3, first + 3);
+        let like = |a: [u8; 3]| (0..3).all(|c| a[c].abs_diff(ground[c]) <= 10);
+        // The photo is the block that is not of that colour. Around it the viewer writes
+        // and draws a little (a name, arrows), so a row or column belongs to the photo only if
+        // a good part of it is something else than the margin; and of several such blocks the
+        // widest one is taken. Rows and columns are found by turns, each within the other.
+        fn widest(
+            from: usize,
+            to: usize,
+            belongs: impl Fn(usize) -> bool,
+        ) -> Option<(usize, usize)> {
+            let mut best: Option<(usize, usize)> = None;
+            let mut start = None;
+            for at in from..=to {
+                let inside = at < to && belongs(at);
+                match (inside, start) {
+                    (true, None) => start = Some(at),
+                    (false, Some(begun)) => {
+                        if best.is_none_or(|(a, b)| at - begun > b - a) {
+                            best = Some((begun, at));
+                        }
+                        start = None;
+                    }
+                    _ => {}
+                }
+            }
+            best
+        }
+        let share = |others: usize, of: usize| others * 5 >= of;
+        let (mut x0, mut x1, mut y0, mut y1) = (0, width, first, last);
+        for _ in 0..3 {
+            let Some(columns) = widest(0, width, |x| {
+                share((y0..y1).filter(|y| !like(point(x, *y))).count(), y1 - y0)
+            }) else {
+                return Ok(None);
+            };
+            (x0, x1) = columns;
+            let Some(rows) = widest(first, last, |y| {
+                share((x0..x1).filter(|x| !like(point(*x, y))).count(), x1 - x0)
+            }) else {
+                return Ok(None);
+            };
+            (y0, y1) = rows;
+        }
+        if x1 - x0 < 24 || y1 - y0 < 24 {
+            return Ok(None);
+        }
+        let mut plain = Vec::with_capacity((x1 - x0) * (y1 - y0) * 3);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let [blue, green, red] = point(x, y);
+                plain.extend([red, green, blue]);
+            }
+        }
+        let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let mut encoder = png::Encoder::new(file, (x1 - x0) as u32, (y1 - y0) as u32);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header()?.write_image_data(&plain)?;
+        Ok(Some((x1 - x0, y1 - y0)))
+    }
+
+    /// A number that is the same for the same picture, to tell whether it still changes.
+    pub(crate) fn mark(&self) -> u64 {
+        self.points.as_chunks::<4>().0.iter().step_by(61).fold(
+            14_695_981_039_346_656_037u64,
+            |mark, point| {
+                (mark ^ u64::from(point[1]) ^ (u64::from(point[2]) << 8))
+                    .wrapping_mul(1_099_511_628_211)
+            },
+        )
     }
 }
 

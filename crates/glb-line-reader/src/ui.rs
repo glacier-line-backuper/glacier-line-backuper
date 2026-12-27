@@ -123,6 +123,26 @@ pub trait Screen {
         Ok(None)
     }
 
+    /// A picture of the photo a row of the chat on screen stands for, written as `name` with
+    /// its ending into `folder`: the app is asked to show the photo and its window is
+    /// pictured, so it is as large as it is shown, not the photo itself. `own` says whether
+    /// the row is a message of the signed-in user, which the app shows on the other side.
+    /// `Ok(None)` where this device cannot do that or the photo did not come up.
+    fn photo_of_row(
+        &mut self,
+        _handle: usize,
+        _own: bool,
+        _folder: &Path,
+        _name: &str,
+    ) -> Result<Option<PathBuf>> {
+        Ok(None)
+    }
+
+    /// Whether [`Screen::photo_of_row`] can do anything here.
+    fn shows_photos(&self) -> bool {
+        false
+    }
+
     /// Leave the chat on screen for the chat list, on a device that shows one of them at a
     /// time. `Ok(false)` where both are on screen.
     fn back(&mut self) -> Result<bool> {

@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RBUTTON, VK_RWIN, VK_TAB,
+    GetAsyncKeyState, INPUT, INPUT_MOUSE, SendInput, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RBUTTON,
+    VK_RWIN, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
@@ -34,14 +35,15 @@ pub struct Watch {
 }
 
 impl Watch {
-    /// Watch for the windows of this process coming in front. While the run is paused nothing
-    /// is put back: LINE is the user's then.
-    pub fn over(process: u32, control: Option<Arc<Control>>) -> Self {
+    /// Watch for the windows of this process coming in front, and those of the processes
+    /// `also` knows as LINE's (the one that shows photos). While the run is paused nothing is
+    /// put back: LINE is the user's then.
+    pub fn over(process: u32, also: fn(u32) -> bool, control: Option<Arc<Control>>) -> Self {
         let leaving = Arc::new(AtomicBool::new(false));
         let hold = Arc::new(AtomicBool::new(false));
         let thread = std::thread::spawn({
             let (leaving, hold) = (Arc::clone(&leaving), Arc::clone(&hold));
-            move || watch(process, control.as_deref(), &leaving, &hold)
+            move || watch(process, also, control.as_deref(), &leaving, &hold)
         });
         Self {
             leaving,
@@ -105,21 +107,41 @@ fn pointer_asks_for(process: u32) -> bool {
     }
 }
 
-fn put_in_front(window: HWND, front_thread: u32) {
+/// Put a window in front, and tell whether Windows did it.
+fn put_in_front(window: HWND, front_thread: u32) -> bool {
     // SAFETY: plain calls. Windows lets a program change the window in front only while it
-    // shares the input of the one that is in front.
+    // shares the input of the one that is in front, or when the last input came from it.
     unsafe {
         if !IsWindow(Some(window)).as_bool() {
-            return;
+            return false;
         }
         let own = GetCurrentThreadId();
         let _ = AttachThreadInput(own, front_thread, true);
-        let _ = SetForegroundWindow(window);
+        let mut put = SetForegroundWindow(window).as_bool();
+        if !put {
+            // An input that moves nothing and presses nothing makes this program the one
+            // the last input came from.
+            let nothing = INPUT {
+                r#type: INPUT_MOUSE,
+                ..Default::default()
+            };
+            SendInput(&[nothing], size_of::<INPUT>() as i32);
+            put = SetForegroundWindow(window).as_bool();
+        }
         let _ = AttachThreadInput(own, front_thread, false);
+        put
     }
 }
 
-fn watch(process: u32, control: Option<&Control>, leaving: &AtomicBool, hold: &AtomicBool) {
+fn watch(
+    process: u32,
+    also: fn(u32) -> bool,
+    control: Option<&Control>,
+    leaving: &AtomicBool,
+    hold: &AtomicBool,
+) {
+    // Which other processes were asked about already, and whether they are LINE's.
+    let mut asked: Vec<(u32, bool)> = Vec::new();
     // The window the user worked in last, as a number: a handle may not cross threads.
     let mut users: Option<isize> = None;
     // Whether LINE is in front because the user wanted it there.
@@ -127,6 +149,8 @@ fn watch(process: u32, control: Option<&Control>, leaving: &AtomicBool, hold: &A
     let mut line_in_front = true;
     let mut last_click: Option<Instant> = None;
     let mut last_switch_key: Option<Instant> = None;
+    // Whether Windows refused to put the user's window back since LINE came in front.
+    let mut refused = false;
     let recent = |at: Option<Instant>| at.is_some_and(|at| at.elapsed() < ASKED);
     while !leaving.load(Ordering::SeqCst) {
         sleep(Duration::from_millis(10));
@@ -142,15 +166,36 @@ fn watch(process: u32, control: Option<&Control>, leaving: &AtomicBool, hold: &A
             continue;
         }
         let (owner, thread) = process_of(front);
-        if owner != process && owner != std::process::id() {
+        let lines = owner == process
+            || owner == std::process::id()
+            || match asked.iter().find(|(known, _)| *known == owner) {
+                Some((_, lines)) => *lines,
+                None => {
+                    if asked.len() > 200 {
+                        asked.clear();
+                    }
+                    asked.push((owner, also(owner)));
+                    asked.last().is_some_and(|(_, lines)| *lines)
+                }
+            };
+        if !lines {
             users = Some(front.0 as isize);
             line_in_front = false;
+            refused = false;
             continue;
         }
         if !line_in_front {
             // LINE came in front just now: by the user's doing, or by its own.
             line_in_front = true;
             asked_for = recent(last_click) || recent(last_switch_key);
+            if std::env::var_os("GLB_READER_TRACE").is_some() {
+                eprintln!(
+                    "front: LINE came in front (asked for by a click: {}, by keys: {}, a window to go back to: {})",
+                    recent(last_click),
+                    recent(last_switch_key),
+                    users.is_some()
+                );
+            }
         } else if recent(last_click) {
             // A click on LINE while it is in front: the user is there.
             asked_for = true;
@@ -159,8 +204,15 @@ fn watch(process: u32, control: Option<&Control>, leaving: &AtomicBool, hold: &A
         if asked_for || paused || hold.load(Ordering::SeqCst) {
             continue;
         }
-        if let Some(users) = users {
-            put_in_front(HWND(users as *mut _), thread);
+        if let Some(users) = users
+            && !put_in_front(HWND(users as *mut _), thread)
+        {
+            if !refused && std::env::var_os("GLB_READER_TRACE").is_some() {
+                eprintln!("front: Windows did not put the user's window back");
+            }
+            refused = true;
+            // Not many times a second for nothing.
+            sleep(Duration::from_millis(150));
         }
     }
 }

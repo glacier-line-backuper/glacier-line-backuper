@@ -67,6 +67,38 @@ enum Method {
 /// The device chosen on the command line.
 static DEVICE: std::sync::OnceLock<glb_line_reader::Device> = std::sync::OnceLock::new();
 
+/// One picture from standard input, read by macOS, as JSON on standard output.
+fn recognize(languages: &str, apart: bool) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Read;
+        let mut png = Vec::new();
+        std::io::stdin().read_to_end(&mut png)?;
+        let lines = glb_line_reader::macocr::Vision::new(languages)?.here(&png, apart)?;
+        println!("{}", glb_line_reader::macocr::to_json(&lines));
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (languages, apart);
+        anyhow::bail!("this is the text recognition of macOS, and this is not a Mac")
+    }
+}
+
+/// The recognizer `--ocr` names: `macos` is the one macOS brings along, anything else is how
+/// Tesseract is run.
+fn recognizer(how: &str, languages: &str) -> Result<Box<dyn glb_line_reader::ocr::Recognizer>> {
+    if how.trim().eq_ignore_ascii_case("macos") {
+        #[cfg(target_os = "macos")]
+        return Ok(Box::new(glb_line_reader::macocr::Vision::new(languages)?));
+        #[cfg(not(target_os = "macos"))]
+        anyhow::bail!("`--ocr macos` is the text recognition of macOS, and this is not a Mac");
+    }
+    Ok(Box::new(glb_line_reader::ocr::Tesseract::new(
+        how, languages,
+    )?))
+}
+
 fn connect_desktop() -> Result<(Box<dyn glb_line_reader::ui::Screen>, &'static str)> {
     glb_line_reader::connect(DEVICE.get().expect("set in main"))
 }
@@ -82,6 +114,17 @@ enum Command {
     /// Compare what LINE tells of its window with what can be read from a picture of it
     /// (Windows): shows only how far the two agree, nothing of what the chats say
     Compare,
+    /// Read the text in one PNG picture given on standard input with the recognition of
+    /// macOS, and write its lines as JSON: what the reader runs when it wants a picture read
+    /// by a program of its own
+    #[command(hide = true)]
+    Recognize {
+        #[arg(long, default_value = "chi_tra+eng")]
+        languages: String,
+        /// What is between spaces each for itself
+        #[arg(long)]
+        apart: bool,
+    },
     /// Read the chats and write one transcript file per chat into a folder
     Sync {
         /// The folder the transcripts go to
@@ -111,7 +154,8 @@ enum Command {
         /// of the screen (Android only; needs Tesseract). `auto`: the best that works here
         #[arg(long, value_enum, default_value_t = Method::Auto)]
         method: Method,
-        /// For `--method ocr`: how Tesseract is run
+        /// For `--method ocr` and `hybrid`: `macos` for the text recognition macOS brings
+        /// along, or how Tesseract is run
         #[arg(long, default_value = "tesseract", env = "GLB_OCR")]
         ocr: String,
         /// For `--method ocr`: the languages of the chats, as Tesseract names them
@@ -192,6 +236,7 @@ fn main() -> Result<()> {
     match cli.command {
         Command::Probe { unmasked } => probe(unmasked),
         Command::Compare => compare(),
+        Command::Recognize { languages, apart } => recognize(&languages, apart),
         Command::Sync {
             out,
             days,
@@ -445,6 +490,7 @@ fn sync(
             _ => Saving::Wanted,
         },
         known: state,
+        photos: !no_media,
     };
     if no_cover {
         // SAFETY: nothing else runs yet that could read the environment at the same time.
@@ -457,15 +503,37 @@ fn sync(
     let mut take = |chat: Chat| -> Result<()> {
         number += 1;
         match chat {
-            Chat::Saved { title, file } => report(
-                "chat",
-                serde_json::json!({
-                    "kind": "line-export",
-                    "file": file.file_name().map(|n| n.to_string_lossy().to_string()),
-                    "title": title,
-                    "utc_offset": clock.get(),
-                }),
-            ),
+            Chat::Saved {
+                title,
+                file,
+                pictures,
+            } => {
+                report(
+                    "chat",
+                    serde_json::json!({
+                        "kind": "line-export",
+                        "file": file.file_name().map(|n| n.to_string_lossy().to_string()),
+                        "title": title.clone(),
+                        "utc_offset": clock.get(),
+                    }),
+                );
+                // Pictures of its photos follow the chat they belong to.
+                if let Some(pictures) = pictures {
+                    let name = format!("chat-{number:04}-pictures.json");
+                    let partial = out.join(format!("{name}.part"));
+                    std::fs::write(&partial, serde_json::to_vec(&pictures)?)?;
+                    std::fs::rename(&partial, out.join(&name))?;
+                    report(
+                        "chat",
+                        serde_json::json!({
+                            "kind": "pictures",
+                            "file": name,
+                            "title": title,
+                            "utc_offset": clock.get(),
+                        }),
+                    );
+                }
+            }
             Chat::Read(transcript) => {
                 let name = format!("chat-{number:04}.json");
                 // Written under another name first: the backup must never pick up half a file.
@@ -579,16 +647,12 @@ fn sync(
             );
         };
         let phone = glb_line_reader::android::AndroidLine::connect(serial.clone())?;
-        let recognizer = glb_line_reader::ocr::Tesseract::new(&ocr.0, &ocr.1)?;
+        let recognizer = recognizer(&ocr.0, &ocr.1)?;
         let screen: Box<dyn glb_line_reader::ui::Screen> = if method == Method::Hybrid {
-            Box::new(glb_line_reader::ocr::HybridPhone::new(
-                phone,
-                Box::new(recognizer),
-            ))
+            Box::new(glb_line_reader::ocr::HybridPhone::new(phone, recognizer))
         } else {
             Box::new(glb_line_reader::ocr::RecognizedPhone::new(
-                phone,
-                Box::new(recognizer),
+                phone, recognizer,
             ))
         };
         (screen, "line-android")
