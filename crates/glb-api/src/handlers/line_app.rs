@@ -262,6 +262,54 @@ fn media_targets(
             }
         }
     }
+    // A chat saved on a computer has a file as a message that is the file's name, which the
+    // backup holds as text. Such a file belongs to the message of its minute that says its
+    // name; as above, only where as many say it as files were read.
+    let placed: std::collections::HashSet<usize> = targets.iter().map(|target| target.0).collect();
+    let mut named: HashMap<(chrono::NaiveDate, String, String), Vec<usize>> = HashMap::new();
+    for (index, line) in transcript.lines.iter().enumerate() {
+        let name = line
+            .media
+            .as_ref()
+            .filter(|media| media.kind == "file")
+            .and_then(|media| media.name.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        if let Some(name) = name.filter(|_| !placed.contains(&index)) {
+            named
+                .entry((line.date, line.time.clone(), name.to_string()))
+                .or_default()
+                .push(index);
+        }
+    }
+    for ((date, time, name), lines) in named {
+        let mut records: Vec<&glb_model::MessageRecord> = stored
+            .iter()
+            .filter(|record| record.deleted_at.is_none() && !record.unsent)
+            .filter(|record| {
+                let at = record.timestamp.naive_local();
+                at.date() == date && at.format("%H:%M").to_string() == time
+            })
+            .filter(|record| {
+                record.text.as_deref().is_some_and(|text| {
+                    let text = text.trim();
+                    text == name
+                        || text
+                            .strip_suffix(name.as_str())
+                            .is_some_and(|before| before.ends_with([' ', '\t']))
+                })
+            })
+            .collect();
+        records.sort_by_key(|record| record.seq);
+        if records.len() != lines.len() {
+            continue;
+        }
+        for (line, record) in lines.into_iter().zip(records) {
+            if record.media.is_none() {
+                targets.push((line, record.id.clone(), record.seq));
+            }
+        }
+    }
     targets.sort();
     targets
 }
@@ -948,6 +996,47 @@ mod tests {
         assert_eq!(
             media_targets(&transcript, &stored),
             [(3, "m4".to_string(), 4)]
+        );
+    }
+
+    #[test]
+    fn a_file_goes_to_the_message_that_says_its_name() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        let file = |time: &str, name: &str| TranscriptLine {
+            date: day,
+            time: time.to_string(),
+            sender: Some(String::new()),
+            text: format!("[檔案] {name}"),
+            media: Some(TranscriptMedia {
+                file: "media-0001-000.pdf".to_string(),
+                kind: "file".to_string(),
+                name: Some(name.to_string()),
+                preview: false,
+            }),
+        };
+        let transcript = Transcript {
+            title: "Amy".to_string(),
+            own_name: None,
+            lines: vec![file("14:23", "a report.pdf"), file("14:30", "gone.pdf")],
+        };
+        // What LINE for a computer saves of the chat: the file is a message of its name.
+        let text = "[LINE] Amy的聊天記錄\n\n2026/12/18\n14:22\tAmy\tsee this\n\
+                    14:23\tAmy\ta report.pdf\n14:23\tAmy\tnot a report.pdf at all\n";
+        let options = glb_collector_txt::ParseOptions {
+            tz_offset: FixedOffset::east_opt(0),
+            ..Default::default()
+        };
+        let mut stored = glb_collector_txt::parse_line_txt(text, None, &options)
+            .unwrap()
+            .messages;
+        for (seq, record) in stored.iter_mut().enumerate() {
+            record.seq = seq as u64 + 1;
+            record.id = format!("m{}", seq + 1);
+        }
+        // Only the message that is the name; a file no message names goes nowhere.
+        assert_eq!(
+            media_targets(&transcript, &stored),
+            [(0, "m2".to_string(), 2)]
         );
     }
 

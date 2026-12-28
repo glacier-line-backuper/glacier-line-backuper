@@ -1474,14 +1474,14 @@ impl<'a> Reader<'a> {
         number: usize,
     ) -> Result<Option<Transcript>> {
         let trace = std::env::var_os("GLB_READER_TRACE").is_some();
-        let saved = saved_files(&String::from_utf8_lossy(&std::fs::read(file)?));
+        let chat = String::from_utf8_lossy(&std::fs::read(file)?).to_string();
+        let saved = saved_files(&chat);
         // What of the saved chat stands for a file or a sticker, the newest first. Which row
         // on screen is which of them is told by going through both in step.
         let images: Vec<(NaiveDate, String, &'static str)> = saved.into_iter().rev().collect();
-        if !images
-            .iter()
-            .any(|message| matches!(message.2, "image" | "video"))
-        {
+        // (A file sent is written into the saved chat by its name, so whether there are any
+        // cannot be told from it: the walk is made whenever the chat is not empty.)
+        if chat.lines().count() < 3 {
             return Ok(None);
         }
         // How far into them the walk is.
@@ -1616,6 +1616,93 @@ impl<'a> Reader<'a> {
                         .iter()
                         .any(|word| part.starts_with(word))
                 });
+                if stands_for(word) == Some("file") && !of_a_video {
+                    // "file, name.pdf, 49.7 KB": the saved chat has the name as the message.
+                    // Around the name LINE may say more (whether it has the file, how large
+                    // it is), and a name may hold a comma itself: of what the row may mean
+                    // by its name, the longest that the saved chat has at this minute.
+                    let rest = text.split_once(", ").map_or("", |(_, rest)| rest);
+                    let after = rest.split_once(", ").map_or(rest, |(_, after)| after);
+                    let minute = time.format("%H:%M").to_string();
+                    // The walk goes back in time: the day is the latest one not after the
+                    // message met last.
+                    let not_after = lines.last().map_or(self.today, |line: &Line| line.date);
+                    let found = [
+                        rest,
+                        after,
+                        rest.rsplit_once(", ").map_or(rest, |(before, _)| before),
+                        after.rsplit_once(", ").map_or(after, |(before, _)| before),
+                    ]
+                    .into_iter()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .find_map(|name| {
+                        days_of_named(&chat, &minute, name)
+                            .into_iter()
+                            .find(|day| *day <= not_after)
+                            .map(|day| (day, name))
+                    });
+                    let name = found.map_or(rest, |found| found.1);
+                    let day = found.map(|found| found.0);
+                    let Some(day) = day.filter(|_| !name.is_empty()) else {
+                        if trace {
+                            eprintln!(
+                                "photos: a file at {minute} is not in the saved chat: {:?} of {:?}",
+                                crate::mask(name),
+                                crate::mask(&text)
+                            );
+                        }
+                        continue;
+                    };
+                    if self.options.since.is_some_and(|since| day < since)
+                        || self.control.stopping()
+                        || taken >= most
+                    {
+                        break 'walk;
+                    }
+                    let kept = format!("media-{number:04}-{:03}", lines.len());
+                    let mut media = None;
+                    match self.screen.file_of_row(
+                        row.handle,
+                        sender == parse::Sender::Me,
+                        &folder,
+                        &kept,
+                        name,
+                        day,
+                    ) {
+                        Ok(Some(file)) => {
+                            taken += 1;
+                            media = Some(Media {
+                                file: file
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_default(),
+                                kind: "file",
+                                name: Some(name.to_string()),
+                                preview: false,
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            if trace {
+                                eprintln!("file: {error:#}");
+                            }
+                        }
+                    }
+                    if trace {
+                        eprintln!("photos: a file at {minute}, saved: {}", media.is_some());
+                    }
+                    lines.push(Line {
+                        date: day,
+                        time: minute,
+                        sender: Some(String::new()),
+                        text: format!("[檔案] {name}"),
+                        id: None,
+                        at: None,
+                        media,
+                    });
+                    continue;
+                }
                 let told = match stands_for(word) {
                     _ if of_a_video => Told::Picture,
                     Some("image" | "video") => Told::Picture,
@@ -2297,6 +2384,38 @@ mod tests {
     }
 }
 
+/// The days on which a chat LINE saved as text has a message at `minute` that is `name`, the
+/// name of a file: the latest first.
+fn days_of_named(chat: &str, minute: &str, name: &str) -> Vec<NaiveDate> {
+    let mut day = None;
+    let mut found = Vec::new();
+    for line in chat.trim_start_matches('\u{feff}').lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(date) = line
+            .split(['\t', ' ', '('])
+            .next()
+            .and_then(parse::parse_date)
+        {
+            day = Some(date);
+            continue;
+        }
+        let (Some(day), Some(c)) = (day, RE_SAVED_LINE.captures(line)) else {
+            continue;
+        };
+        let at = parse::parse_clock(&c["time"]).map(|time| time.format("%H:%M").to_string());
+        let rest = c["rest"].trim_end();
+        let named = rest
+            .strip_suffix(name)
+            .is_some_and(|before| before.is_empty() || before.ends_with(['\t', ' ']));
+        if at.as_deref() == Some(minute) && named {
+            found.push(day);
+        }
+    }
+    found.reverse();
+    found.dedup();
+    found
+}
+
 /// What LINE says a row of a chat is, as far as it matters for telling which message of the
 /// saved chat it is.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2543,6 +2662,22 @@ mod walk_tests {
         assert_eq!(known_rows(&last, &now, Some(310.0)), Some((2, 304.0)));
         // The turn before had not arrived yet.
         assert_eq!(known_rows(&last, &now, Some(155.0)), Some((2, 304.0)));
+    }
+
+    #[test]
+    fn a_file_is_found_in_the_saved_chat_by_its_name_and_minute() {
+        let chat = "2026.12.12 星期六\n10:05 Amy a report.pdf\n10:05 Amy another report.pdf\n\
+                    2026.12.18 星期五\n10:05 Amy a report.pdf\n10:06 Amy a report.pdf\n";
+        let days = days_of_named(chat, "10:05", "a report.pdf");
+        assert_eq!(
+            days,
+            vec![
+                NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 12, 12).unwrap()
+            ]
+        );
+        assert!(days_of_named(chat, "10:05", "report.pdf").len() == 2);
+        assert!(days_of_named(chat, "10:07", "a report.pdf").is_empty());
     }
 
     #[test]

@@ -732,9 +732,40 @@ fn photo(out: &std::path::Path, own: bool) -> Result<()> {
                 && row.frame.y >= list.y
                 && row.frame.bottom() <= list.bottom()
         })
-        .expect("a photo wholly in view");
+        .or_else(|| {
+            rows.iter().find(|row| {
+                row.text()
+                    .split(", ")
+                    .any(|part| ["檔案", "File"].contains(&part))
+                    && row.frame.y >= list.y
+                    && row.frame.bottom() <= list.bottom()
+            })
+        })
+        .expect("a photo or a file wholly in view");
     std::fs::create_dir_all(out)?;
     let started = std::time::Instant::now();
+    let is_file = row
+        .text()
+        .split(", ")
+        .any(|part| ["檔案", "File"].contains(&part));
+    if is_file {
+        let own = own
+            || ["檔案, ", "File, "]
+                .iter()
+                .any(|word| row.text().starts_with(word));
+        let today = chrono::Local::now().date_naive();
+        match mac.file_of_row(row.handle, own, out, "file-test", "", today)? {
+            Some(file) => println!(
+                "saved a file ending in {:?} of {} bytes in {:.1} s",
+                file.extension(),
+                std::fs::metadata(&file)?.len(),
+                started.elapsed().as_secs_f64()
+            ),
+            None => println!("no file saved"),
+        }
+        mac.end();
+        return Ok(());
+    }
     // A message of one's own begins with what it is, not with who sent it.
     let own = own
         || ["照片, ", "Photo, "]

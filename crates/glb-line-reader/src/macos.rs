@@ -270,6 +270,38 @@ fn app_in_front(except: i32) -> Option<Cf> {
     (pid != except).then_some(app)
 }
 
+/// A file LINE has fetched already, copied into `folder` under `name` with its own ending.
+/// For such a file LINE offers no "save as", only to show the folder it put it in: the
+/// downloads folder of the user, under the name it was sent as. A file of that name there is
+/// taken for it only if it was written on the day the message was sent or later; a file put
+/// there before cannot be the one LINE fetched.
+fn fetched_file(
+    sent_as: &str,
+    not_before: chrono::NaiveDate,
+    folder: &Path,
+    name: &str,
+) -> Option<PathBuf> {
+    // A name and nothing else: what a message says must not point anywhere.
+    let plain = Path::new(sent_as).file_name()?.to_str()?;
+    if plain != sent_as || sent_as.starts_with('.') {
+        return None;
+    }
+    let found = PathBuf::from(std::env::var_os("HOME")?)
+        .join("Downloads")
+        .join(plain);
+    let about = std::fs::metadata(&found).ok()?;
+    let written: chrono::DateTime<chrono::Local> = about.modified().ok()?.into();
+    if !about.is_file() || written.date_naive() < not_before {
+        return None;
+    }
+    let kept = match found.extension() {
+        Some(ending) => folder.join(name).with_extension(ending),
+        None => folder.join(name),
+    };
+    std::fs::copy(&found, &kept).ok()?;
+    Some(kept)
+}
+
 /// Whether the screen of this Mac is locked. Behind a locked screen no app tells what its
 /// windows show and none takes a click or a key: every question waits until it times out.
 fn screen_is_locked() -> bool {
@@ -696,6 +728,15 @@ impl MacLine {
 
 use crate::line::SAVE_CHAT_LABELS;
 
+/// "Save as" in the menu of a message, in the languages LINE for Mac is shown in.
+const SAVE_AS_LABELS: [&str; 6] = [
+    "另存新檔",
+    "另存为",
+    "名前を付けて保存",
+    "Save as",
+    "Save As",
+    "Save as...",
+];
 const KEY_S: u16 = 1;
 const KEY_W: u16 = 13;
 const KEY_G: u16 = 5;
@@ -978,29 +1019,8 @@ impl MacLine {
         if self.viewer(home).is_some() {
             return Ok(None);
         }
-        let row = self.element(handle)?;
-        let place = pair_attribute(row, "AXPosition", AX_VALUE_POINT);
-        let size = pair_attribute(row, "AXSize", AX_VALUE_SIZE);
-        let (left, right) = (place.a, place.a + size.a);
-        // Only what of the row is inside its list can be clicked.
-        let list = self
-            .lists
-            .iter()
-            .map(|(frame, _)| *frame)
-            .find(|list| list.x <= left + 1.0 && left < list.x + list.width);
-        let (top, bottom) = match list {
-            Some(list) => (place.b.max(list.y), (place.b + size.b).min(list.bottom())),
-            None => (place.b, place.b + size.b),
-        };
-        if bottom - top < 40.0 {
+        let Some((y, places)) = self.place_in_row(handle, own)? else {
             return Ok(None);
-        }
-        let y = top + (bottom - top) * 0.55;
-        // The photo is at the side of who sent it.
-        let places = if own {
-            [right - 110.0, right - 220.0]
-        } else {
-            [left + 120.0, left + 230.0]
         };
         let mut viewer = None;
         'places: for x in places {
@@ -1045,6 +1065,127 @@ impl MacLine {
                 break;
             }
             pause(150);
+        }
+        saved
+    }
+
+    /// Where in a row what it shows can be clicked: how far down the screen, and two places
+    /// across to try. `None` where too little of the row is inside its list.
+    fn place_in_row(&mut self, handle: usize, own: bool) -> Result<Option<(f64, [f64; 2])>> {
+        let row = self.element(handle)?;
+        let place = pair_attribute(row, "AXPosition", AX_VALUE_POINT);
+        let size = pair_attribute(row, "AXSize", AX_VALUE_SIZE);
+        let (left, right) = (place.a, place.a + size.a);
+        // Only what of the row is inside its list can be clicked.
+        let list = self
+            .lists
+            .iter()
+            .map(|(frame, _)| *frame)
+            .find(|list| list.x <= left + 1.0 && left < list.x + list.width);
+        let (top, bottom) = match list {
+            Some(list) => (place.b.max(list.y), (place.b + size.b).min(list.bottom())),
+            None => (place.b, place.b + size.b),
+        };
+        if bottom - top < 40.0 {
+            return Ok(None);
+        }
+        let y = top + (bottom - top) * 0.55;
+        // What a message shows is at the side of who sent it.
+        Ok(Some((
+            y,
+            if own {
+                [right - 110.0, right - 220.0]
+            } else {
+                [left + 120.0, left + 230.0]
+            },
+        )))
+    }
+
+    /// Have LINE save the file a row of the open chat stands for, into `folder` under `name`:
+    /// through "save as" of the menu the row opens. `Ok(None)` where the menu has no such
+    /// item (LINE has fetched the file already and offers its folder only) or LINE has the
+    /// file no more.
+    fn save_file(
+        &mut self,
+        handle: usize,
+        own: bool,
+        folder: &Path,
+        name: &str,
+    ) -> Result<Option<PathBuf>> {
+        let trace = std::env::var_os("GLB_READER_TRACE").is_some();
+        let Some((y, places)) = self.place_in_row(handle, own)? else {
+            return Ok(None);
+        };
+        self.click(places[0], y, false, true)?;
+        // The items of a menu take a moment to get their names.
+        let mut menu_is_up = false;
+        let mut item = None;
+        for _ in 0..6 {
+            pause(300);
+            let menus = self.read_other_windows();
+            let items: Vec<&Node> = menus
+                .iter()
+                .flat_map(|menu| menu.walk())
+                .filter(|node| node.role == Role::Button && !node.text().is_empty())
+                .collect();
+            menu_is_up = items.len() > 1;
+            item = items
+                .iter()
+                .find(|node| SAVE_AS_LABELS.contains(&node.text()))
+                .map(|node| (node.handle, node.frame));
+            if item.is_some() {
+                break;
+            }
+        }
+        let Some(item) = item else {
+            if trace {
+                eprintln!("file: the menu of the row (up: {menu_is_up}) has no \"save as\"");
+            }
+            // Only a menu takes the key: without one it would close the chat.
+            if menu_is_up {
+                self.key(KEY_ESCAPE, 0, true)?;
+                pause(300);
+            }
+            return Ok(None);
+        };
+        // The item of this menu does not always take being pressed by name: if the menu is
+        // still up after it, the item is clicked where it is.
+        let (item, at) = item;
+        pause(200);
+        let _ = self.press(item);
+        pause(500);
+        let still_up = self
+            .read_other_windows()
+            .iter()
+            .flat_map(|menu| menu.walk())
+            .any(|node| SAVE_AS_LABELS.contains(&node.text()));
+        if still_up {
+            self.click(at.x + at.width / 2.0, at.y + at.height / 2.0, false, false)?;
+        }
+        let mut saved = self.save_through_panel(folder, name).map(Some);
+        if trace && saved.is_err() {
+            let windows: Vec<String> = self
+                .read_other_windows()
+                .iter()
+                .map(|window| {
+                    format!(
+                        "{:.0}x{:.0} with {} parts",
+                        window.frame.width,
+                        window.frame.height,
+                        window.walk().len()
+                    )
+                })
+                .collect();
+            eprintln!("file: no panel (menu still up: {still_up}); windows now: {windows:?}");
+        }
+        if saved.is_err() {
+            self.dismiss_sheets();
+            if self.close_notice() {
+                if trace {
+                    eprintln!("file: LINE said it has it no more");
+                }
+                saved = Ok(None);
+            }
         }
         saved
     }
@@ -1232,6 +1373,21 @@ impl Screen for MacLine {
         name: &str,
     ) -> Result<Option<PathBuf>> {
         self.save_photo(handle, own, folder, name)
+    }
+
+    fn file_of_row(
+        &mut self,
+        handle: usize,
+        own: bool,
+        folder: &Path,
+        name: &str,
+        sent_as: &str,
+        not_before: chrono::NaiveDate,
+    ) -> Result<Option<PathBuf>> {
+        if let Some(saved) = self.save_file(handle, own, folder, name)? {
+            return Ok(Some(saved));
+        }
+        Ok(fetched_file(sent_as, not_before, folder, name))
     }
 
     fn save_chat(&mut self, folder: &Path, name: &str) -> Result<Option<PathBuf>> {

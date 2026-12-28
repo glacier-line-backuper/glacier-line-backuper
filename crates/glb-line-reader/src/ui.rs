@@ -142,6 +142,23 @@ pub trait Screen {
         Ok(None)
     }
 
+    /// Have the app save the file the row `handle` of the open chat stands for, into `folder`
+    /// under `name` with the ending the app gives it. `sent_as` is the name the file was sent
+    /// under and `not_before` the day it was sent, by which a file the app has fetched
+    /// already is found where the app puts such files. `Ok(None)` where this device cannot
+    /// do that or the file is not to be had.
+    fn file_of_row(
+        &mut self,
+        _handle: usize,
+        _own: bool,
+        _folder: &Path,
+        _name: &str,
+        _sent_as: &str,
+        _not_before: chrono::NaiveDate,
+    ) -> Result<Option<PathBuf>> {
+        Ok(None)
+    }
+
     /// How far the rows of the list had moved down the screen, by the last [`Screen::scroll`],
     /// when the screen was last looked at: where the device tells, which is more exact than
     /// what can be worked out from the rows.
