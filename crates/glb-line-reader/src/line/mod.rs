@@ -1758,6 +1758,7 @@ impl<'a> Reader<'a> {
                 }
                 let name = format!("media-{number:04}-{:03}", lines.len());
                 let mut media = None;
+                let mut saved_before = false;
                 match self.screen.photo_of_row(
                     row.handle,
                     sender == parse::Sender::Me,
@@ -1776,6 +1777,27 @@ impl<'a> Reader<'a> {
                             preview: false,
                         });
                     }
+                    Ok(None) if self.screen.saved_before() => saved_before = true,
+                    // Where the app offers no saving, a picture of how it shows the photo.
+                    Ok(None) if *kind == "image" => {
+                        if let Ok(Some(file)) = self.screen.photo_pictured_of_row(
+                            row.handle,
+                            sender == parse::Sender::Me,
+                            &folder,
+                            &name,
+                        ) {
+                            taken += 1;
+                            media = Some(Media {
+                                file: file
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_default(),
+                                kind,
+                                name: None,
+                                preview: true,
+                            });
+                        }
+                    }
                     Ok(None) => {}
                     Err(error) => {
                         if trace {
@@ -1785,7 +1807,11 @@ impl<'a> Reader<'a> {
                 }
                 // LINE keeps photos for a time only. Where several in a row are not to be
                 // had, the older ones are not either, and each would cost its seconds.
-                not_had = if media.is_some() { 0 } else { not_had + 1 };
+                not_had = if media.is_some() || saved_before {
+                    0
+                } else {
+                    not_had + 1
+                };
                 let give_up = not_had >= PHOTOS_NOT_HAD;
                 lines.push(Line {
                     date: *day,

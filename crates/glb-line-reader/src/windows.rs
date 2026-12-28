@@ -31,8 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, FindWindowExW, GetClassNameW, GetDlgCtrlID, GetForegroundWindow,
     GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
     SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
-    SetWindowPos, ShowWindow, WM_CLOSE, WM_COMMAND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETTEXT, WindowFromPoint,
+    SetWindowPos, ShowWindow, WM_CLOSE, WM_COMMAND, WM_GETTEXT, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETTEXT, WindowFromPoint,
 };
 use windows::core::{BOOL, BSTR, PCWSTR, w};
 
@@ -75,6 +75,17 @@ pub struct WinLine {
     viewer_home: Option<(i32, i32)>,
     /// Where pictures of rows are kept with what LINE tells of them, if asked for.
     pieces: Option<crate::pieces::Pieces>,
+    /// Whether LINE had saved the file of the row last asked for before, and so offers no
+    /// saving of it again.
+    saved_before: bool,
+    /// What LINE has laid over the top of the message list in the latest reading: the
+    /// announcements of a chat, which open into a panel that covers much of it.
+    covers: Vec<Frame>,
+    /// Whether a panel over the list was told of already, for the chat that is open.
+    cover_told: bool,
+    /// Whether the row last asked for its photo had no line of links under it: a chat of a
+    /// kind in which LINE offers no saving.
+    no_links: bool,
 }
 
 fn text(value: windows::core::Result<BSTR>) -> String {
@@ -132,6 +143,10 @@ impl WinLine {
                 viewer_home: None,
                 pieces: crate::pieces::Pieces::from_env(),
                 title_bar: 0.0,
+                no_links: false,
+                saved_before: false,
+                covers: Vec::new(),
+                cover_told: false,
             })
         }
     }
@@ -345,7 +360,9 @@ impl WinLine {
             else {
                 return Ok(true);
             };
-            let margin = f64::from(frame.bottom - frame.top) / 2.0;
+            let list = self.free(*list);
+            let list = &list;
+            let margin = (f64::from(frame.bottom - frame.top) / 2.0).min(list.height / 2.0 - 1.0);
             let off = if y < list.y + margin {
                 y - (list.y + margin)
             } else if y > list.bottom() - margin {
@@ -564,6 +581,287 @@ impl WinLine {
         }
     }
 
+    /// The part of a list nothing lies over: LINE lays the announcements of a chat over the
+    /// top of its messages, and opened they cover much of the list. A turn of the wheel or a
+    /// click there would go to them, not to the list.
+    fn free(&self, list: Frame) -> Frame {
+        let top = self
+            .covers
+            .iter()
+            .filter(|cover| {
+                cover.y < list.y + 2.0
+                    && cover.bottom() > list.y
+                    && cover.x < list.x + list.width
+                    && cover.x + cover.width > list.x
+            })
+            .map(Frame::bottom)
+            .fold(list.y, f64::max)
+            .min(list.bottom());
+        Frame {
+            x: list.x,
+            y: top,
+            width: list.width,
+            height: list.bottom() - top,
+        }
+    }
+
+    /// Bring the foot of a row, where LINE draws the links for saving, into view by turning
+    /// the wheel over its list. Whether it is in view then.
+    fn foot_into_view(&self, handle: usize) -> Result<bool> {
+        let element = self.element(handle)?;
+        for _ in 0..60 {
+            // SAFETY: as in `connect`.
+            let frame = unsafe { element.CurrentBoundingRectangle()? };
+            let x = f64::from(frame.left + frame.right) / 2.0;
+            let Some(list) = self
+                .lists
+                .iter()
+                .find(|list| x >= list.x && x < list.x + list.width)
+            else {
+                return Ok(false);
+            };
+            let list = self.free(*list);
+            let list = &list;
+            if list.height < FOOT + 40.0 {
+                return Ok(false);
+            }
+            let foot = f64::from(frame.bottom);
+            let off = if foot - FOOT < list.y {
+                foot - FOOT - list.y
+            } else if foot > list.bottom() + 0.5 {
+                // (The last row of a chat ends where the list ends.)
+                foot - list.bottom()
+            } else {
+                return Ok(true);
+            };
+            let notches = (off.abs() / 150.0).ceil().clamp(1.0, 12.0) as isize;
+            let turn = if off < 0.0 { 120 } else { -120 } * notches;
+            let (cx, cy) = (
+                (list.x + list.width / 2.0) as isize,
+                (list.y + list.height / 2.0) as isize,
+            );
+            // SAFETY: as in `file_dialog`.
+            unsafe {
+                PostMessageW(
+                    Some(self.hwnd),
+                    WM_MOUSEWHEEL,
+                    WPARAM(((turn & 0xffff) << 16) as usize),
+                    LPARAM((cy << 16) | (cx & 0xffff)),
+                )?;
+            }
+            sleep(Duration::from_millis(150));
+        }
+        Ok(false)
+    }
+
+    /// Where on the screen the "Save as" under a row is, by a picture of LINE's window: LINE
+    /// tells nothing of those links to UI Automation.
+    fn save_link(&self, handle: usize) -> Result<Option<Under>> {
+        // SAFETY: as in `connect`.
+        let row = unsafe { self.element(handle)?.CurrentBoundingRectangle()? };
+        let picture = crate::winocr::picture_at(self.hwnd, 1)?;
+        let (left, top) = (picture.place.left, picture.place.top);
+        let within = |value: i32, most: i32| value.clamp(0, most) as usize;
+        // Only what lies in the list: above it LINE may show something else.
+        let x = f64::from(row.left + row.right) / 2.0;
+        let list_top = self
+            .lists
+            .iter()
+            .find(|list| x >= list.x && x < list.x + list.width)
+            .map_or(row.top, |list| self.free(*list).y as i32);
+        let band = crate::links::Band {
+            left: within(row.left - left, picture.width),
+            right: within(row.right - left, picture.width),
+            top: within(
+                (row.bottom - FOOT as i32).max(list_top) - top,
+                picture.height,
+            ),
+            bottom: within(row.bottom - top, picture.height),
+        };
+        let found = crate::links::links(&picture.points, picture.width as usize, band);
+        if found.is_none() && std::env::var_os("GLB_READER_TRACE").is_some() {
+            eprintln!(
+                "windows: under the row, {}",
+                crate::links::told(&picture.points, picture.width as usize, band)
+            );
+        }
+        // The place in the picture becomes the place on the screen.
+        Ok(found.map(|found| match found {
+            crate::links::Links::SaveAs(x, y) => Under::SaveAs(Frame {
+                x: f64::from(left) + x as f64,
+                y: f64::from(top) + y as f64,
+                width: 0.0,
+                height: 0.0,
+            }),
+            crate::links::Links::Saved => Under::Saved,
+        }))
+    }
+
+    /// Close the windows of LINE's that were not there `before`: a notice that something
+    /// cannot be saved, or whatever else a click brought up.
+    fn close_new(&self, before: &[HWND]) -> bool {
+        let mut closed = false;
+        for (top, _, _) in self.tops() {
+            if !before.contains(&top) {
+                closed = true;
+                // SAFETY: as in `file_dialog`.
+                let _ = unsafe { PostMessageW(Some(top), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+        }
+        closed
+    }
+
+    /// Have LINE save what a row of the open chat stands for (a photo, a video, a file) as the
+    /// file it is, through the "Save as" LINE draws under the row and the file dialog that
+    /// follows. `Ok(None)` where the row has no such link or LINE does not have the file any
+    /// more.
+    fn save_row(&mut self, handle: usize, folder: &Path, name: &str) -> Result<Option<PathBuf>> {
+        self.no_links = false;
+        self.saved_before = false;
+        if self.file_dialog().is_some() {
+            self.tidy();
+        }
+        if !self.foot_into_view(handle)? {
+            trace("the foot of the row did not come into view");
+            return Ok(None);
+        }
+        // The list may still be moving: a second and a third look.
+        let mut link = None;
+        for _ in 0..3 {
+            sleep(Duration::from_millis(250));
+            link = self.save_link(handle)?;
+            if link.is_some() {
+                break;
+            }
+        }
+        let link = match link {
+            Some(Under::SaveAs(place)) => place,
+            Some(Under::Saved) => {
+                self.saved_before = true;
+                trace("LINE has saved the file of that row before and offers no saving again");
+                return Ok(None);
+            }
+            None => {
+                self.no_links = true;
+                trace("no links for saving under the row");
+                return Ok(None);
+            }
+        };
+        let before: Vec<HWND> = self.tops().into_iter().map(|top| top.0).collect();
+        self.click_in(self.hwnd, link, false)?;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let dialog = loop {
+            if let Some(dialog) = self.file_dialog()
+                && name_field(dialog).is_some()
+            {
+                break dialog;
+            }
+            if Instant::now() > deadline {
+                let notice = self.close_new(&before);
+                self.tidy();
+                trace(if notice {
+                    "LINE answered with a notice, not with the dialog for saving"
+                } else {
+                    "LINE did not ask where to save"
+                });
+                return Ok(None);
+            }
+            sleep(Duration::from_millis(100));
+        };
+        let field =
+            name_field(dialog).context("the dialog for saving has no field for the name")?;
+        // The name LINE proposes tells what kind of file it is.
+        let mut ending = None;
+        for _ in 0..10 {
+            let mut proposed = [0u16; 520];
+            // SAFETY: the buffer outlives the call, which is told how long it is.
+            let length = unsafe {
+                SendMessageW(
+                    field,
+                    WM_GETTEXT,
+                    Some(WPARAM(proposed.len())),
+                    Some(LPARAM(proposed.as_mut_ptr() as isize)),
+                )
+            }
+            .0;
+            let length = usize::try_from(length).unwrap_or(0).min(proposed.len());
+            let proposed = String::from_utf16_lossy(&proposed[..length]);
+            ending = Path::new(proposed.trim())
+                .extension()
+                .map(|ending| ending.to_string_lossy().to_lowercase())
+                .filter(|ending| {
+                    (1..=5).contains(&ending.len())
+                        && ending.chars().all(|c| c.is_ascii_alphanumeric())
+                });
+            if ending.is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(150));
+        }
+        let Some(ending) = ending else {
+            trace("the name LINE proposed tells no kind of file");
+            self.answer(dialog, DIALOG_CANCEL)?;
+            return Ok(None);
+        };
+        let target = folder.join(format!("{name}.{ending}"));
+        let _ = std::fs::remove_file(&target);
+        let wide: Vec<u16> = plain_path(&target).encode_utf16().chain([0]).collect();
+        // SAFETY: `wide` ends with a zero and lives until the call has returned.
+        unsafe {
+            SendMessageW(
+                field,
+                WM_SETTEXT,
+                Some(WPARAM(0)),
+                Some(LPARAM(wide.as_ptr() as isize)),
+            );
+        }
+        self.answer(dialog, DIALOG_SAVE)?;
+        // The file is there once it has stopped growing and the dialog is gone. LINE may have
+        // to fetch it first; where it cannot, it says so in a window of its own.
+        let started = Instant::now();
+        let mut last = None;
+        let mut still = 0;
+        loop {
+            sleep(Duration::from_millis(300));
+            let size = std::fs::metadata(&target).map(|m| m.len()).ok();
+            let dialog = self.file_dialog();
+            if dialog.is_some_and(|open| name_field(open).is_none()) {
+                // Not the file dialog any more, but a notice on top of it.
+                self.tidy();
+                let _ = std::fs::remove_file(&target);
+                trace("Windows would not save the file there");
+                return Ok(None);
+            }
+            if dialog.is_none() {
+                still = if size.is_some_and(|size| size > 0) && size == last {
+                    still + 1
+                } else {
+                    0
+                };
+                if still >= 2 {
+                    self.close_new(&before);
+                    return Ok(Some(target));
+                }
+                if size.is_none() && self.tops().iter().any(|top| !before.contains(&top.0)) {
+                    self.close_new(&before);
+                    trace("LINE answered with a notice: the file is not to be had");
+                    return Ok(None);
+                }
+            }
+            last = size;
+            let waited = started.elapsed();
+            if (size.is_none() && waited > Duration::from_secs(45))
+                || waited > Duration::from_secs(240)
+            {
+                self.tidy();
+                self.close_new(&before);
+                let _ = std::fs::remove_file(&target);
+                trace("LINE did not save the file");
+                return Ok(None);
+            }
+        }
+    }
+
     /// Answer a dialog as its Save or its Cancel button would. Told to the dialog itself and
     /// not as a click on the button: a click only counts while the dialog is in front.
     fn answer(&self, dialog: HWND, button: usize) -> Result<()> {
@@ -592,6 +890,20 @@ impl WinLine {
         }
     }
 }
+
+/// What LINE calls the panel with the announcements of a chat, which lies over the top of
+/// its messages.
+const ANNOUNCEMENTS: &str = "ChatAnnouncementPanel";
+
+/// What LINE has drawn under a row: the link that saves it, with its place on the screen, or
+/// the line that says LINE has saved it before.
+enum Under {
+    SaveAs(Frame),
+    Saved,
+}
+
+/// How far above the end of a row the links for saving are looked for.
+const FOOT: f64 = 64.0;
 
 /// The kind of window LINE shows one photo or video in.
 const VIEWER_WINDOW: &str = "MediaViewerWindow";
@@ -717,6 +1029,12 @@ impl Screen for WinLine {
             .filter(|n| n.role == Role::List && n.frame.width > 50.0 && n.frame.height > 50.0)
             .map(|n| n.frame)
             .collect();
+        self.covers = root
+            .walk()
+            .into_iter()
+            .filter(|n| n.native_role == ANNOUNCEMENTS && n.frame.height > 1.0)
+            .map(|n| n.frame)
+            .collect();
         // The strip at the top with the buttons of the window itself stays the user's.
         let top = root.frame.y;
         self.title_bar = root
@@ -751,6 +1069,7 @@ impl Screen for WinLine {
     }
 
     fn reading_chat(&mut self, title: &str) {
+        self.cover_told = false;
         if let Some(pieces) = &mut self.pieces {
             pieces.reading(title);
         }
@@ -785,6 +1104,18 @@ impl Screen for WinLine {
     /// it: told to LINE's window as messages, which leaves the pointer and the keyboard to the
     /// user.
     fn scroll(&mut self, list: Frame, distance: f64) -> Result<bool> {
+        let whole = list;
+        let list = self.free(list);
+        if list.height < whole.height - 8.0 && !self.cover_told {
+            self.cover_told = true;
+            trace(&format!(
+                "something lies over the top of the list: {:.0} of {:.0} are free",
+                list.height, whole.height
+            ));
+        }
+        if list.height < 24.0 {
+            return Ok(false);
+        }
         let at = (
             (list.x + list.width / 2.0) as isize,
             (list.y + list.height / 2.0) as isize,
@@ -815,13 +1146,56 @@ impl Screen for WinLine {
         true
     }
 
+    fn keeps_photos_whole(&self) -> bool {
+        true
+    }
+
     fn photo_of_row(
+        &mut self,
+        handle: usize,
+        _own: bool,
+        folder: &Path,
+        name: &str,
+    ) -> Result<Option<PathBuf>> {
+        let outcome = self.save_row(handle, folder, name);
+        if outcome.is_err() {
+            self.tidy();
+        }
+        outcome
+    }
+
+    fn file_of_row(
+        &mut self,
+        handle: usize,
+        _own: bool,
+        folder: &Path,
+        name: &str,
+        _sent_as: &str,
+        _not_before: chrono::NaiveDate,
+    ) -> Result<Option<PathBuf>> {
+        let outcome = self.save_row(handle, folder, name);
+        if outcome.is_err() {
+            self.tidy();
+        }
+        outcome
+    }
+
+    fn saved_before(&self) -> bool {
+        self.saved_before
+    }
+
+    fn photo_pictured_of_row(
         &mut self,
         handle: usize,
         own: bool,
         folder: &Path,
         name: &str,
     ) -> Result<Option<PathBuf>> {
+        // Only where LINE offers no saving: a photo it would not save any more shows
+        // nothing worth a picture either.
+        if !self.no_links {
+            return Ok(None);
+        }
         let viewers = |line: &Self| -> Vec<(HWND, IUIAutomationElement)> {
             line.tops()
                 .into_iter()
@@ -979,7 +1353,13 @@ impl Screen for WinLine {
     }
 
     fn save_chat(&mut self, folder: &Path, name: &str) -> Result<Option<PathBuf>> {
-        let outcome = self.save_open_chat(folder, name);
+        let mut outcome = self.save_open_chat(folder, name);
+        if matches!(outcome, Ok(None)) {
+            // Right after a chat has been opened LINE may not open its menu yet: once more.
+            trace("the chat's menu gave no saving: one more try");
+            sleep(Duration::from_millis(2500));
+            outcome = self.save_open_chat(folder, name);
+        }
         if outcome.is_err() {
             self.tidy();
         }

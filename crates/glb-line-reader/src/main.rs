@@ -187,7 +187,8 @@ enum Command {
         #[arg(long, default_value_t = 300.0)]
         scroll: f64,
     },
-    /// Have LINE save the first photo wholly in view of the open chat (diagnosis, Mac only)
+    /// Have LINE save the first photo wholly in view of the open chat (diagnosis, Mac and
+    /// Windows)
     Photo {
         /// The folder the photo goes to
         out: std::path::PathBuf,
@@ -707,9 +708,57 @@ fn rows(_: Option<usize>, _: u32, _: f64) -> Result<()> {
     anyhow::bail!("only on a Mac")
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn photo(_: &std::path::Path, _: bool) -> Result<()> {
-    anyhow::bail!("only on a Mac")
+    anyhow::bail!("only on a Mac or on Windows")
+}
+
+/// The lowest row wholly in view of the open chat that LINE draws links for saving under,
+/// saved through them.
+#[cfg(windows)]
+fn photo(out: &std::path::Path, _: bool) -> Result<()> {
+    use anyhow::Context as _;
+    use glb_line_reader::ui::Screen;
+    let mut line = glb_line_reader::windows::WinLine::connect()?;
+    line.begin()?;
+    let root = line.read()?;
+    let list = glb_line_reader::line::Window::of(&root)
+        .message_list
+        .map(|n| n.frame)
+        .context("no chat is open in LINE's window")?;
+    let rows = line.rows_in_view(list)?;
+    std::fs::create_dir_all(out)?;
+    let mut saved = false;
+    for row in rows
+        .iter()
+        .rev()
+        .filter(|row| row.frame.y >= list.y && row.frame.bottom() <= list.bottom())
+    {
+        let parts: Vec<String> = row.text().split(", ").map(glb_line_reader::mask).collect();
+        println!("a row {:.0} high, its parts {parts:?}", row.frame.height);
+        if row.frame.height < 100.0 {
+            continue;
+        }
+        let started = std::time::Instant::now();
+        match line.photo_of_row(row.handle, false, out, "photo-test")? {
+            Some(file) => {
+                println!(
+                    "saved a file ending in {:?} of {} bytes in {:.1} s",
+                    file.extension(),
+                    std::fs::metadata(&file)?.len(),
+                    started.elapsed().as_secs_f64()
+                );
+                saved = true;
+                break;
+            }
+            None => println!("nothing saved for that row"),
+        }
+    }
+    if !saved {
+        println!("nothing saved");
+    }
+    line.end();
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]

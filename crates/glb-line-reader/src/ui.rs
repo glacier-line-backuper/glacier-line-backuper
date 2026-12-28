@@ -142,6 +142,26 @@ pub trait Screen {
         Ok(None)
     }
 
+    /// Whether the row last asked of [`Screen::photo_of_row`] or [`Screen::file_of_row`] gave
+    /// nothing because the app has saved its file before and does not save it a second time:
+    /// a run before this one has it, so it is no sign that the app keeps the file no longer.
+    fn saved_before(&self) -> bool {
+        false
+    }
+
+    /// A picture of how the app shows the photo of a row, where the app would not save the
+    /// row last asked of [`Screen::photo_of_row`] because it offers no saving there. As large
+    /// as it is shown, not the photo itself. `Ok(None)` where this device cannot do that.
+    fn photo_pictured_of_row(
+        &mut self,
+        _handle: usize,
+        _own: bool,
+        _folder: &Path,
+        _name: &str,
+    ) -> Result<Option<PathBuf>> {
+        Ok(None)
+    }
+
     /// Have the app save the file the row `handle` of the open chat stands for, into `folder`
     /// under `name` with the ending the app gives it. `sent_as` is the name the file was sent
     /// under and `not_before` the day it was sent, by which a file the app has fetched

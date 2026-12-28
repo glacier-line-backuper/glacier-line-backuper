@@ -10,6 +10,7 @@ pub mod control;
 pub mod files;
 pub mod known;
 pub mod line;
+pub mod links;
 pub mod ocr;
 #[cfg(any(windows, target_os = "macos"))]
 mod pieces;
