@@ -1024,9 +1024,17 @@ impl MacLine {
         // The photo is fetched while the window is up.
         pause(1500);
         self.key(KEY_S, COMMAND, true)?;
-        let saved = self.save_through_panel(folder, name);
+        let mut saved = self.save_through_panel(folder, name).map(Some);
         if saved.is_err() {
             self.dismiss_sheets();
+            // LINE keeps a photo or a video for a time only; past it, it says so in a small
+            // window with one button where it would have asked for a place to save to.
+            if self.close_notice() {
+                if trace {
+                    eprintln!("photo: LINE said it has it no more");
+                }
+                saved = Ok(None);
+            }
         }
         match attribute(viewer.0, "AXCloseButton") {
             Some(close) if Self::do_press(&close) => {}
@@ -1038,7 +1046,35 @@ impl MacLine {
             }
             pause(150);
         }
-        saved.map(Some)
+        saved
+    }
+
+    /// Close a notice of LINE's: a small window that holds one button and nothing else to
+    /// press. `false` where there is none.
+    fn close_notice(&mut self) -> bool {
+        let windows = self.read_other_windows();
+        let button = windows
+            .iter()
+            .filter(|window| window.frame.width < 480.0 && window.frame.height < 280.0)
+            .find_map(|window| {
+                let buttons: Vec<&Node> = window
+                    .walk()
+                    .into_iter()
+                    .filter(|node| node.role == Role::Button && !node.text().is_empty())
+                    .collect();
+                match buttons[..] {
+                    [only] => Some(only.handle),
+                    _ => None,
+                }
+            });
+        match button {
+            Some(button) => {
+                let pressed = self.perform(button, "AXPress").is_ok();
+                pause(400);
+                pressed
+            }
+            None => false,
+        }
     }
 }
 

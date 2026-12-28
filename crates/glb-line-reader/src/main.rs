@@ -695,7 +695,10 @@ fn sync(
     clock.set(screen.utc_offset_minutes());
     let mut reader = Reader::new(screen.as_mut(), source, options, control());
     let read = reader.read_all(take)?;
-    report("finished", serde_json::json!({ "chats": read }));
+    report(
+        "finished",
+        serde_json::json!({ "chats": read, "left_out": reader.left_out() }),
+    );
     Ok(())
 }
 
@@ -723,15 +726,20 @@ fn photo(out: &std::path::Path, own: bool) -> Result<()> {
     let row = rows
         .iter()
         .find(|row| {
-            [", 照片, ", ", Photo, "]
-                .iter()
-                .any(|word| row.text().contains(word))
+            row.text()
+                .split(", ")
+                .any(|part| ["照片", "Photo"].contains(&part))
                 && row.frame.y >= list.y
                 && row.frame.bottom() <= list.bottom()
         })
         .expect("a photo wholly in view");
     std::fs::create_dir_all(out)?;
     let started = std::time::Instant::now();
+    // A message of one's own begins with what it is, not with who sent it.
+    let own = own
+        || ["照片, ", "Photo, "]
+            .iter()
+            .any(|word| row.text().starts_with(word));
     match mac.photo_of_row(row.handle, own, out, "photo-test")? {
         Some(file) => println!(
             "saved a file ending in {:?} of {} bytes in {:.1} s",
@@ -793,17 +801,58 @@ fn rows(open: Option<usize>, steps: u32, scroll: f64) -> Result<()> {
             .iter()
             .map(|row| {
                 let text = row.text();
-                let has = |words: &[&str]| words.iter().any(|w| text.contains(&format!(", {w}, ")));
+                let has = |words: &[&str]| text.split(", ").any(|part| words.contains(&part));
                 let mark = if has(&["照片", "圖片", "Photo"]) {
-                    "P".to_string()
-                } else if has(&["影片", "Video"]) {
+                    // How the row is built, with the words LINE itself puts in kept.
+                    let parts: Vec<String> = text
+                        .split(", ")
+                        .map(|part| {
+                            let own = ["照片", "圖片", "已讀", "Read"]
+                                .iter()
+                                .any(|word| part.starts_with(word));
+                            if own && part.chars().count() <= 6 {
+                                glb_line_reader::mask(part)
+                                    .replace("字字", &part.chars().take(2).collect::<String>())
+                            } else {
+                                format!("{}:{}", part.chars().count(), glb_line_reader::mask(part))
+                            }
+                        })
+                        .collect();
+                    format!("P[{}]", parts.join("/"))
+                } else if has(&["影片", "Video", "動畫", "視訊"]) {
                     "V".to_string()
                 } else if has(&["檔案", "File"]) {
                     "F".to_string()
                 } else if has(&["貼圖", "Sticker"]) {
                     "S".to_string()
                 } else {
-                    format!("t{}", text.chars().count())
+                    // Of a high row that says little, how long its parts are: what LINE
+                    // says of a kind of message this program does not know yet.
+                    let parts: Vec<String> = text
+                        .split(", ")
+                        .map(|part| part.chars().count().to_string())
+                        .collect();
+                    // What LINE says of a video has its length in it: those words are LINE's.
+                    let lineish = text.split(", ").any(|part| {
+                        part.contains('，') && part.chars().any(|c| c.is_ascii_digit())
+                    });
+                    if row.frame.height > 150.0 && text.chars().count() < 40 && lineish {
+                        let words: Vec<String> = text
+                            .split(", ")
+                            .skip(1)
+                            .map(|part| {
+                                part.chars()
+                                    .map(|c| if c.is_ascii_digit() { '9' } else { c })
+                                    .collect()
+                            })
+                            .collect();
+                        let words = &words[..words.len().saturating_sub(1)];
+                        format!("t{}<{}>", text.chars().count(), words.join("|"))
+                    } else if row.frame.height > 150.0 && text.chars().count() < 40 {
+                        format!("t{}[{}]", text.chars().count(), parts.join("/"))
+                    } else {
+                        format!("t{}", text.chars().count())
+                    }
                 };
                 format!("{:.0}+{:.0}{mark}", row.frame.y, row.frame.height)
             })

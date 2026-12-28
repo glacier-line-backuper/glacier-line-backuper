@@ -1020,7 +1020,15 @@ pub struct Reader<'a> {
     known: Known,
     today: NaiveDate,
     screen_width: f64,
+    /// How many chats of this run could not be read and were left for the next run.
+    left_out: usize,
+    /// How many of them one after the other, the last ones.
+    failed_in_a_row: usize,
 }
+
+/// After so many chats in a row that could not be read, something is wrong with more than
+/// a chat, and the run ends.
+const FAILED_CHATS_IN_A_ROW: usize = 3;
 
 impl<'a> Reader<'a> {
     pub fn new(
@@ -1037,6 +1045,8 @@ impl<'a> Reader<'a> {
             control,
             today: chrono::Local::now().date_naive(),
             screen_width: 0.0,
+            left_out: 0,
+            failed_in_a_row: 0,
         }
     }
 
@@ -1067,7 +1077,39 @@ impl<'a> Reader<'a> {
         self.today = self.screen.today();
         let outcome = self.read_chats(&mut sink);
         self.screen.end();
-        outcome
+        outcome.map(|chats| chats.saturating_sub(self.left_out))
+    }
+
+    /// How many chats of the run could not be read. They are not marked as read, so the next
+    /// run tries them again.
+    pub fn left_out(&self) -> usize {
+        self.left_out
+    }
+
+    /// Open one chat and read it; `None` where this chat could not be read. One chat LINE
+    /// shows in a way this program does not know must not keep all the others from being
+    /// backed up, so it is left out and told of. After several in a row the run ends with
+    /// what the last one failed of: then it is not the chats.
+    fn try_chat(&mut self, row: &ChatRow, number: usize) -> Result<Option<Chat>> {
+        match self.read_chat(row, number) {
+            Ok(chat) => {
+                self.failed_in_a_row = 0;
+                Ok(Some(chat))
+            }
+            Err(error) => {
+                self.left_out += 1;
+                self.failed_in_a_row += 1;
+                if self.failed_in_a_row >= FAILED_CHATS_IN_A_ROW || self.control.stopping() {
+                    return Err(error.context(format!(
+                        "{FAILED_CHATS_IN_A_ROW} chats in a row could not be read"
+                    )));
+                }
+                eprintln!("a chat was left out, to be tried again next time: {error:#}");
+                // Whatever the chat left open (a menu, a panel, a window) is put away.
+                self.screen.begin()?;
+                Ok(None)
+            }
+        }
     }
 
     /// Between two chats: stand still while a pause is wanted. `true` if the run is to end.
@@ -1176,8 +1218,9 @@ impl<'a> Reader<'a> {
                 .find(|row| row.is_titled(title) && self.wanted(row));
             if let Some(row) = found.cloned() {
                 done += 1;
-                let chat = self.read_chat(&row, done)?;
-                self.hand_over(&row, chat, done, titles.len(), sink)?;
+                if let Some(chat) = self.try_chat(&row, done)? {
+                    self.hand_over(&row, chat, done, titles.len(), sink)?;
+                }
             }
         }
         self.search("")?;
@@ -1220,8 +1263,9 @@ impl<'a> Reader<'a> {
                 .cloned();
             if let Some(row) = next {
                 done.push(row.label.clone());
-                let chat = self.read_chat(&row, done.len())?;
-                self.hand_over(&row, chat, done.len(), total, sink)?;
+                if let Some(chat) = self.try_chat(&row, done.len())? {
+                    self.hand_over(&row, chat, done.len(), total, sink)?;
+                }
                 let all_named =
                     !self.options.only.is_empty() && done.len() >= self.options.only.len();
                 if all_named || self.options.max_chats.is_some_and(|max| done.len() >= max) {
@@ -1431,16 +1475,17 @@ impl<'a> Reader<'a> {
     ) -> Result<Option<Transcript>> {
         let trace = std::env::var_os("GLB_READER_TRACE").is_some();
         let saved = saved_files(&String::from_utf8_lossy(&std::fs::read(file)?));
-        // The photos of the saved chat, the newest first.
-        let images: Vec<(NaiveDate, String)> = saved
-            .into_iter()
-            .rev()
-            .filter(|message| message.2 == "image")
-            .map(|message| (message.0, message.1))
-            .collect();
-        if images.is_empty() {
+        // What of the saved chat stands for a file or a sticker, the newest first. Which row
+        // on screen is which of them is told by going through both in step.
+        let images: Vec<(NaiveDate, String, &'static str)> = saved.into_iter().rev().collect();
+        if !images
+            .iter()
+            .any(|message| matches!(message.2, "image" | "video"))
+        {
             return Ok(None);
         }
+        // How far into them the walk is.
+        let mut at = 0;
         let most = std::env::var("GLB_READER_PHOTOS")
             .ok()
             .and_then(|most| most.trim().parse().ok())
@@ -1493,6 +1538,7 @@ impl<'a> Reader<'a> {
             self.settle();
         }
         let mut tried_again = false;
+        let mut not_had = 0;
         'walk: loop {
             let rows = self.screen.rows_in_view(list)?;
             // Only a row with enough of it inside the list can be clicked: one that is coming
@@ -1508,7 +1554,14 @@ impl<'a> Reader<'a> {
             if trace {
                 let places: Vec<String> = now
                     .iter()
-                    .map(|row| format!("{:.0}+{:.0}", row.top, row.height))
+                    .map(|row| {
+                        format!(
+                            "{:.0}+{:.0}:{}",
+                            row.top,
+                            row.height,
+                            row.text.chars().count()
+                        )
+                    })
                     .collect();
                 eprintln!("photos: rows at {}", places.join(" "));
             }
@@ -1552,19 +1605,58 @@ impl<'a> Reader<'a> {
                 else {
                     continue;
                 };
-                if stands_for(&text) != Some("image") {
-                    continue;
-                }
-                let Some((day, minute)) = images.get(lines.len()) else {
-                    break 'walk;
+                // A photo sent as a file says its name too: "photo, name.jpg".
+                let word = text
+                    .split_once(", ")
+                    .map_or(text.as_str(), |(word, _)| word);
+                // Of a video LINE for Mac tells how long it is ("影片長度，9秒"), after a word
+                // of its own.
+                let of_a_video = text.split(", ").any(|part| {
+                    ["影片", "视频", "動画", "Video"]
+                        .iter()
+                        .any(|word| part.starts_with(word))
+                });
+                let told = match stands_for(word) {
+                    _ if of_a_video => Told::Picture,
+                    Some("image" | "video") => Told::Picture,
+                    Some("sticker") => Told::Nothing,
+                    None if text == parse::MEDIA_PLACEHOLDER => Told::Nothing,
+                    _ => {
+                        // A high row that says little may be of a kind not known yet.
+                        if trace && row.frame.height > 150.0 && text.chars().count() < 40 {
+                            eprintln!(
+                                "photos: a row {:.0} high at {} passed over, its parts {:?}",
+                                row.frame.height,
+                                time.format("%H:%M"),
+                                text.split(", ").map(crate::mask).collect::<Vec<_>>()
+                            );
+                        }
+                        continue;
+                    }
                 };
-                if *minute != time.format("%H:%M").to_string() {
+                if trace {
+                    eprintln!(
+                        "photos: {told:?} at {}, {:.0} high",
+                        time.format("%H:%M"),
+                        row.frame.height
+                    );
+                }
+                let minute_seen = time.format("%H:%M").to_string();
+                let Some(found) = next_saved(&images, at, told, &minute_seen) else {
                     if trace {
+                        let next = images.get(at).map(|next| (next.0, next.1.as_str(), next.2));
                         eprintln!(
-                            "photos: a photo on screen is not the next one of the saved chat"
+                            "photos: a row on screen ({told:?} at {minute_seen}) is not the next \
+                             of the saved chat ({next:?})"
                         );
                     }
                     break 'walk;
+                };
+                at = found + 1;
+                let (day, minute, kind) = &images[found];
+                // A sticker is no file to keep.
+                if *kind == "sticker" {
+                    continue;
                 }
                 if self.options.since.is_some_and(|since| *day < since) || self.control.stopping() {
                     break 'walk;
@@ -1592,7 +1684,7 @@ impl<'a> Reader<'a> {
                                 .file_name()
                                 .map(|n| n.to_string_lossy().to_string())
                                 .unwrap_or_default(),
-                            kind: "image",
+                            kind,
                             name: None,
                             preview: false,
                         });
@@ -1604,15 +1696,30 @@ impl<'a> Reader<'a> {
                         }
                     }
                 }
+                // LINE keeps photos for a time only. Where several in a row are not to be
+                // had, the older ones are not either, and each would cost its seconds.
+                not_had = if media.is_some() { 0 } else { not_had + 1 };
+                let give_up = not_had >= PHOTOS_NOT_HAD;
                 lines.push(Line {
                     date: *day,
                     time: minute.clone(),
                     sender: Some(String::new()),
-                    text: "[照片]".to_string(),
+                    text: if *kind == "video" {
+                        "[影片]"
+                    } else {
+                        "[照片]"
+                    }
+                    .to_string(),
                     id: None,
                     at: None,
                     media,
                 });
+                if give_up {
+                    if trace {
+                        eprintln!("photos: {PHOTOS_NOT_HAD} in a row were not to be had");
+                    }
+                    break 'walk;
+                }
             }
             last = now;
             let out_of_time = self
@@ -2190,6 +2297,41 @@ mod tests {
     }
 }
 
+/// What LINE says a row of a chat is, as far as it matters for telling which message of the
+/// saved chat it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Told {
+    /// "Photo": LINE for Mac says so of a video as well.
+    Picture,
+    /// Nothing but who and when: a sticker, and some videos.
+    Nothing,
+}
+
+/// Which of the saved chat's files and stickers (the newest first, from `at` on) a row seen
+/// at `minute` is. Files and voice messages have rows that are not asked about here and are
+/// passed over. The row must be of the minute of the next one left and may be what that one
+/// is; `None` where it is not, and then nothing after it can be told either.
+fn next_saved(
+    saved: &[(NaiveDate, String, &'static str)],
+    at: usize,
+    told: Told,
+    minute: &str,
+) -> Option<usize> {
+    let (found, next) = saved
+        .iter()
+        .enumerate()
+        .skip(at)
+        .find(|(_, next)| !matches!(next.2, "file" | "audio"))?;
+    let may_be = match told {
+        Told::Picture => matches!(next.2, "image" | "video"),
+        Told::Nothing => matches!(next.2, "sticker" | "video" | "image"),
+    };
+    (may_be && next.1 == minute).then_some(found)
+}
+
+/// After so many photos in a row that LINE could not save, the walk back for photos ends.
+const PHOTOS_NOT_HAD: usize = 4;
+
 /// What of a row tells it from others when the list is looked at again after it has moved.
 #[derive(Debug, Clone, PartialEq)]
 struct Glimpse {
@@ -2216,6 +2358,23 @@ impl Glimpse {
 /// nearest to `usual`, how far the list went before, else the smallest. `None` where the two
 /// looks have no row in common.
 fn known_rows(last: &[Glimpse], now: &[Glimpse], usual: Option<f64>) -> Option<(usize, f64)> {
+    by_what_rows_say(last, now, usual).or_else(|| {
+        // The rows both looks hold may all say something else now (a video LINE found it has
+        // no more, the day above it). Then the uppermost row of the last look is looked for
+        // where the list, moved as far as it does each time, would have put its upper edge;
+        // or twice as far, since a turn of the wheel LINE was too busy for arrives with the
+        // next one.
+        let usual = usual?;
+        let first = last.first()?;
+        [1.0, 2.0].iter().find_map(|turns| {
+            let top = first.top + usual * turns;
+            let found = now.iter().position(|row| (row.top - top).abs() < 12.0)?;
+            Some((now.len() - found, now[found].top - first.top))
+        })
+    })
+}
+
+fn by_what_rows_say(last: &[Glimpse], now: &[Glimpse], usual: Option<f64>) -> Option<(usize, f64)> {
     let low = |row: &Glimpse| row.top + row.height;
     let mut votes: Vec<(f64, usize)> = Vec::new();
     for before in last {
@@ -2231,12 +2390,10 @@ fn known_rows(last: &[Glimpse], now: &[Glimpse], usual: Option<f64>) -> Option<(
         }
     }
     // An amount fits where the rows of the last look that should still be in view are there,
-    // all but a few of them (a row may have been taken back or changed meanwhile).
-    let fits = |moved: f64| {
-        let (first, end) = match (now.first(), now.last()) {
-            (Some(first), Some(end)) => (low(first), low(end)),
-            _ => return false,
-        };
+    // all but a few of them: a row may say something else meanwhile (a video LINE found it
+    // has no more). How many are missing by an amount, `None` where too many.
+    let missing = |moved: f64| -> Option<usize> {
+        let (first, end) = (low(now.first()?), low(now.last()?));
         let due: Vec<&Glimpse> = last
             .iter()
             .filter(|row| low(row) + moved > first - 1.0 && low(row) + moved < end + 1.0)
@@ -2249,16 +2406,16 @@ fn known_rows(last: &[Glimpse], now: &[Glimpse], usual: Option<f64>) -> Option<(
                 })
             })
             .count();
-        found > 0 && (due.len() - found) * 3 <= found
+        let missing = due.len() - found;
+        (found > 0 && (missing <= 1 || missing * 3 <= found)).then_some(missing)
     };
+    // The amount by which the fewest are missing; of several, the nearest to the usual one.
+    let far = |moved: f64| usual.map_or(moved, |usual| (moved - usual).abs());
     let moved = votes
         .into_iter()
-        .map(|vote| vote.0)
-        .filter(|moved| fits(*moved))
-        .min_by(|a, b| match usual {
-            Some(usual) => (a - usual).abs().total_cmp(&(b - usual).abs()),
-            None => a.total_cmp(b),
-        })?;
+        .filter_map(|vote| Some((missing(vote.0)?, vote.0)))
+        .min_by(|a, b| a.0.cmp(&b.0).then(far(a.1).total_cmp(&far(b.1))))?
+        .1;
     // Everything above where the uppermost row of the last look is now, is new.
     let edge = low(last.first()?) + moved;
     let fresh = now
@@ -2324,6 +2481,68 @@ mod walk_tests {
                 height: *height,
             })
             .collect()
+    }
+
+    #[test]
+    fn rows_on_screen_are_laid_against_the_saved_chat_in_step() {
+        let day = NaiveDate::from_ymd_opt(2026, 7, 30).unwrap();
+        let saved: Vec<(NaiveDate, String, &'static str)> = [
+            ("23:15", "image"),
+            ("20:27", "video"),
+            ("20:20", "file"),
+            ("20:11", "sticker"),
+            ("00:54", "image"),
+        ]
+        .iter()
+        .map(|(minute, kind)| (day, minute.to_string(), *kind))
+        .collect();
+        assert_eq!(next_saved(&saved, 0, Told::Picture, "23:15"), Some(0));
+        // A video LINE says nothing of.
+        assert_eq!(next_saved(&saved, 1, Told::Nothing, "20:27"), Some(1));
+        // The file is passed over; the sticker is the next.
+        assert_eq!(next_saved(&saved, 2, Told::Nothing, "20:11"), Some(3));
+        // A sticker is never called a photo, and a wrong minute is never taken.
+        assert_eq!(next_saved(&saved, 2, Told::Picture, "20:11"), None);
+        assert_eq!(next_saved(&saved, 4, Told::Picture, "00:55"), None);
+        assert_eq!(next_saved(&saved, 5, Told::Picture, "00:54"), None);
+    }
+
+    #[test]
+    fn a_row_that_says_something_else_now_does_not_part_two_looks() {
+        // The video grew by 40 and is told of otherwise; the row below it went down as far.
+        let last = look(&[
+            ("video", 176.0, 231.0),
+            ("b", 407.0, 45.0),
+            ("c", 452.0, 120.0),
+        ]);
+        let now = look(&[
+            ("z", -45.0, 398.0),
+            ("y", 353.0, 82.0),
+            ("x", 435.0, 45.0),
+            ("gone", 480.0, 271.0),
+            ("b", 751.0, 46.0),
+        ]);
+        assert_eq!(known_rows(&last, &now, Some(150.0)), Some((2, 345.0)));
+    }
+
+    #[test]
+    fn rows_that_all_say_something_else_are_found_by_where_they_went() {
+        let last = look(&[
+            ("video", 176.0, 231.0),
+            ("day", 407.0, 45.0),
+            ("c", 452.0, 120.0),
+        ]);
+        let now = look(&[
+            ("z", -45.0, 398.0),
+            ("y", 353.0, 82.0),
+            ("x", 435.0, 45.0),
+            ("gone", 480.0, 271.0),
+            ("day!", 751.0, 46.0),
+        ]);
+        assert_eq!(known_rows(&last, &now, None), None);
+        assert_eq!(known_rows(&last, &now, Some(310.0)), Some((2, 304.0)));
+        // The turn before had not arrived yet.
+        assert_eq!(known_rows(&last, &now, Some(155.0)), Some((2, 304.0)));
     }
 
     #[test]
