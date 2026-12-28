@@ -39,6 +39,7 @@ unsafe extern "C" {
     fn CFArrayGetValueAtIndex(array: CfRef, index: isize) -> CfRef;
     fn CFDictionaryGetValue(dictionary: CfRef, key: CfRef) -> CfRef;
     fn CFNumberGetValue(number: CfRef, kind: isize, out: *mut c_void) -> u8;
+    fn CFBooleanGetValue(boolean: CfRef) -> u8;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -63,6 +64,7 @@ unsafe extern "C" {
     static kCGWindowNumber: CfRef;
     static kCGWindowLayer: CfRef;
     fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> CfRef;
+    fn CGSessionCopyCurrentDictionary() -> CfRef;
     fn CGEventCreateScrollWheelEvent2(
         source: CfRef,
         units: u32,
@@ -268,9 +270,32 @@ fn app_in_front(except: i32) -> Option<Cf> {
     (pid != except).then_some(app)
 }
 
+/// Whether the screen of this Mac is locked. Behind a locked screen no app tells what its
+/// windows show and none takes a click or a key: every question waits until it times out.
+fn screen_is_locked() -> bool {
+    // SAFETY: returns an owned dictionary about this login session, or null where there is
+    // none (a program started over the network).
+    let Some(session) = Cf::new(unsafe { CGSessionCopyCurrentDictionary() }) else {
+        return false;
+    };
+    let key = Cf::string("CGSSessionScreenIsLocked");
+    // SAFETY: both are live; the value is borrowed from the dictionary, which outlives its
+    // use here, and where the key is there it is a boolean.
+    unsafe {
+        let locked = CFDictionaryGetValue(session.0, key.0);
+        !locked.is_null() && CFBooleanGetValue(locked) != 0
+    }
+}
+
 impl MacLine {
     /// Find the running LINE app.
     pub fn connect() -> Result<Self> {
+        if screen_is_locked() {
+            bail!(
+                "The screen of this Mac is locked, and behind a locked screen LINE cannot be \
+                 read. Unlock it, and keep it from locking while backups run"
+            );
+        }
         // SAFETY: takes no arguments and only reads the permission state.
         if unsafe { AXIsProcessTrusted() } == 0 {
             bail!(
@@ -1126,6 +1151,10 @@ impl Screen for MacLine {
     }
 
     fn begin(&mut self) -> Result<()> {
+        // The screen may have locked since the reader found LINE.
+        if screen_is_locked() {
+            bail!("The screen of this Mac is locked; LINE cannot be read until it is unlocked");
+        }
         // LINE only fills in its lists while its window is being drawn, and macOS stops the
         // drawing of a window that is covered completely. So LINE comes to the front for the
         // time of the reading.
