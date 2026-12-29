@@ -5,6 +5,7 @@ import android.app.UiAutomation;
 import android.app.UiAutomationConnection;
 import android.graphics.Rect;
 import android.os.HandlerThread;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.accessibility.AccessibilityEvent;
@@ -41,6 +42,12 @@ public final class Helper {
 
     public static void main(String[] arguments) throws Exception {
         out = new BufferedOutputStream(System.out, 1 << 16);
+        // Android 17 makes the handlers of its accessibility client on the main looper, which a
+        // program started like this one does not have until it asks for it. Nothing needs this
+        // thread to run that looper: what is asked comes back on the helper's own thread.
+        if (Looper.getMainLooper() == null) {
+            Looper.prepareMainLooper();
+        }
         HandlerThread thread = new HandlerThread("glb-helper");
         thread.start();
         UiAutomation automation = new UiAutomation(thread.getLooper(), new UiAutomationConnection());
