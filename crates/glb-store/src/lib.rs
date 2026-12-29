@@ -1031,6 +1031,8 @@ fn collect_encryptable_files(backup_dir: &Path) -> Result<Vec<PathBuf>> {
     walk_files(&backup_dir.join("stickers"), &mut out)?;
     walk_files(&backup_dir.join("avatars"), &mut out)?;
     walk_files(&backup_dir.join("chats"), &mut out)?;
+    // What LINE for Windows saved itself and the backup kept under LINE's name for it.
+    walk_files(&backup_dir.join("line-saved"), &mut out)?;
     Ok(out)
 }
 

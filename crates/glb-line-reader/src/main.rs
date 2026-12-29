@@ -176,6 +176,11 @@ enum Command {
         /// Leave out photos, videos, voice messages and files: only what the chats say
         #[arg(long)]
         no_media: bool,
+        /// A folder for the photos, videos and files LINE saves itself, where they are to
+        /// stay: LINE for Windows saves each once only and shows from then on where it went.
+        /// Without it they go to `--out` like everything else
+        #[arg(long)]
+        media_dir: Option<std::path::PathBuf>,
     },
     /// Show how the message list hands out its rows while it is moved (diagnosis, Mac only)
     Rows {
@@ -269,6 +274,7 @@ fn main() -> Result<()> {
             state,
             no_cover,
             no_media,
+            media_dir,
         } => sync(
             out,
             days,
@@ -282,6 +288,7 @@ fn main() -> Result<()> {
             state,
             no_cover,
             no_media,
+            media_dir,
         ),
         Command::Chats { scroll } => chats(scroll),
         Command::Windows {
@@ -485,11 +492,19 @@ fn sync(
     state: Option<std::path::PathBuf>,
     no_cover: bool,
     no_media: bool,
+    media_dir: Option<std::path::PathBuf>,
 ) -> Result<()> {
     use glb_line_reader::line::{Chat, Options, Reader, Saving};
     let android = matches!(DEVICE.get(), Some(glb_line_reader::Device::Android(_)));
     std::fs::create_dir_all(&out)?;
     let out = out.canonicalize()?;
+    let kept = match media_dir {
+        Some(folder) => {
+            std::fs::create_dir_all(&folder)?;
+            Some(folder.canonicalize()?)
+        }
+        None => None,
+    };
     let options = Options {
         since: days.map(|days| {
             chrono::Local::now().date_naive() - chrono::Duration::days(i64::from(days))
@@ -500,6 +515,7 @@ fn sync(
         max_chats,
         per_chat: chat_seconds.map(std::time::Duration::from_secs),
         folder: out.clone(),
+        kept,
         saving: match method {
             Method::Export => Saving::Only,
             Method::Screen | Method::Ocr | Method::Hybrid => Saving::Never,

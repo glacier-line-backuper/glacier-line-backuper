@@ -880,6 +880,10 @@ pub struct Options {
     pub per_chat: Option<Duration>,
     /// Where LINE is to save chats, where it can do that itself.
     pub folder: PathBuf,
+    /// Where the photos, videos and files LINE saves itself are to stay, where that is not
+    /// `folder`. LINE for Windows saves each of them once only and from then on shows where
+    /// it went: a folder that is cleared after the run would leave that pointing at nothing.
+    pub kept: Option<PathBuf>,
     /// Whether to have LINE save a chat as a text file itself (`Wanted`: where it can, `Only`:
     /// or not at all) or to read the chat off the screen.
     pub saving: Saving,
@@ -1412,7 +1416,12 @@ impl<'a> Reader<'a> {
                 }
                 let mine = own.iter().any(|(handle, mine)| *handle == row && *mine);
                 let name = format!("media-{number:04}-{at:03}");
-                match self.screen.photo_of_row(row, mine, &folder, &name) {
+                match self.screen.photo_of_row(
+                    row,
+                    mine,
+                    self.options.kept.as_deref().unwrap_or(&folder),
+                    &name,
+                ) {
                     Ok(Some(file)) => {
                         taken += 1;
                         media = Some(Media {
@@ -1665,7 +1674,7 @@ impl<'a> Reader<'a> {
                     match self.screen.file_of_row(
                         row.handle,
                         sender == parse::Sender::Me,
-                        &folder,
+                        self.options.kept.as_deref().unwrap_or(&folder),
                         &kept,
                         name,
                         day,
@@ -1762,7 +1771,7 @@ impl<'a> Reader<'a> {
                 match self.screen.photo_of_row(
                     row.handle,
                     sender == parse::Sender::Me,
-                    &folder,
+                    self.options.kept.as_deref().unwrap_or(&folder),
                     &name,
                 ) {
                     Ok(Some(file)) => {

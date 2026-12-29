@@ -173,6 +173,9 @@ struct TranscriptMedia {
 /// What files that are only the small picture of a photo are called in the backup, so that the
 /// photo itself can take their place when a later backup brings it.
 const PREVIEW_PREFIX: &str = "preview-";
+/// The folder of a backup where the files LINE for Windows saved itself stay under the names
+/// LINE knows them by.
+const KEPT_FOLDER: &str = "line-saved";
 
 fn kind_of(media: &TranscriptMedia) -> Option<MessageType> {
     Some(match media.kind.as_str() {
@@ -317,7 +320,7 @@ fn media_targets(
 /// Put the files the reader brought with a transcript onto the messages they belong to.
 async fn attach_media(
     state: &AppState,
-    folder: &Path,
+    folders: Folders<'_>,
     chat_id: &str,
     transcript: &Transcript,
 ) -> Result<usize> {
@@ -330,14 +333,28 @@ async fn attach_media(
         .await
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
     let mut uploads = Vec::new();
+    let mut kept_files = Vec::new();
     for (line, target_id, seq) in media_targets(transcript, &stored) {
         let media = transcript.lines[line]
             .media
             .as_ref()
             .expect("chosen for it");
-        let Ok(bytes) = tokio::fs::read(folder.join(plain_name(&media.file)?)).await else {
-            continue;
+        let file = plain_name(&media.file)?;
+        // What LINE saved itself is in the folder where it stays, the rest with the transcripts.
+        let mut from_kept = None;
+        if let Some(kept) = folders.kept
+            && let Ok(bytes) = tokio::fs::read(kept.join(file)).await
+        {
+            from_kept = Some((kept.join(file), bytes));
+        }
+        let (kept_as, bytes) = match from_kept {
+            Some((path, bytes)) => (Some(path), bytes),
+            None => match tokio::fs::read(folders.out.join(file)).await {
+                Ok(bytes) => (None, bytes),
+                Err(_) => continue,
+            },
         };
+        kept_files.push(kept_as);
         let name = media
             .name
             .clone()
@@ -363,7 +380,36 @@ async fn attach_media(
         .with_store(move |store| store.attach_media_files(&id, uploads))
         .await
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    // What LINE saved stays where LINE says it is, as a second name of the backup's own file
+    // rather than a second copy.
+    for (kept, result) in kept_files.iter().zip(&results) {
+        if let (Some(kept), Ok(record)) = (kept, result)
+            && let Some(media) = &record.media
+            && let Some(stored) = state.store().resolve_media_file(chat_id, &media.path)
+        {
+            same_file(&stored, kept);
+        }
+    }
     Ok(results.iter().filter(|r| r.is_ok()).count())
+}
+
+/// The folders of one run of the reader.
+#[derive(Clone, Copy)]
+struct Folders<'a> {
+    /// Where the transcripts go, and whatever is only there for the run.
+    out: &'a Path,
+    /// Where the files LINE saves itself stay, if anywhere.
+    kept: Option<&'a Path>,
+}
+
+/// Make `kept` another name of the file `stored` instead of a copy of it, where the disk can do
+/// that. Where it cannot, the copy stays as it is.
+fn same_file(stored: &Path, kept: &Path) {
+    let link = kept.with_extension("glb-link");
+    let _ = std::fs::remove_file(&link);
+    if std::fs::hard_link(stored, &link).is_ok() && std::fs::rename(&link, kept).is_err() {
+        let _ = std::fs::remove_file(&link);
+    }
 }
 
 /// Write a transcript the way LINE's phone apps export a chat, which the importer reads.
@@ -407,6 +453,7 @@ fn reader_arguments(
     out: &Path,
     limits: Limits,
     known: Option<&Path>,
+    kept: Option<&Path>,
 ) -> Vec<String> {
     let Limits { days, max_chats } = limits;
     let mut arguments = Vec::new();
@@ -451,18 +498,24 @@ fn reader_arguments(
     if let Some(known) = known {
         arguments.extend(["--state".to_string(), known.to_string_lossy().to_string()]);
     }
+    if let Some(kept) = kept {
+        arguments.extend([
+            "--media-dir".to_string(),
+            kept.to_string_lossy().to_string(),
+        ]);
+    }
     arguments
 }
 
 async fn take_in(
     state: &AppState,
-    folder: &Path,
+    folders: Folders<'_>,
     event: &Event,
     own_name: Option<&str>,
     latest: &mut Option<(String, String)>,
 ) -> Result<Taken> {
     let name = plain_name(event.file.as_deref().context("the reader named no file")?)?;
-    let path = folder.join(name);
+    let path = folders.out.join(name);
     let bytes = tokio::fs::read(&path).await?;
     let _ = tokio::fs::remove_file(&path).await;
     let mut with_files = None;
@@ -487,7 +540,7 @@ async fn take_in(
                 .filter(|(title, _)| *title == transcript.title)
                 .map(|(_, chat_id)| chat_id.clone())
                 .context("pictures came without the chat they belong to")?;
-            let files = attach_media(state, folder, &chat_id, &transcript).await?;
+            let files = attach_media(state, folders, &chat_id, &transcript).await?;
             return Ok(Taken { messages: 0, files });
         }
         other => bail!("the reader handed over something unknown: {other}"),
@@ -513,7 +566,7 @@ async fn take_in(
     let mut files = 0;
     if let Some(transcript) = &with_files {
         // A file that does not find its message is no reason to call the chat failed.
-        match attach_media(state, folder, &result.chat_id, transcript).await {
+        match attach_media(state, folders, &result.chat_id, transcript).await {
             Ok(attached) => files = attached,
             Err(error) => {
                 tracing::warn!("Files of a chat from the LINE app were not stored: {error:#}")
@@ -533,6 +586,25 @@ struct Taken {
 }
 
 /// Where the reader keeps how far each chat was read: next to the index, not in the backup.
+/// Where the files LINE saves itself in this run are to stay: in the backup, in a folder of
+/// the run's own. Only for LINE for Windows, which saves each photo once and shows from then
+/// on where it went; and not in an encrypted backup, where nothing is to lie about readable.
+fn kept_folder(state: &AppState, device: LineAppDevice) -> Option<PathBuf> {
+    if !cfg!(windows)
+        || device != LineAppDevice::Computer
+        || state.store().encryption_status().encrypted
+    {
+        return None;
+    }
+    Some(
+        state
+            .store()
+            .backup_dir()
+            .join(KEPT_FOLDER)
+            .join(Local::now().format("%Y%m%d-%H%M%S").to_string()),
+    )
+}
+
 fn known_path(state: &AppState, device: LineAppDevice) -> PathBuf {
     state.store().index_path().with_file_name(match device {
         LineAppDevice::Computer => "line-app-known.json",
@@ -598,6 +670,7 @@ async fn run_device(
         Local::now().timestamp_millis()
     ));
     tokio::fs::create_dir_all(&folder).await?;
+    let kept = kept_folder(state, device);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -611,6 +684,7 @@ async fn run_device(
                 &folder,
                 limits,
                 Some(&known_path(state, device)),
+                kept.as_deref(),
             ))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -686,7 +760,17 @@ async fn run_device(
                 continue;
             }
             let pictures = event.kind == "pictures";
-            let taken = take_in(state, &folder, &event, own_name.as_deref(), &mut latest).await;
+            let taken = take_in(
+                state,
+                Folders {
+                    out: &folder,
+                    kept: kept.as_deref(),
+                },
+                &event,
+                own_name.as_deref(),
+                &mut latest,
+            )
+            .await;
             let mut status = line_app.lock();
             let run = status.run.get_or_insert_with(Run::default);
             match taken {
@@ -720,6 +804,10 @@ async fn run_device(
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = None;
     let _ = tokio::fs::remove_dir_all(&folder).await;
+    if let Some(kept) = &kept {
+        // Nothing saved: no empty folder is left behind.
+        let _ = tokio::fs::remove_dir(kept).await;
+    }
     // The reader notes a chat as read once it has handed it over. One that could not be taken
     // in would be left out from now on: rather read every chat again next time.
     let failed = line_app
@@ -929,6 +1017,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_kept_file_becomes_a_second_name_of_the_stored_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let stored = folder.path().join("stored.jpg");
+        let kept = folder.path().join("media-0001-000.jpg");
+        std::fs::write(&stored, b"photo").unwrap();
+        std::fs::write(&kept, b"photo").unwrap();
+        same_file(&stored, &kept);
+        assert_eq!(std::fs::read(&kept).unwrap(), b"photo");
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                std::fs::metadata(&stored).unwrap().ino(),
+                std::fs::metadata(&kept).unwrap().ino()
+            );
+        }
+        // Without the stored file the kept one stays as it is.
+        std::fs::remove_file(&stored).unwrap();
+        same_file(&stored, &kept);
+        assert_eq!(std::fs::read(&kept).unwrap(), b"photo");
+    }
+
+    #[test]
     fn a_file_goes_to_the_message_it_came_with() {
         let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
         let line = |time: &str, text: &str, file: Option<(&str, bool)>| TranscriptLine {
@@ -1097,6 +1209,7 @@ mod tests {
                 max_chats: Some(7),
             },
             Some(Path::new("/k")),
+            Some(Path::new("/m")),
         );
         assert_eq!(
             arguments,
@@ -1114,7 +1227,9 @@ mod tests {
                 "--max-chats",
                 "7",
                 "--state",
-                "/k"
+                "/k",
+                "--media-dir",
+                "/m"
             ]
         );
     }
@@ -1127,7 +1242,7 @@ mod tests {
             ..CollectorConfig::default()
         };
         assert_eq!(
-            reader_arguments(&config, Path::new("/x"), Limits::default(), None),
+            reader_arguments(&config, Path::new("/x"), Limits::default(), None, None),
             [
                 "--android",
                 "--serial",
