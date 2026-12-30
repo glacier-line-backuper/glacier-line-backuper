@@ -397,6 +397,8 @@ export interface LineAppRun {
   line_was_full?: boolean;
   /** Messages that were read and not stored, because they fit nowhere into the chat. */
   messages_left_out?: number;
+  /** Chats that were not come to, or could not be told from another. */
+  chats_not_reached?: number;
   /** What came of trying out a version of LINE that is new here. */
   version_check?: {
     version: string;

@@ -1183,6 +1183,11 @@ exit 1
     for left_out in [
         r#"{"event":"finished","chats":3,"left_unread":2}"#,
         r#"{"event":"finished","chats":3,"line_is_full":true}"#,
+        r#"{"event":"finished","chats":3,"not_reached":1}"#,
+        r#"{"event":"finished","chats":3,"not_told_apart":1}"#,
+        r#"{"event":"finished","chats":3,"whole_list":false}"#,
+        r#"{"event":"finished","chats":3,"ended":"stopped"}"#,
+        r#"{"event":"finished","chats":3,"failed":1}"#,
         r#"{"event":"chat_failed","title":"T2","text":"its background"}"#,
         r#"{"event":"chat","kind":"transcript","file":"gone.json","title":"T1"}"#,
     ] {
@@ -1193,7 +1198,7 @@ exit 1
         );
         assert_eq!(days_of_the_next().await, None, "{left_out}");
     }
-    finish(r#"{"event":"finished","chats":3}"#);
+    finish(r#"{"event":"finished","chats":3,"ended":"done","whole_list":true}"#);
     run_with(json!({ "max_chats": 1 })).await;
     finish(r#"{"event":"finished","chats":3,"left_unread":2}"#);
     assert_eq!(days_of_the_next().await, None);

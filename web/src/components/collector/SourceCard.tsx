@@ -372,6 +372,9 @@ export function SourceCard({
                   ? ` ${t.sourceUnreadLeft.replace('{n}', String(run.chats_unread))}`
                   : ''}
                 {run.line_was_full ? ` ${t.sourceLineFull}` : ''}
+                {run.chats_not_reached
+                  ? ` ${t.sourceNotReached.replace('{n}', String(run.chats_not_reached))}`
+                  : ''}
                 {run.messages_left_out
                   ? ` ${t.sourceLeftOut.replace('{n}', String(run.messages_left_out))}`
                   : ''}

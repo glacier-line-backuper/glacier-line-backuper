@@ -46,6 +46,10 @@ pub(crate) struct Run {
     pub chats_unread: usize,
     /// The run ended early because LINE's memory was nearly used up.
     pub line_was_full: bool,
+    /// Chats that were to be read and were not come to, or could not be told from another.
+    pub chats_not_reached: usize,
+    /// There were chats further down the list that were not looked at.
+    pub list_cut_short: bool,
     /// Chats whose reading broke off before it met what was read of them earlier.
     pub chats_cut_short: usize,
     /// The user ended the run.
@@ -93,6 +97,8 @@ impl Run {
         self.error.is_none()
             && !self.stopped
             && !self.line_was_full
+            && !self.list_cut_short
+            && self.chats_not_reached == 0
             && self.failed_chats + self.chats_not_read + self.chats_unread + self.chats_cut_short
                 == 0
     }
@@ -211,6 +217,22 @@ pub(super) struct Event {
     /// With `finished`: the run ended early because LINE's memory was nearly used up.
     #[serde(default)]
     line_is_full: bool,
+    /// With `finished`: how many chats could not be read.
+    #[serde(default)]
+    failed: usize,
+    /// With `finished`: how many chats were to be read and were not come to.
+    #[serde(default)]
+    not_reached: usize,
+    /// With `finished`: how many rows of the list were left alone because they may be a chat
+    /// that was read already.
+    #[serde(default)]
+    not_told_apart: usize,
+    /// With `finished`: whether the list of chats was looked at to its end.
+    #[serde(default)]
+    whole_list: Option<bool>,
+    /// With `finished`: what ended the run (`done`, `enough`, `stopped`, `full`).
+    #[serde(default)]
+    ended: Option<String>,
 }
 
 /// How much one run is to read.
@@ -543,7 +565,13 @@ async fn run_device(
                     }
                     "finished" => {
                         run.chats_unread += event.left_unread;
-                        run.line_was_full |= event.line_is_full;
+                        run.line_was_full |=
+                            event.line_is_full || event.ended.as_deref() == Some("full");
+                        run.stopped |= event.ended.as_deref() == Some("stopped");
+                        run.chats_not_reached += event.not_reached + event.not_told_apart;
+                        run.list_cut_short |= event.whole_list == Some(false);
+                        // Those that were told of one by one are among them.
+                        run.chats_not_read = run.chats_not_read.max(failed_then + event.failed);
                     }
                     _ => {}
                 }

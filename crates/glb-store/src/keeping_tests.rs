@@ -517,6 +517,15 @@ fn an_export_of_a_computer_has_no_certain_beginning() {
     on_the_mac.source = mac();
     on_the_mac.reached_start = Some(true);
     store.record_reading_run(CHAT, on_the_mac.clone()).unwrap();
+    // Later readers say in a word of its own that this is where a computer's LINE ends.
+    let (_dir, other) = new_store();
+    ingest(&other, CHAT, "小安", from_the_window());
+    let mut in_a_word = on_the_mac.clone();
+    in_a_word.reached_start = Some(false);
+    in_a_word.ended = Some("this_computer".into());
+    let coverage = other.record_reading_run(CHAT, in_a_word).unwrap().unwrap();
+    assert_eq!(coverage.beginning_of, Some(ReadingPlatform::Macos));
+    assert!(coverage.whole);
     // Its export begins where its window does.
     let mut export = on_the_mac;
     export.source = txt();

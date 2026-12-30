@@ -633,12 +633,16 @@ impl ChatCoverage {
         let is_export = |run: &ReadingRun| {
             run.source.method == ReadingMethod::TxtExport && run.reached_start.is_none()
         };
+        // Found where the list of LINE on a computer ends.
+        let at_its_end = |run: &ReadingRun| {
+            on_computer(run)
+                && (run.reached_start == Some(true)
+                    || run.ended.as_deref() == Some("this_computer")
+                    || is_export(run))
+        };
         let begins_like_a_computer = |run: &ReadingRun| {
-            runs.iter().any(|other| {
-                on_computer(other)
-                    && (other.reached_start == Some(true) || is_export(other))
-                    && minute(other.from) == minute(run.from)
-            })
+            runs.iter()
+                .any(|other| at_its_end(other) && minute(other.from) == minute(run.from))
         };
         let certain = runs.iter().any(|run| {
             !on_computer(run)
@@ -648,12 +652,7 @@ impl ChatCoverage {
         // The beginning a computer has is none where any other reading went back further.
         let beginning_of = runs
             .iter()
-            .find(|run| {
-                !certain
-                    && (run.reached_start == Some(true) || is_export(run))
-                    && on_computer(run)
-                    && minute(run.from) <= minute(furthest.from)
-            })
+            .find(|run| !certain && at_its_end(run) && minute(run.from) <= minute(furthest.from))
             .and_then(|run| run.source.platform);
         let whole = certain || beginning_of.is_some();
         let mut gaps: Vec<ReadingGap> = runs.iter().flat_map(|run| run.gaps.clone()).collect();
