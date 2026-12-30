@@ -6,7 +6,7 @@ use super::parse;
 use super::{Beside, Ended, FORMAT, Line, Media, Reader, SETTLE, Transcript, Window, phone};
 use crate::control::Control;
 use crate::keep::Keeper;
-use crate::known::Known;
+use crate::known::{Known, Place};
 use crate::ui::{Frame, Node, Role, Screen};
 use anyhow::{Context, Result};
 use chrono::{NaiveDate, NaiveTime, Timelike};
@@ -452,6 +452,12 @@ pub struct Chats<'a> {
     /// same last message.
     pub(super) opened: BTreeMap<String, usize>,
     noted: BTreeMap<String, usize>,
+    /// The day the chat being read was read up to before.
+    look_back: Option<NaiveDate>,
+    /// Up to where the chat being read is read now, for each way.
+    places: Vec<(&'static str, Place)>,
+    /// How many chats did not have the place they were read up to before, and were read whole.
+    not_joined: usize,
     /// Which of the chats that look alike is being read, counted from 0 down the list.
     twin: usize,
     /// The titles that several chats have.
@@ -510,6 +516,9 @@ impl<'a> Chats<'a> {
             unread: Default::default(),
             opened: Default::default(),
             noted: Default::default(),
+            look_back: None,
+            places: Vec::new(),
+            not_joined: 0,
             twin: 0,
             shared: Default::default(),
             not_told_apart: Default::default(),
@@ -554,6 +563,12 @@ impl<'a> Chats<'a> {
     /// Rows that may be a chat of their own or one that was read, and were not opened.
     pub fn not_told_apart(&self) -> usize {
         self.not_told_apart.len()
+    }
+
+    /// How many chats were read further back than what is new in them, for what was read
+    /// before was not found again.
+    pub fn not_joined(&self) -> usize {
+        self.not_joined
     }
 
     /// What ended the run.
@@ -609,6 +624,7 @@ impl<'a> Chats<'a> {
     /// Open one of the chats that are left and read it.
     fn read_row(&mut self, row: &ChatRow, twin: usize, number: usize) -> Result<Vec<Chat>> {
         self.twin = twin;
+        self.places.clear();
         let opened = self.opened.entry(key_of(row)).or_default();
         *opened = (*opened).max(twin + 1);
         self.try_chat(row, number)
@@ -765,7 +781,8 @@ impl<'a> Chats<'a> {
         let noted = self.noted.entry(key_of(row)).or_default();
         if read && *noted == self.twin {
             *noted += 1;
-            self.known.note(row, self.today, *noted)?;
+            let places = std::mem::take(&mut self.places);
+            self.known.note(row, self.today, *noted, places)?;
         }
         self.control.set_progress(done, total.max(done));
         Ok(())
@@ -1540,15 +1557,11 @@ impl<'a> Chats<'a> {
         // What LINE wrote itself is all of the chat, in its own words. The screen is read
         // beside it only where that was asked for.
         if self.options.tree && (readings.is_empty() || self.options.saving == Saving::Beside) {
-            readings.push(Chat::Read(self.read_whole(
-                row,
-                &title,
-                number,
-                Way::Tree,
-            )?));
+            let read = self.read_what_is_new(row, &title, number, Way::Tree)?;
+            readings.push(Chat::Read(read));
         }
         if self.pictures.is_some() && !self.control.stopping() && !self.line_is_full {
-            match self.read_whole(row, &title, number, Way::Pictures) {
+            match self.read_what_is_new(row, &title, number, Way::Pictures) {
                 Ok(transcript) => readings.push(Chat::Read(transcript)),
                 // A second reading that did not come about takes nothing from the first.
                 Err(error) if !readings.is_empty() => readings.push(Chat::Failed {
@@ -1566,6 +1579,52 @@ impl<'a> Chats<'a> {
         Ok(readings)
     }
 
+    /// Read a chat back to where it was read before, and all of it where that place is not
+    /// found again, or where it was never read from its beginning on without a gap.
+    fn read_what_is_new(
+        &mut self,
+        row: &ChatRow,
+        title: &str,
+        number: usize,
+        way: Way,
+    ) -> Result<Transcript> {
+        let name = match way {
+            Way::Tree => "tree",
+            Way::Pictures => "picture",
+        };
+        let place = self.known.place(row, self.today, name);
+        self.look_back = place.as_ref().map(|place| place.day);
+        let read = self.read_whole(row, title, number, way, name);
+        self.look_back = None;
+        let mut read = read?;
+        let mut joined = place.as_ref().is_some_and(|p| p.is_in(&read.lines));
+        if let Some(place) = &place
+            && !joined
+            && read.ended == Ended::Since
+            && self.options.since.is_none_or(|since| since < place.day)
+            && !self.control.stopping()
+        {
+            eprintln!(
+                "what was read of a chat before was not found again in it: it is read further back"
+            );
+            self.not_joined += 1;
+            // Never less than what was just read.
+            match self.read_whole(row, title, number, way, &format!("{name}-further")) {
+                Ok(further) if further.lines.len() >= read.lines.len() => read = further,
+                Ok(_) => {}
+                Err(error) => eprintln!("a chat was not read further back: {error:#}"),
+            }
+            joined = place.is_in(&read.lines);
+        }
+        if read.gaps == 0
+            && (joined || read.ended == Ended::Beginning)
+            && let Some(place) = Place::after(&read.lines)
+        {
+            self.places.push((name, place));
+        }
+        Ok(read)
+    }
+
     /// Read the chat on screen, as far back as it goes. LINE keeps what it has loaded, and its
     /// memory ends: then LINE is started again, taken to the day that was reached, and the chat
     /// read on from there. Where LINE cannot be taken to a day and the chats before this one
@@ -1576,6 +1635,7 @@ impl<'a> Chats<'a> {
         title: &str,
         number: usize,
         way: Way,
+        name: &str,
     ) -> Result<Transcript> {
         if self.anew {
             // The reading before this one ended LINE.
@@ -1583,13 +1643,7 @@ impl<'a> Chats<'a> {
             self.open_again(row)?;
         }
         let began = Instant::now();
-        let name = format!(
-            "chat-{number:04}-{}",
-            match way {
-                Way::Tree => "tree",
-                Way::Pictures => "picture",
-            }
-        );
+        let name = format!("chat-{number:04}-{name}");
         let options = super::Options {
             newest_day: crate::known::day_of(row, self.today),
             ..self.reading_options()
@@ -1771,7 +1825,7 @@ impl<'a> Chats<'a> {
 
     fn reading_options(&self) -> super::Options {
         super::Options {
-            since: self.options.since,
+            since: self.options.since.max(self.look_back),
             limit: self.options.per_chat,
             from_here: false,
             newest_day: None,

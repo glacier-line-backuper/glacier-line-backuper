@@ -1011,6 +1011,7 @@ fn sync(args: SyncArgs) -> Result<()> {
             "left_unread": reader.left_unread(),
             "not_reached": reader.not_reached(),
             "not_told_apart": reader.not_told_apart(),
+            "not_joined": reader.not_joined(),
             "whole_list": reader.whole_list(),
             "ended": reader.why_over(),
             "line_is_full": reader.line_is_full(),
