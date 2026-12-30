@@ -551,7 +551,7 @@ impl Default for CollectorConfig {
             auto_download_videos: true,
             auto_download_files: true,
             auto_download_stickers: false,
-            preserve_unread_badge: false,
+            preserve_unread_badge: true,
             keep_browser_running: default_keep_browser_running(),
             paused_until: None,
             source: BackupSource::default(),

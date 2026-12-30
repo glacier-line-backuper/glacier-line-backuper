@@ -160,17 +160,21 @@ pub(crate) async fn import_txt(
     State(state): State<AppState>,
     Json(req): Json<ImportTxtRequest>,
 ) -> Result<Json<ImportResult>, ApiError> {
-    Ok(Json(import_transcript(&state, req).await?))
+    let result = take_transcript(&state, req, Vec::new()).await?;
+    // Only a chat that is excluded gives none, and here none is.
+    Ok(Json(result.ok_or_else(ApiError::chat_not_found)?))
 }
 
 /// Take a chat transcript into the backup, in one of LINE's text formats or in that of a program
 /// that reads the window: only messages that are not there yet are added, and of the others it
-/// is noted what this source says. Used for files the user imports and for what the reader of
+/// is noted what this source says. Nothing comes of a chat that is called one of `excluded` here.
+/// Used for files the user imports and for what the reader of
 /// the LINE app hands over.
-pub(crate) async fn import_transcript(
+pub(crate) async fn take_transcript(
     state: &AppState,
     req: ImportTxtRequest,
-) -> Result<ImportResult, ApiError> {
+    excluded: Vec<String>,
+) -> Result<Option<ImportResult>, ApiError> {
     let collector = state.collector();
     if Transcript::is_one(&req.content) {
         let own_name = non_blank(collector.status().config.self_display_name);
@@ -181,13 +185,20 @@ pub(crate) async fn import_transcript(
             title: non_blank(req.chat_title),
             clock: clock_of(req.utc_offset_minutes),
             just_read: false,
+            excluded,
             screens: Vec::new(),
         };
         return state
             .with_store(move |store| {
-                let (result, existing, records) = store_transcript(store, &transcript, origin)?;
-                collector.resolve_history_gaps_verified(&result.chat_id, &existing, &records);
-                Ok(result)
+                let stored = store_transcript(store, &transcript, origin)?;
+                Ok(stored.map(|stored| {
+                    collector.resolve_history_gaps_verified(
+                        &stored.result.chat_id,
+                        &stored.existing,
+                        &stored.records,
+                    );
+                    stored.result
+                }))
             })
             .await;
     }
@@ -210,6 +221,9 @@ pub(crate) async fn import_transcript(
             }
             // A chat of the same name may be another one: those without members all have one.
             let (chat_id, title) = store.chat_for_reading(&parsed.chat.title, &parsed.messages)?;
+            if excluded.contains(&title) {
+                return Ok(None);
+            }
             for message in &mut parsed.messages {
                 message.chat_id = chat_id.clone();
             }
@@ -243,7 +257,7 @@ pub(crate) async fn import_transcript(
                     },
                 )?;
             }
-            Ok(res)
+            Ok(Some(res))
         })
         .await
 }

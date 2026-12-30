@@ -9,7 +9,7 @@
 //!
 //! Only copies of the databases are opened; nothing on the device is changed.
 
-use crate::line::{Chat, FORMAT, Line, Media, Options, Transcript};
+use crate::line::{Chat, ChatsOptions, Ended, FORMAT, Line, Media, Transcript};
 use anyhow::{Context, Result};
 use chrono::{Local, TimeZone};
 use rusqlite::{Connection, OpenFlags};
@@ -187,12 +187,13 @@ fn to_lines(
         };
         lines.push(Line {
             date: when.date_naive(),
-            time: when.format("%H:%M").to_string(),
+            time: Some(when.format("%H:%M").to_string()),
             sender: Some(sender),
             text,
             id: row.id.filter(|id| !id.is_empty()),
             at: Some(row.at),
             media,
+            ..Line::default()
         });
     }
     lines
@@ -252,7 +253,7 @@ const UNKNOWN: &str = "(不明)";
 pub fn read(
     folder: &Path,
     source: &str,
-    options: &Options,
+    options: &ChatsOptions,
     fetch: &mut Fetch,
     mut sink: impl FnMut(Chat) -> Result<()>,
 ) -> Result<usize> {
@@ -391,6 +392,7 @@ pub fn read(
         sink(Chat::Read(Transcript {
             format: FORMAT,
             source: source.to_string(),
+            method: "files",
             title: chat.title,
             // In an OpenChat the user goes by another name, which the database does not tell.
             own_name: (!chat.open_chat)
@@ -399,8 +401,9 @@ pub fn read(
                 .filter(|n| !n.is_empty()),
             // The database is all the device holds of the chat.
             reached_start: true,
-            gaps: 0,
+            ended: Ended::Beginning,
             lines,
+            ..Transcript::default()
         }))?;
         if options.max_chats.is_some_and(|max| done >= max) {
             break;
@@ -471,7 +474,7 @@ mod tests {
         folder
     }
 
-    fn read_all(folder: &Path, options: &Options) -> Vec<Transcript> {
+    fn read_all(folder: &Path, options: &ChatsOptions) -> Vec<Transcript> {
         let mut all = Vec::new();
         read(folder, "line-android", options, &mut |_, _| None, |chat| {
             if let Chat::Read(transcript) = chat {
@@ -486,7 +489,7 @@ mod tests {
     #[test]
     fn chats_come_out_of_the_databases_with_names_and_message_ids() {
         let folder = copies();
-        let all = read_all(folder.path(), &Options::default());
+        let all = read_all(folder.path(), &ChatsOptions::default());
         let titles: Vec<&str> = all.iter().map(|t| t.title.as_str()).collect();
         assert_eq!(titles, ["Book club", "Rust Taiwan", "Alice", "Alice, Bob"]);
 
@@ -530,9 +533,9 @@ mod tests {
             .date_naive();
         let recent = read_all(
             folder.path(),
-            &Options {
+            &ChatsOptions {
                 since: Some(since),
-                ..Options::default()
+                ..ChatsOptions::default()
             },
         );
         assert_eq!(recent.len(), 1);
@@ -544,15 +547,15 @@ mod tests {
         // The user is told from the others in a group as well.
         assert_eq!(said, [("Bob", "newer"), ("", "mine")]);
 
-        let named = Options {
+        let named = ChatsOptions {
             only: vec!["Alice".to_string()],
-            ..Options::default()
+            ..ChatsOptions::default()
         };
         assert_eq!(read_all(folder.path(), &named).len(), 1);
-        let without = Options {
+        let without = ChatsOptions {
             except: vec!["Alice".to_string()],
             max_chats: Some(2),
-            ..Options::default()
+            ..ChatsOptions::default()
         };
         let titles: Vec<String> = read_all(folder.path(), &without)
             .into_iter()
@@ -569,7 +572,7 @@ mod tests {
         read(
             folder.path(),
             "line-android",
-            &Options::default(),
+            &ChatsOptions::default(),
             &mut |chat, wanted| {
                 asked.push(format!(
                     "{chat} {} {} {:?}",
@@ -611,7 +614,7 @@ mod tests {
         let error = read(
             folder.path(),
             "line-android",
-            &Options::default(),
+            &ChatsOptions::default(),
             &mut |_, _| None,
             |_| Ok(()),
         )

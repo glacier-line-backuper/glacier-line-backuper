@@ -129,20 +129,33 @@ fn about_the_message(id: &str) -> bool {
 }
 
 /// Who sent the message of a row, as far as the row shows it.
-fn sender_of(all: &[&Node], screen_width: f64) -> Sender {
-    match value_of(all, "chat_ui_row_sender") {
-        Some(name) => Sender::Named(name.to_string()),
-        None => {
-            // The user's own messages stand on the right, without a picture.
-            let bubble = all.iter().find(|n| n.id() == "chat_ui_row_message_layout");
-            let from_left = all.iter().any(|n| n.id() == "chat_ui_row_thumbnail")
-                || bubble.is_some_and(|b| b.frame.x < screen_width * 0.2);
-            if from_left {
-                Sender::Unnamed
-            } else {
-                Sender::Me
-            }
+fn sender_of(all: &[&Node], row: Frame) -> Sender {
+    if let Some(name) = value_of(all, "chat_ui_row_sender") {
+        return Sender::Named(name.to_string());
+    }
+    let first = |id: &str| all.iter().find(|n| n.id() == id).map(|n| n.frame);
+    if first("chat_ui_row_thumbnail").is_some() {
+        return Sender::Unnamed;
+    }
+    // The user's own messages stand on the right, their time on the left of them. Told by the
+    // parts of the row alone: on a tablet the chat takes only a part of the screen, beside
+    // the list of chats, so where a bubble is on the screen says nothing.
+    let Some(bubble) = first("chat_ui_row_message_layout") else {
+        return Sender::Me;
+    };
+    if let Some(time) = first("chat_ui_row_timestamp") {
+        if time.x + time.width <= bubble.x {
+            return Sender::Me;
         }
+        if time.x >= bubble.x + bubble.width {
+            return Sender::Unnamed;
+        }
+    }
+    // The time is under the message or out of view: then by the side it stands nearer to.
+    if bubble.x - row.x < row.x + row.width - (bubble.x + bubble.width) {
+        Sender::Unnamed
+    } else {
+        Sender::Me
     }
 }
 
@@ -172,13 +185,13 @@ fn text_of(all: &[&Node]) -> String {
     }
 }
 
-fn message(node: &Node, screen_width: f64) -> Option<(Item, Option<Piece>)> {
+fn message(node: &Node) -> Option<(Item, Option<Piece>)> {
     let all = node.walk();
     if let Some(text) = value_of(&all, "chat_ui_row_system_msg_text") {
         return Some((Item::Notice(text.to_string()), None));
     }
     let time = value_of(&all, "chat_ui_row_timestamp").and_then(parse::parse_clock);
-    let sender = sender_of(&all, screen_width);
+    let sender = sender_of(&all, node.frame);
     // A row with the picture of its sender or a bubble is a message, whether its time is in
     // view or not.
     let of_a_message = all.iter().any(|n| {
@@ -214,8 +227,28 @@ pub fn is_row(row: &Node) -> bool {
     row.walk().iter().any(|n| n.id().starts_with("chat_ui_"))
 }
 
+/// A day or a time this row shows in words that are not understood: LINE writes both in the
+/// language of its interface, and in the order of the region. Without the day what stands
+/// under it would be put under the day before, and a message without its time be left out.
+pub fn strange_words(row: &Node, today: NaiveDate) -> Option<String> {
+    let all = row.walk();
+    let day = all
+        .iter()
+        .find(|n| n.id() == "chat_ui_row_date_indicator")
+        .and_then(|node| node.walk().into_iter().find(|n| !n.value.is_empty()))
+        .map(|n| n.value.as_str())
+        .filter(|text| parse::parse_day(text, today).is_none());
+    // (Only what holds a figure is a time: a message on its way may say so there instead.)
+    let time = all
+        .iter()
+        .filter(|n| n.id() == "chat_ui_row_timestamp")
+        .map(|n| n.value.as_str())
+        .find(|text| text.chars().any(char::is_numeric) && parse::parse_clock(text).is_none());
+    day.or(time).map(str::to_string)
+}
+
 /// Take one row of the message list apart. A row may hold a day divider and a message.
-pub fn entries(row: &Node, today: NaiveDate, screen_width: f64) -> Vec<Found> {
+pub fn entries(row: &Node, today: NaiveDate) -> Vec<Found> {
     let mut found = Vec::new();
     for node in row.walk() {
         match node.id() {
@@ -234,7 +267,7 @@ pub fn entries(row: &Node, today: NaiveDate, screen_width: f64) -> Vec<Found> {
                 }
             }
             "chat_ui_row_swipeable_framelayout" => {
-                if let Some((item, piece)) = message(node, screen_width) {
+                if let Some((item, piece)) = message(node) {
                     found.push(Found {
                         frame: node.frame,
                         item,
@@ -414,7 +447,7 @@ mod tests {
         let rows = &window.message_list.expect("the messages").children;
         let items: Vec<Item> = rows
             .iter()
-            .flat_map(|row| entries(row, today, 1080.0))
+            .flat_map(|row| entries(row, today))
             .map(|f| f.item)
             .collect();
         let at = |h, m| chrono::NaiveTime::from_hms_opt(h, m, 0).unwrap();
@@ -467,5 +500,106 @@ mod tests {
         assert!(chat.may_have_unread());
         // The 30th of December has not come yet this year: it was last year's.
         assert_eq!(chat.last_date(), NaiveDate::from_ymd_opt(2025, 12, 30));
+    }
+
+    /// A made-up row with a day over a message.
+    fn a_day_and_a_message(day: &str, time: &str) -> Node {
+        let parts = [
+            node(
+                "chat_ui_message_text",
+                "TextView",
+                "at 8:15 then",
+                "[114,440][800,560]",
+                "",
+            ),
+            node(
+                "chat_ui_row_timestamp",
+                "TextView",
+                time,
+                "[850,520][950,560]",
+                "",
+            ),
+        ];
+        let divider = node(
+            "chat_ui_row_date_indicator",
+            "FrameLayout",
+            "",
+            "[0,300][1080,380]",
+            &node(
+                "chat_ui_date_indicator_text",
+                "TextView",
+                day,
+                "[400,310][700,370]",
+                "",
+            ),
+        );
+        let rows = [divider, message_row(400, &parts.concat())].concat();
+        let xml = format!("<hierarchy>{rows}</hierarchy>");
+        parse_dump(&xml, &mut Vec::new())
+    }
+
+    #[test]
+    fn a_day_or_a_time_in_words_that_are_not_understood_is_said() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
+        let strange = |day, time| strange_words(&a_day_and_a_message(day, time), today);
+        assert_eq!(strange("Yesterday", "9:41 PM"), None);
+        assert_eq!(strange("12月24日(木)", "21:41"), None);
+        // Without this the day would be passed over, and the message put under the one before.
+        assert_eq!(strange("xyz 24", "21:41").as_deref(), Some("xyz 24"));
+        assert_eq!(strange("Today", "ab 9:41").as_deref(), Some("ab 9:41"));
+        // A message on its way has words there and no time.
+        assert_eq!(strange("Today", "Sending"), None);
+    }
+
+    #[test]
+    fn the_side_of_a_message_is_told_by_its_row_wherever_the_chat_is_on_the_screen() {
+        // On a tablet the chat has the right half of the screen, beside the list of chats.
+        let row = |bubble: &str, time: Option<&str>| {
+            let time = time.map_or(String::new(), |bounds| {
+                node("chat_ui_row_timestamp", "TextView", "9:41 PM", bounds, "")
+            });
+            let bubble = node(
+                "chat_ui_row_message_layout",
+                "FrameLayout",
+                "",
+                bubble,
+                &node("chat_ui_message_text", "TextView", "hello", bubble, ""),
+            );
+            let row = node(
+                "chat_ui_row_swipeable_framelayout",
+                "FrameLayout",
+                "",
+                "[800,100][1600,200]",
+                &[bubble, time].concat(),
+            );
+            let root = parse_dump(&format!("<hierarchy>{row}</hierarchy>"), &mut Vec::new());
+            let node = root
+                .walk()
+                .into_iter()
+                .find(|n| n.id().ends_with("framelayout"));
+            let (_, piece) = message(node.unwrap()).unwrap();
+            piece.unwrap().sender
+        };
+        // One's own message, short and as long as one gets; the time on its left.
+        let own = [
+            ("[1412,100][1584,200]", "[1329,160][1402,190]"),
+            ("[1048,100][1584,200]", "[965,160][1038,190]"),
+            ("[890,100][1584,200]", "[807,160][880,190]"),
+        ];
+        for (bubble, time) in own {
+            assert_eq!(row(bubble, Some(time)), Sender::Me);
+            assert_eq!(row(bubble, None), Sender::Me);
+        }
+        // One of somebody whose name and picture stand by a message before it.
+        assert_eq!(
+            row("[886,100][1178,200]", Some("[1188,160][1272,190]")),
+            Sender::Unnamed
+        );
+        assert_eq!(row("[886,100][1422,200]", None), Sender::Unnamed);
+        // A card as wide as the chat, its time under it.
+        assert_eq!(
+            row("[886,100][1500,180]", Some("[1420,182][1500,200]")),
+            Sender::Unnamed
+        );
     }
 }

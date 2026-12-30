@@ -12,9 +12,9 @@ use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::DataWriter;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteDC, DeleteObject, GetDC, HALFTONE, ReleaseDC, SRCCOPY, SelectObject, SetStretchBltMode,
-    StretchBlt,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HALFTONE, ReleaseDC, SRCCOPY, SelectObject,
+    SetStretchBltMode, StretchBlt,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
@@ -43,7 +43,7 @@ fn scale() -> i32 {
         .clamp(1, 4)
 }
 
-fn picture_of(window: HWND) -> Result<Picture> {
+pub(crate) fn picture_of(window: HWND) -> Result<Picture> {
     picture_at(window, scale())
 }
 
@@ -156,7 +156,125 @@ pub(crate) fn picture_at(window: HWND, scale: i32) -> Result<Picture> {
     }
 }
 
+/// A part of the screen as it is shown right now, with whatever lies in front there: for
+/// a window that gives no picture of itself (a menu).
+pub(crate) fn screen_at(place: RECT) -> Result<Picture> {
+    let (width, height) = (place.right - place.left, place.bottom - place.top);
+    if width <= 0 || height <= 0 {
+        bail!("that part of the screen has no size");
+    }
+    // SAFETY: as in `picture_at`.
+    unsafe {
+        let screen = GetDC(None);
+        let memory = CreateCompatibleDC(Some(screen));
+        let layout = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(Some(screen), &layout, DIB_RGB_COLORS, &mut bits, None, 0);
+        let taken = match &bitmap {
+            Ok(bitmap) if !bits.is_null() => {
+                let before = SelectObject(memory, (*bitmap).into());
+                let copied = BitBlt(
+                    memory,
+                    0,
+                    0,
+                    width,
+                    height,
+                    Some(screen),
+                    place.left,
+                    place.top,
+                    SRCCOPY,
+                )
+                .is_ok();
+                let points = std::slice::from_raw_parts(
+                    bits.cast::<u8>(),
+                    width as usize * height as usize * 4,
+                )
+                .to_vec();
+                SelectObject(memory, before);
+                copied.then_some(points)
+            }
+            _ => None,
+        };
+        if let Ok(bitmap) = bitmap {
+            let _ = DeleteObject(bitmap.into());
+        }
+        let _ = DeleteDC(memory);
+        ReleaseDC(None, screen);
+        Ok(Picture {
+            place,
+            width,
+            height,
+            scale: 1,
+            points: taken.context("the screen gave no picture of itself")?,
+        })
+    }
+}
+
 impl Picture {
+    /// The picture as red, green and blue, dot by dot.
+    pub(crate) fn dots(&self) -> crate::vlm::Picture {
+        let mut pixels = Vec::with_capacity(self.width as usize * self.height as usize * 3);
+        for point in self.points.as_chunks::<4>().0 {
+            pixels.extend([point[2], point[1], point[0]]);
+        }
+        crate::vlm::Picture {
+            width: self.width as u32,
+            height: self.height as u32,
+            pixels,
+        }
+    }
+
+    /// A part of the picture as a PNG file, with where it is on the screen.
+    pub(crate) fn part(&self, part: Frame) -> Result<crate::ui::Picture> {
+        let by = self.scale as f64;
+        let (width, height) = (self.width as usize, self.height as usize);
+        let within = |value: f64, most: usize| (value.max(0.0) as usize).min(most);
+        let x0 = within((part.x - f64::from(self.place.left)) * by, width);
+        let y0 = within((part.y - f64::from(self.place.top)) * by, height);
+        let x1 = within(
+            (part.x + part.width - f64::from(self.place.left)) * by,
+            width,
+        );
+        let y1 = within(
+            (part.y + part.height - f64::from(self.place.top)) * by,
+            height,
+        );
+        if x1 <= x0 || y1 <= y0 {
+            bail!("that part of the screen is not in LINE's window");
+        }
+        let mut plain = Vec::with_capacity((x1 - x0) * (y1 - y0) * 3);
+        for y in y0..y1 {
+            let row = &self.points[(y * width + x0) * 4..(y * width + x1) * 4];
+            for point in row.as_chunks::<4>().0 {
+                plain.extend([point[2], point[1], point[0]]);
+            }
+        }
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, (x1 - x0) as u32, (y1 - y0) as u32);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.write_header()?.write_image_data(&plain)?;
+        }
+        Ok(crate::ui::Picture {
+            png,
+            left: f64::from(self.place.left) + x0 as f64 / by,
+            top: f64::from(self.place.top) + y0 as f64 / by,
+            scale: by,
+        })
+    }
+
     /// Write a part of the picture as a PNG file: `top` rows left out above, `bottom` below,
     /// and around what is left the margin of one colour the app puts around a photo. `None`
     /// where nothing but that margin is there.
@@ -318,4 +436,103 @@ pub fn words_in(window: HWND) -> Result<(Vec<TextLine>, String)> {
         );
     }
     Ok((words, language))
+}
+
+/// The text recognition of Windows, as a recognizer of pictures.
+pub struct System {
+    engine: OcrEngine,
+    language: String,
+}
+
+impl System {
+    /// The languages are those set up in Windows; see [`engine`] for which one is taken.
+    pub fn new(_languages: &str) -> Result<Self> {
+        let engine = engine()?;
+        let language = engine
+            .RecognizerLanguage()
+            .and_then(|language| language.LanguageTag())
+            .map(|tag| tag.to_string())
+            .unwrap_or_default();
+        Ok(Self { engine, language })
+    }
+
+    /// The words (`apart`) or the lines of a PNG picture, with their places in its points.
+    fn read(&self, png: &[u8], apart: bool) -> Result<Vec<TextLine>> {
+        let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info()?;
+        let mut plain = vec![
+            0;
+            reader
+                .output_buffer_size()
+                .context("the picture is too large")?
+        ];
+        let info = reader.next_frame(&mut plain)?;
+        let step = match info.color_type {
+            png::ColorType::Rgb => 3,
+            png::ColorType::Rgba => 4,
+            _ => bail!("a picture of this kind is not read"),
+        };
+        let mut points = Vec::with_capacity(info.width as usize * info.height as usize * 4);
+        for point in plain[..info.buffer_size()].chunks_exact(step) {
+            points.extend([point[2], point[1], point[0], 255]);
+        }
+        let writer = DataWriter::new()?;
+        writer.WriteBytes(&points)?;
+        let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+            &writer.DetachBuffer()?,
+            BitmapPixelFormat::Bgra8,
+            info.width as i32,
+            info.height as i32,
+            BitmapAlphaMode::Ignore,
+        )?;
+        let found = self.engine.RecognizeAsync(&bitmap)?.join()?;
+        let mut texts = Vec::new();
+        for line in found.Lines()? {
+            let mut whole: Option<TextLine> = None;
+            for word in line.Words()? {
+                let at = word.BoundingRect()?;
+                let word = TextLine {
+                    text: word.Text()?.to_string(),
+                    frame: Frame {
+                        x: f64::from(at.X),
+                        y: f64::from(at.Y),
+                        width: f64::from(at.Width),
+                        height: f64::from(at.Height),
+                    },
+                };
+                if apart {
+                    texts.push(word);
+                    continue;
+                }
+                match &mut whole {
+                    None => whole = Some(word),
+                    Some(whole) => {
+                        crate::ocr::join(&mut whole.text, &word.text);
+                        let right = (whole.frame.x + whole.frame.width)
+                            .max(word.frame.x + word.frame.width);
+                        let bottom = whole.frame.bottom().max(word.frame.bottom());
+                        whole.frame.x = whole.frame.x.min(word.frame.x);
+                        whole.frame.y = whole.frame.y.min(word.frame.y);
+                        whole.frame.width = right - whole.frame.x;
+                        whole.frame.height = bottom - whole.frame.y;
+                    }
+                }
+            }
+            texts.extend(whole);
+        }
+        Ok(texts)
+    }
+}
+
+impl crate::ocr::Recognizer for System {
+    fn lines(&mut self, png: &[u8]) -> Result<Vec<TextLine>> {
+        self.read(png, false)
+    }
+
+    fn words(&mut self, png: &[u8]) -> Result<Vec<TextLine>> {
+        self.read(png, true)
+    }
+
+    fn describe(&self) -> String {
+        format!("Windows ({})", self.language)
+    }
 }

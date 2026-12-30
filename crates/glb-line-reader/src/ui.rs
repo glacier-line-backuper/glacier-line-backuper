@@ -79,6 +79,17 @@ impl Node {
     }
 }
 
+/// A picture of a part of the screen.
+pub struct Picture {
+    /// The picture as a PNG file.
+    pub png: Vec<u8>,
+    /// Where on the screen its top left corner is, in the units of [`Frame`].
+    pub left: f64,
+    pub top: f64,
+    /// How many points of the picture one unit of [`Frame`] is.
+    pub scale: f64,
+}
+
 /// The LINE app on one device.
 pub trait Screen {
     /// Make LINE readable for a while: on a computer this brings its window to the front.
@@ -114,11 +125,33 @@ pub trait Screen {
     fn press(&mut self, handle: usize) -> Result<()>;
 
     /// Put text into a field, replacing what is there. The handle is as for [`Screen::press`].
-    fn set_text(&mut self, handle: usize, text: &str) -> Result<()>;
+    /// A screen that is only looked at has no fields.
+    fn set_text(&mut self, _handle: usize, _text: &str) -> Result<()> {
+        anyhow::bail!("this way of reading does not write into fields")
+    }
 
     /// Move a list's contents down by so many units of [`Frame`] (negative: up), so that with a
     /// positive number earlier rows come into view. `Ok(false)` if this device cannot do that.
     fn scroll(&mut self, list: Frame, distance: f64) -> Result<bool>;
+
+    /// End the app and start it again, so that it holds nothing of what it showed before.
+    /// `Ok(false)` where that is not done: a computer's LINE is the user's to end.
+    fn start_anew(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Whether the app is still where it can be read (in front, on a computer where a
+    /// covered window stops filling its lists). Where it is not, it is put back there and the
+    /// answer is `false`: what was just seen says nothing about the chat.
+    fn in_place(&mut self) -> bool {
+        true
+    }
+
+    /// A picture of a part of the screen as the app draws it right now, for a device that
+    /// can take one without anything else in it. `Ok(None)` where it cannot.
+    fn picture(&mut self, _part: Frame) -> Result<Option<Picture>> {
+        Ok(None)
+    }
 
     /// Have LINE itself save the chat on screen as a text file `name`.txt in `folder`, where the
     /// app can do that: it is all of the chat, in LINE's own words. `Ok(None)` where it cannot.
@@ -179,12 +212,76 @@ pub trait Screen {
         Ok(None)
     }
 
+    /// What the latest look at the rows of the list showed, for a user who wants the screens
+    /// kept: the picture that look was read from where there is one, else one taken now.
+    /// Nothing where LINE's own window or screen cannot be had without anything else in it.
+    fn shown(&mut self, _list: Frame) -> Result<Option<crate::keep::Shown>> {
+        Ok(None)
+    }
+
+    /// What lay over the list in the latest look at its rows, where the device tells that.
+    fn covered(&self) -> &[Frame] {
+        &[]
+    }
+
+    /// How much of a message of this text the picture of the screen showed (0–100), for a
+    /// screen that lays its own pictures against what the app tells.
+    fn seen(&self, _text: &str) -> Option<u8> {
+        None
+    }
+
+    /// How far such a screen's pictures agreed with the app, summed up.
+    fn agreement(&self) -> Option<crate::ocr::Agreement> {
+        None
+    }
+
     /// How far the rows of the list had moved down the screen, by the last [`Screen::scroll`],
     /// when the screen was last looked at: where the device tells, which is more exact than
     /// what can be worked out from the rows.
     fn scrolled(&self) -> Option<f64> {
         None
     }
+
+    /// Where the list stood when the screen was last looked at, if the screen itself can
+    /// tell that against earlier looks, to the dot: a number for the stretch of the chat it
+    /// is in, and how far its rows had gone down the screen in that stretch in all. Two
+    /// looks of one stretch lie apart by the difference, however many looks were between
+    /// them and whether those could be followed or not; of two looks in two stretches
+    /// nothing is known. A stretch that turns out to be part of another is not told again.
+    fn place(&self) -> Option<(u32, f64)> {
+        None
+    }
+
+    /// Whether the screen, when it was last looked at, showed that newer messages lie
+    /// below what is in view (LINE's button that goes to the newest one): then the list
+    /// does not stand at its newest end, whatever else says so.
+    fn newer_below(&self) -> bool {
+        false
+    }
+
+    /// Whether the rows are read from pictures of the screen: then a row may be read
+    /// differently from one look to the next, and a look that cannot be joined to the one
+    /// before may be a misreading rather than a jump of the list.
+    fn reads_pictures(&self) -> bool {
+        false
+    }
+
+    /// Whether the screen showed only the beginning of the message with this text, and said
+    /// so. What an app tells of a message is always the whole of it.
+    fn cut_short(&self, _text: &str) -> bool {
+        false
+    }
+
+    /// How many messages such a screen knows it did not see whole in any look, so that they
+    /// are written without their words or missing.
+    fn lost(&self) -> usize {
+        0
+    }
+
+    /// Tells such a screen how far the rows had gone down between its last two looks, as
+    /// the rows themselves told it (or that they did not): it asks where its pictures did
+    /// not tell.
+    fn went(&mut self, _moved: Option<f64>) {}
 
     /// Whether a look at the screen waits by itself until nothing on it moves any more, so
     /// that nobody has to wait before looking.

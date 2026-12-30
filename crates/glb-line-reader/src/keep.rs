@@ -1,0 +1,926 @@
+//! The screens a chat was read from, handed over beside its transcript (`--keep-screens`), so
+//! that whoever reads the backup can go back and look at what LINE showed.
+//!
+//! Only the part of the screen the messages are in is kept. The pictures are written while
+//! the chat is read, by a thread of their own, into a folder that is called unfinished until
+//! the reading is done; a reading goes from the newest message back, so their names count
+//! down, and the folder is in the order of the chat whenever it breaks off. In the end the
+//! pictures that show nothing the others do not show are taken out, and the rest are numbered
+//! from the oldest on.
+
+use crate::line::Transcript;
+use crate::ui::Frame;
+use crate::vlm::Picture;
+use anyhow::{Context, Result};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::thread::JoinHandle;
+
+/// A picture as it came: packed by the system, or as its dots.
+pub enum Dots {
+    Png(Vec<u8>),
+    Plain(Picture),
+}
+
+/// What a look at the messages showed.
+pub struct Shown {
+    pub dots: Dots,
+    /// The part of the picture the messages are in: left, top, width, height, in its dots.
+    pub part: (u32, u32, u32, u32),
+    /// Where that part is from its upper to its lower edge, in the units rows are told in.
+    pub from: f64,
+    pub to: f64,
+}
+
+impl Shown {
+    /// The place `area` of a picture that has `scale` dots for a unit and begins at
+    /// (`left`, `top`) of the screen.
+    pub fn of(dots: Dots, area: Frame, left: f64, top: f64, scale: f64) -> Self {
+        let dot = |length: f64| (length * scale).round().max(0.0) as u32;
+        Self {
+            dots,
+            part: (
+                dot(area.x - left),
+                dot(area.y - top),
+                dot(area.width),
+                dot(area.height),
+            ),
+            from: area.y,
+            to: area.bottom(),
+        }
+    }
+}
+
+/// Two places closer than this are the same.
+const SAME: f64 = 3.0;
+
+/// One kept picture, by places in the chat: what it covers, and the rows it shows whole.
+#[derive(Debug, Clone)]
+struct Shot {
+    id: u32,
+    from: f64,
+    to: f64,
+    /// Which stretch of the chat it was seen in, where the chat is read in stretches.
+    stretch: usize,
+    rows: Vec<(f64, f64)>,
+}
+
+/// The kept pictures with what each shows of the chat.
+#[derive(Debug, Default)]
+pub struct Shots {
+    all: Vec<Shot>,
+}
+
+fn same_row(a: (f64, f64), b: (f64, f64)) -> bool {
+    let shared = a.1.min(b.1) - a.0.max(b.0);
+    shared * 2.0 > (a.1 - a.0).max(b.1 - b.0)
+}
+
+/// How much of the way `from`..`to` the given ways leave open.
+fn left_open(from: f64, to: f64, mut ways: Vec<(f64, f64)>) -> f64 {
+    ways.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut at, mut open) = (from, 0.0);
+    for (start, end) in ways {
+        if start > at {
+            open += start.min(to) - at;
+        }
+        at = at.max(end);
+        if at >= to {
+            return open;
+        }
+    }
+    open + (to - at)
+}
+
+impl Shots {
+    /// Whether a look over `from`..`to` that shows these rows whole shows anything the kept
+    /// pictures do not: a row, or a good part of a message too high to be seen whole.
+    pub fn wants(&self, from: f64, to: f64, rows: &[(f64, f64)]) -> bool {
+        let near: Vec<&Shot> = self
+            .all
+            .iter()
+            .filter(|shot| shot.from < to && shot.to > from)
+            .collect();
+        rows.iter().any(|row| {
+            !near
+                .iter()
+                .any(|shot| shot.rows.iter().any(|known| same_row(*known, *row)))
+        }) || left_open(from, to, near.iter().map(|s| (s.from, s.to)).collect()) > (to - from) * 0.3
+    }
+
+    pub fn add(&mut self, id: u32, from: f64, to: f64, stretch: usize, rows: Vec<(f64, f64)>) {
+        self.all.push(Shot {
+            id,
+            from,
+            to,
+            stretch,
+            rows,
+        });
+    }
+
+    /// The places of a stretch (or of all) turned out to lie `by` further on, in `into`.
+    pub fn laid(&mut self, stretch: Option<usize>, into: usize, by: f64) {
+        for shot in self
+            .all
+            .iter_mut()
+            .filter(|shot| stretch.is_none_or(|stretch| shot.stretch == stretch))
+        {
+            shot.stretch = into;
+            shot.from += by;
+            shot.to += by;
+            for row in &mut shot.rows {
+                row.0 += by;
+                row.1 += by;
+            }
+        }
+    }
+
+    /// Leave out what the others show as well, and put the rest in the order of the chat.
+    pub fn thin(&mut self) {
+        self.all.sort_by(|a, b| a.from.total_cmp(&b.from));
+        let mut at = 0;
+        while at < self.all.len() {
+            let one = &self.all[at];
+            let others: Vec<&Shot> = self
+                .all
+                .iter()
+                .enumerate()
+                .filter(|(other, shot)| *other != at && shot.from < one.to && shot.to > one.from)
+                .map(|(_, shot)| shot)
+                .collect();
+            let known = one.rows.iter().all(|row| {
+                others
+                    .iter()
+                    .any(|shot| shot.rows.iter().any(|other| same_row(*row, *other)))
+            });
+            let ways = others.iter().map(|shot| (shot.from, shot.to)).collect();
+            if known && left_open(one.from, one.to, ways) <= SAME.min((one.to - one.from) * 0.01) {
+                self.all.remove(at);
+            } else {
+                at += 1;
+            }
+        }
+    }
+
+    /// The pictures a row is seen in: those that show it whole, or, if none does, all that
+    /// show a part of it.
+    fn showing(&self, row: (f64, f64)) -> Vec<u32> {
+        let whole: Vec<u32> = self
+            .all
+            .iter()
+            .filter(|shot| shot.rows.iter().any(|known| same_row(*known, row)))
+            .map(|shot| shot.id)
+            .collect();
+        if !whole.is_empty() {
+            return whole;
+        }
+        let least = ((row.1 - row.0) * 0.05).min(SAME);
+        self.all
+            .iter()
+            .filter(|shot| row.1.min(shot.to) - row.0.max(shot.from) > least)
+            .map(|shot| shot.id)
+            .collect()
+    }
+}
+
+/// What the writing thread wrote: how many bytes of each picture, and what went wrong first.
+#[derive(Default)]
+struct Written {
+    bytes: HashMap<u32, usize>,
+    failed: usize,
+    error: Option<String>,
+}
+
+/// Writes the pictures of one reading.
+pub struct Keeper {
+    out: PathBuf,
+    /// What the files of this chat are called.
+    name: String,
+    part: PathBuf,
+    asked: u32,
+    pictures: Option<SyncSender<(u32, Shown)>>,
+    writer: Option<JoinHandle<Written>>,
+    written: Written,
+    /// The numbers of the pictures that stay, the oldest first.
+    order: Vec<u32>,
+}
+
+fn unfinished_name(id: u32) -> String {
+    format!("{:06}.png", 999_999u32.saturating_sub(id))
+}
+
+/// What a picture is called in the end, counted from 0.
+fn final_name(at: usize) -> String {
+    format!("{:04}.png", at + 1)
+}
+
+/// The folder of the pictures of a chat, beside its transcript.
+fn folder_name(chat: &str) -> String {
+    format!("{chat}-screens")
+}
+
+impl Keeper {
+    /// `name` is what the folder of the pictures is called by, beside what else the reader
+    /// hands over.
+    pub fn new(out: &Path, name: &str) -> Self {
+        Self {
+            out: out.to_path_buf(),
+            name: name.to_string(),
+            part: PathBuf::new(),
+            asked: 0,
+            pictures: None,
+            writer: None,
+            written: Written::default(),
+            order: Vec::new(),
+        }
+    }
+
+    /// The chat is about to be read.
+    pub fn open(&mut self) {
+        let called = folder_name(&self.name);
+        // What an earlier reading that broke off has left is not touched.
+        let mut part = self.out.join(format!("{called} (unfinished)"));
+        let mut nth = 2;
+        while part.exists() {
+            part = self.out.join(format!("{called} (unfinished {nth})"));
+            nth += 1;
+        }
+        self.part = part.clone();
+        // A few at most wait to be packed: each is several megabytes until then.
+        let (pictures, to_write) = sync_channel::<(u32, Shown)>(3);
+        self.pictures = Some(pictures);
+        self.writer = Some(std::thread::spawn(move || {
+            let mut written = Written::default();
+            for (id, shown) in to_write {
+                match write(&part, id, shown) {
+                    Ok(bytes) => {
+                        written.bytes.insert(id, bytes);
+                    }
+                    Err(error) => {
+                        written.failed += 1;
+                        written.error.get_or_insert_with(|| format!("{error:#}"));
+                    }
+                }
+            }
+            written
+        }));
+    }
+
+    /// Keep one picture; the number it is known by from here on.
+    pub fn keep(&mut self, shown: Shown) -> u32 {
+        let id = self.asked;
+        self.asked += 1;
+        if let Some(pictures) = &self.pictures {
+            // Where nobody writes any more the picture is missing in what was written.
+            let _ = pictures.send((id, shown));
+        }
+        id
+    }
+
+    /// Wait until every picture is written.
+    fn settle(&mut self) {
+        self.pictures = None;
+        if let Some(writer) = self.writer.take() {
+            self.written = writer.join().unwrap_or_default();
+        }
+    }
+
+    /// The chat is read: say in each of its lines which pictures show it. `rows` are the
+    /// places of the lines in the chat, in the measure of `shots`. With `only_lines`,
+    /// pictures that show none of the lines are left out (days before the first one wanted).
+    pub fn name_in(
+        &mut self,
+        transcript: &mut Transcript,
+        mut shots: Shots,
+        rows: &[(f64, f64)],
+        only_lines: bool,
+    ) {
+        self.settle();
+        shots
+            .all
+            .retain(|shot| self.written.bytes.contains_key(&shot.id));
+        if only_lines {
+            let wanted: std::collections::HashSet<u32> =
+                rows.iter().flat_map(|row| shots.showing(*row)).collect();
+            shots.all.retain(|shot| wanted.contains(&shot.id));
+        }
+        shots.thin();
+        self.order = shots.all.iter().map(|shot| shot.id).collect();
+        let names: HashMap<u32, String> = self
+            .order
+            .iter()
+            .enumerate()
+            .map(|(at, id)| (*id, final_name(at)))
+            .collect();
+        for (line, row) in transcript.lines.iter_mut().zip(rows) {
+            line.screens = shots
+                .showing(*row)
+                .iter()
+                .filter_map(|id| names.get(id).cloned())
+                .collect();
+        }
+        transcript.screens = Some(folder_name(&self.name));
+    }
+
+    /// Put the pictures under their last names.
+    pub fn finish(&mut self) -> Result<()> {
+        let folder = self.out.join(folder_name(&self.name));
+        std::fs::create_dir_all(&folder)
+            .with_context(|| format!("the folder {} could not be made", folder.display()))?;
+        for (at, id) in self.order.iter().enumerate() {
+            std::fs::rename(
+                self.part.join(unfinished_name(*id)),
+                folder.join(final_name(at)),
+            )?;
+        }
+        for id in self.written.bytes.keys() {
+            if !self.order.contains(id) {
+                let _ = std::fs::remove_file(self.part.join(unfinished_name(*id)));
+            }
+        }
+        // Only if nothing else is in it.
+        let _ = std::fs::remove_dir(&self.part);
+        if let Some(error) = &self.written.error {
+            eprintln!("{} screens could not be kept: {error}", self.written.failed);
+        }
+        Ok(())
+    }
+
+    /// Nothing came of the reading: its pictures, which are readable chats, go with it.
+    pub fn discard(&mut self) {
+        self.settle();
+        for id in self.written.bytes.keys() {
+            let _ = std::fs::remove_file(self.part.join(unfinished_name(*id)));
+        }
+        let _ = std::fs::remove_dir(&self.part);
+    }
+}
+
+fn write(folder: &Path, id: u32, shown: Shown) -> Result<usize> {
+    let picture = match shown.dots {
+        Dots::Png(png) => Picture::decode(&png)?,
+        Dots::Plain(picture) => picture,
+    };
+    let (pixels, width, height) = picture.cut(shown.part);
+    anyhow::ensure!(width > 0 && height > 0, "a picture without the messages");
+    let png = pack(&pixels, width, height)?;
+    std::fs::create_dir_all(folder)?;
+    std::fs::write(folder.join(unfinished_name(id)), &png)?;
+    Ok(png.len())
+}
+
+/// A picture as a small PNG: of 256 colours, which writing and bubbles do not need and photos
+/// do well enough with. It takes about a quarter of the room of all colours.
+fn pack(pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let (palette, dots) = few_colours(pixels);
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, width, height);
+    encoder.set_color(png::ColorType::Indexed);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_palette(palette);
+    encoder.set_compression(png::Compression::Balanced);
+    // Numbers of colours next to each other say nothing about each other.
+    encoder.set_filter(png::Filter::NoFilter);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&dots)?;
+    writer.finish()?;
+    Ok(png)
+}
+
+/// Which of 32768 shades a dot is of: colours that hardly differ are counted together.
+fn shade(dot: &[u8]) -> usize {
+    usize::from(dot[0] >> 3) << 10 | usize::from(dot[1] >> 3) << 5 | usize::from(dot[2] >> 3)
+}
+
+/// The 256 colours (at most) a picture is best told in, and each of its dots as one of them:
+/// the shades it has are parted in two again and again, where the most dots lie furthest
+/// apart, and each part is given its mean colour.
+fn few_colours(pixels: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    // A picture that has no more colours than that keeps them as they are.
+    let mut own: HashMap<&[u8; 3], u8> = HashMap::new();
+    for dot in pixels.as_chunks::<3>().0 {
+        if !own.contains_key(dot) {
+            if own.len() == 256 {
+                own.clear();
+                break;
+            }
+            own.insert(dot, own.len() as u8);
+        }
+    }
+    if !own.is_empty() {
+        let mut palette = vec![0; own.len() * 3];
+        for (dot, at) in &own {
+            palette[usize::from(*at) * 3..][..3].copy_from_slice(dot.as_slice());
+        }
+        return (
+            palette,
+            pixels
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|dot| own[dot])
+                .collect(),
+        );
+    }
+    /// How many dots, and their red, green and blue summed up.
+    type Sum = [u64; 4];
+    let mut shades: Vec<Sum> = vec![[0; 4]; 1 << 15];
+    for dot in pixels.as_chunks::<3>().0 {
+        let sum = &mut shades[shade(dot)];
+        sum[0] += 1;
+        for colour in 0..3 {
+            sum[colour + 1] += u64::from(dot[colour]);
+        }
+    }
+    let mean = |n: usize, colour: usize| shades[n][colour + 1] as f64 / shades[n][0] as f64;
+    // How far a part spreads in the colour it spreads most in, by the dots it has.
+    let spread = |part: &[usize]| -> (f64, usize) {
+        (0..3)
+            .map(|colour| {
+                let (mut dots, mut sum, mut squares) = (0.0, 0.0, 0.0);
+                for n in part {
+                    let (count, value) = (shades[*n][0] as f64, mean(*n, colour));
+                    dots += count;
+                    sum += count * value;
+                    squares += count * value * value;
+                }
+                (squares - sum * sum / dots, colour)
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap_or((0.0, 0))
+    };
+    let all: Vec<usize> = (0..shades.len()).filter(|n| shades[*n][0] > 0).collect();
+    if all.is_empty() {
+        return (vec![0; 3], Vec::new());
+    }
+    let mut parts = vec![(spread(&all), all)];
+    while parts.len() < 256 {
+        let Some(widest) = (0..parts.len())
+            .filter(|at| parts[*at].1.len() > 1)
+            .max_by(|a, b| parts[*a].0.0.total_cmp(&parts[*b].0.0))
+        else {
+            break;
+        };
+        let ((_, colour), mut part) = parts.swap_remove(widest);
+        part.sort_by(|a, b| mean(*a, colour).total_cmp(&mean(*b, colour)));
+        // Parted at its mean, with at least one shade on either side.
+        let dots: f64 = part.iter().map(|n| shades[*n][0] as f64).sum();
+        let sum: f64 = part
+            .iter()
+            .map(|n| shades[*n][0] as f64 * mean(*n, colour))
+            .sum();
+        let middle = part
+            .partition_point(|n| mean(*n, colour) < sum / dots)
+            .clamp(1, part.len() - 1);
+        let upper = part.split_off(middle);
+        parts.push((spread(&part), part));
+        parts.push((spread(&upper), upper));
+    }
+    let mut palette = Vec::with_capacity(parts.len() * 3);
+    let mut which = vec![0u8; shades.len()];
+    for (at, (_, part)) in parts.iter().enumerate() {
+        let dots: u64 = part.iter().map(|n| shades[*n][0]).sum();
+        for colour in 0..3 {
+            let sum: u64 = part.iter().map(|n| shades[*n][colour + 1]).sum();
+            palette.push(((sum + dots / 2) / dots) as u8);
+        }
+        for n in part {
+            which[*n] = at as u8;
+        }
+    }
+    let dots = pixels
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|dot| which[shade(dot)])
+        .collect();
+    (palette, dots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::line::{FORMAT, Line};
+    use crate::ui::{Node, Role, Screen};
+
+    fn shots(list: &[(f64, f64)]) -> Shots {
+        // A chat of rows 10 high; every picture shows the rows that lie in it whole.
+        let mut all = Shots::default();
+        for (id, (from, to)) in list.iter().enumerate() {
+            let rows = (0..100)
+                .map(|n| (n as f64 * 10.0, n as f64 * 10.0 + 10.0))
+                .filter(|row| row.0 >= *from && row.1 <= *to)
+                .collect();
+            all.add(id as u32, *from, *to, 0, rows);
+        }
+        all
+    }
+
+    #[test]
+    fn a_look_that_shows_nothing_new_is_not_kept() {
+        let kept = shots(&[(50.0, 100.0)]);
+        assert!(!kept.wants(50.0, 100.0, &[(50.0, 60.0), (90.0, 100.0)]));
+        assert!(kept.wants(40.0, 90.0, &[(40.0, 50.0), (50.0, 60.0)]));
+        // In the middle of a message higher than the list no row is whole.
+        assert!(kept.wants(20.0, 70.0, &[]));
+        assert!(!kept.wants(48.0, 98.0, &[]));
+    }
+
+    #[test]
+    fn pictures_the_others_make_needless_are_taken_out() {
+        // Taken from the newest end back, by half a list each time.
+        let mut all = shots(&[(60.0, 100.0), (40.0, 80.0), (20.0, 60.0), (0.0, 40.0)]);
+        all.thin();
+        let left: Vec<u32> = all.all.iter().map(|shot| shot.id).collect();
+        // 0..40, and what is left when 20..60 is known by its neighbours, oldest first.
+        assert_eq!(left, vec![3, 1, 0]);
+        for n in 0..10 {
+            assert!(
+                !all.showing((n as f64 * 10.0, n as f64 * 10.0 + 10.0))
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn a_message_higher_than_the_list_is_seen_in_every_picture_of_it() {
+        let mut all = Shots::default();
+        all.add(0, 60.0, 100.0, 0, vec![]);
+        all.add(1, 30.0, 70.0, 0, vec![]);
+        all.add(2, 0.0, 40.0, 0, vec![(0.0, 9.0)]);
+        assert_eq!(all.showing((10.0, 95.0)), vec![0, 1, 2]);
+        assert_eq!(all.showing((0.0, 9.0)), vec![2]);
+    }
+
+    #[test]
+    fn a_stretch_that_is_laid_to_another_takes_its_pictures_along() {
+        let mut all = Shots::default();
+        all.add(0, 0.0, 40.0, 0, vec![(0.0, 10.0)]);
+        all.add(1, -10_040.0, -10_000.0, 1, vec![(-10_040.0, -10_030.0)]);
+        all.laid(Some(1), 0, 10_000.0);
+        assert_eq!(all.showing((-40.0, -30.0)), vec![1]);
+        assert_eq!(all.showing((0.0, 10.0)), vec![0]);
+    }
+
+    /// A made-up picture: 8 wide, 6 high, each row of its own grey.
+    fn made_up(shade: u8) -> Picture {
+        Picture {
+            width: 8,
+            height: 6,
+            pixels: (0..6u8).flat_map(|y| [shade + y; 24]).collect(),
+        }
+    }
+
+    fn line(text: &str) -> Line {
+        Line {
+            date: chrono::NaiveDate::from_ymd_opt(2026, 3, 1).unwrap(),
+            time: Some("09:00".to_string()),
+            sender: Some(String::new()),
+            text: text.to_string(),
+            ..Line::default()
+        }
+    }
+
+    fn transcript(lines: Vec<Line>) -> Transcript {
+        Transcript {
+            format: FORMAT,
+            source: "line-android".to_string(),
+            title: "a/b <&>".to_string(),
+            reached_start: true,
+            lines,
+            ..Transcript::default()
+        }
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("glb-keep-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    fn names(folder: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn keep(keeper: &mut Keeper, shade: u8) -> u32 {
+        keeper.keep(Shown {
+            dots: Dots::Plain(made_up(shade)),
+            part: (0, 1, 8, 4),
+            from: 0.0,
+            to: 4.0,
+        })
+    }
+
+    #[test]
+    fn pictures_are_cut_to_the_messages_numbered_from_the_oldest_and_named_in_the_lines() {
+        let out = folder("whole");
+        let mut keeper = Keeper::new(&out, "chat-0001-tree");
+        keeper.open();
+        let mut shots = Shots::default();
+        // The newest first, as a chat is read.
+        let new = keep(&mut keeper, 100);
+        shots.add(new, 10.0, 20.0, 0, vec![(10.0, 20.0)]);
+        let old = keep(&mut keeper, 50);
+        shots.add(old, 0.0, 10.0, 0, vec![(0.0, 10.0)]);
+        let mut read = transcript(vec![line("old <b>"), line("new")]);
+        keeper.name_in(&mut read, shots, &[(0.0, 10.0), (10.0, 20.0)], false);
+        keeper.finish().unwrap();
+        let kept = out.join("chat-0001-tree-screens");
+        assert_eq!(read.screens.as_deref(), Some("chat-0001-tree-screens"));
+        assert_eq!(names(&kept), ["0001.png", "0002.png"]);
+        assert_eq!(read.lines[0].screens, ["0001.png"]);
+        assert_eq!(read.lines[1].screens, ["0002.png"]);
+        let first = Picture::decode(&std::fs::read(kept.join("0001.png")).unwrap()).unwrap();
+        assert_eq!((first.width, first.height), (8, 4));
+        assert_eq!((first.pixels[0], first.pixels[3 * 8 * 3]), (51, 54));
+        // Nothing unfinished is left behind.
+        assert_eq!(names(&out), ["chat-0001-tree-screens"]);
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn pictures_of_days_that_were_not_wanted_are_not_kept() {
+        let out = folder("since");
+        let mut keeper = Keeper::new(&out, "chat");
+        keeper.open();
+        let mut shots = Shots::default();
+        for (n, from) in [20.0, 10.0, 0.0].into_iter().enumerate() {
+            let id = keep(&mut keeper, 40 * n as u8);
+            shots.add(id, from, from + 10.0, 0, vec![(from, from + 10.0)]);
+        }
+        let mut read = transcript(vec![line("new")]);
+        keeper.name_in(&mut read, shots, &[(20.0, 30.0)], true);
+        keeper.finish().unwrap();
+        assert_eq!(names(&out.join("chat-screens")), ["0001.png"]);
+        assert_eq!(read.lines[0].screens, ["0001.png"]);
+        assert!(!keeper.part.exists());
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn a_picture_is_told_in_few_colours_that_are_near_its_own() {
+        // Every shade of two colours, over a plain field with writing.
+        let mut pixels = Vec::new();
+        for y in 0..64u8 {
+            for x in 0..64u8 {
+                pixels.extend([x * 4, y * 4, 128]);
+            }
+        }
+        for n in 0..4096 {
+            let ink = n % 7 == 0;
+            pixels.extend(if ink { [17; 3] } else { [250, 240, 230] });
+        }
+        let (palette, dots) = few_colours(&pixels);
+        assert!(palette.len() <= 256 * 3 && dots.len() * 3 == pixels.len());
+        let packed = Picture::decode(&pack(&pixels, 64, 128).unwrap()).unwrap();
+        let far = |from: usize, to: usize| {
+            (from..to)
+                .map(|n| pixels[n].abs_diff(packed.pixels[n]))
+                .max()
+                .unwrap()
+        };
+        assert!(far(0, 64 * 64 * 3) <= 24, "{}", far(0, 64 * 64 * 3));
+        assert_eq!(far(64 * 64 * 3, pixels.len()), 0);
+    }
+
+    #[test]
+    fn a_reading_that_breaks_off_leaves_no_pictures_behind() {
+        let out = folder("broken");
+        let mut keeper = Keeper::new(&out, "chat");
+        keeper.open();
+        for shade in [90, 60, 30] {
+            keep(&mut keeper, shade);
+        }
+        keeper.discard();
+        assert!(names(&out).is_empty());
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    /// A made-up app: a chat of rows of many heights, one higher than the list, each drawn in
+    /// a grey of its own.
+    struct App {
+        /// How high each row is, the oldest first; the first is the divider of the day.
+        rows: Vec<f64>,
+        /// How far the list stands above its newest end.
+        back: f64,
+        tells_all: bool,
+        pictures: usize,
+    }
+
+    const LIST: Frame = Frame {
+        x: 100.0,
+        y: 50.0,
+        width: 100.0,
+        height: 200.0,
+    };
+
+    impl App {
+        fn new(tells_all: bool) -> Self {
+            let mut rows = vec![20.0];
+            rows.extend((0..14).map(|n| 30.0 + f64::from(n * 7 % 5) * 12.0));
+            rows[6] = if tells_all { 150.0 } else { 90.0 };
+            Self {
+                rows,
+                back: 0.0,
+                tells_all,
+                pictures: 0,
+            }
+        }
+
+        fn frames(&self) -> Vec<Frame> {
+            let mut y = LIST.bottom() + self.back - self.rows.iter().sum::<f64>();
+            let mut frames = Vec::new();
+            for height in &self.rows {
+                let frame = Frame {
+                    y,
+                    height: *height,
+                    ..LIST
+                };
+                frames.push(frame);
+                y += height;
+            }
+            frames
+        }
+    }
+
+    fn node(role: Role, label: &str, frame: Frame, children: Vec<Node>) -> Node {
+        Node {
+            role,
+            native_role: String::new(),
+            label: label.to_string(),
+            value: String::new(),
+            frame,
+            handle: 0,
+            children,
+        }
+    }
+
+    impl Screen for App {
+        fn tells_all_rows(&self) -> bool {
+            self.tells_all
+        }
+
+        fn read(&mut self) -> Result<Node> {
+            let whole = Frame {
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 300.0,
+            };
+            let chats = Frame { x: 0.0, ..LIST };
+            let title = Frame {
+                y: 10.0,
+                height: 20.0,
+                ..LIST
+            };
+            let parts = vec![
+                node(Role::List, "", chats, vec![]),
+                node(Role::Button, "chat", title, vec![]),
+                node(Role::List, "", LIST, vec![]),
+            ];
+            Ok(node(Role::Window, "", whole, parts))
+        }
+
+        fn rows_in_view(&mut self, list: Frame) -> Result<Vec<Node>> {
+            let told = |frame: &Frame| {
+                self.tells_all || (frame.y < list.bottom() && frame.bottom() > list.y)
+            };
+            Ok(self
+                .frames()
+                .iter()
+                .enumerate()
+                .filter(|(_, frame)| told(frame))
+                .map(|(n, frame)| {
+                    let said = match n {
+                        0 => "2026年3月1日".to_string(),
+                        n => format!("Alice, message {n}, 下午 1:{n:02}"),
+                    };
+                    node(
+                        Role::Row,
+                        "",
+                        *frame,
+                        vec![node(Role::Text, &said, *frame, vec![])],
+                    )
+                })
+                .collect())
+        }
+
+        fn press(&mut self, _handle: usize) -> Result<()> {
+            Ok(())
+        }
+
+        fn scroll(&mut self, list: Frame, distance: f64) -> Result<bool> {
+            let most = self.rows.iter().sum::<f64>() - list.height;
+            self.back = (self.back + distance).clamp(0.0, most);
+            Ok(true)
+        }
+
+        fn waits_for_rest(&self) -> bool {
+            true
+        }
+
+        fn shown(&mut self, list: Frame) -> Result<Option<Shown>> {
+            self.pictures += 1;
+            let mut pixels = vec![255; 200 * 300 * 3];
+            for (n, frame) in self.frames().iter().enumerate() {
+                for y in frame.y.max(0.0) as usize..frame.bottom().clamp(0.0, 300.0) as usize {
+                    pixels[y * 600..(y + 1) * 600].fill(n as u8);
+                }
+            }
+            let picture = Picture {
+                width: 200,
+                height: 300,
+                pixels,
+            };
+            Ok(Some(Shown::of(Dots::Plain(picture), list, 0.0, 0.0, 1.0)))
+        }
+
+        fn describe(&self) -> String {
+            "a made-up app".to_string()
+        }
+    }
+
+    /// Read the made-up chat with its screens kept: every message is whole in the pictures
+    /// named with it, and the pictures follow each other as the chat does.
+    fn every_message_is_in_its_picture(tells_all: bool) {
+        let out = folder(if tells_all { "all" } else { "strip" });
+        let read = |keeper: Option<Keeper>| {
+            let mut app = App::new(tells_all);
+            let options = crate::line::Options::default();
+            let mut reader =
+                crate::line::Reader::new(&mut app, "line-test", options, Default::default());
+            if let Some(keeper) = keeper {
+                reader = reader.keep_screens(keeper);
+            }
+            let read = reader.read_open_chat().unwrap();
+            let keeper = reader.keeper();
+            drop(reader);
+            (read, keeper, app)
+        };
+        let (transcript, keeper, app) = read(Some(Keeper::new(&out, "chat")));
+        keeper.unwrap().finish().unwrap();
+        let kept = out.join("chat-screens");
+        let pictures = names(&kept).len();
+        assert_eq!(transcript.lines.len(), 14);
+        assert!(transcript.reached_start && transcript.gaps == 0);
+        assert!(pictures <= app.pictures && pictures >= 4);
+        let mut oldest_shown = 0;
+        for at in 0..pictures {
+            let png = std::fs::read(kept.join(final_name(at))).unwrap();
+            let first = Picture::decode(&png).unwrap().pixels[0];
+            assert!(first >= oldest_shown, "picture {at} is out of order");
+            oldest_shown = first;
+        }
+        for (n, line) in transcript.lines.iter().enumerate() {
+            assert_eq!(line.text, format!("message {}", n + 1));
+            assert!(!line.screens.is_empty(), "{} has no picture", line.text);
+            let mut shown = 0.0;
+            for name in &line.screens {
+                let png = std::fs::read(kept.join(name)).unwrap();
+                let picture = Picture::decode(&png).unwrap();
+                assert_eq!((picture.width, picture.height), (100, 200));
+                let high = picture
+                    .pixels
+                    .as_chunks::<300>()
+                    .0
+                    .iter()
+                    .filter(|row| row[0] == n as u8 + 1)
+                    .count();
+                assert!(high > 0, "{} is not in {name}", line.text);
+                shown += high as f64;
+            }
+            // (One nearly as high as the list may be in two pictures, a part in each.)
+            assert!(shown >= app.rows[n + 1], "{} is not whole", line.text);
+        }
+        // Without the option the same is read, no picture is taken, and nothing of it is in
+        // the file.
+        let (plain, _, app) = read(None);
+        assert_eq!(app.pictures, 0);
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("screens"));
+        let mut without = transcript;
+        without.screens = None;
+        for line in &mut without.lines {
+            line.screens.clear();
+        }
+        assert_eq!(serde_json::to_string(&without).unwrap(), json);
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn a_chat_read_screen_by_screen_names_the_picture_of_every_message() {
+        every_message_is_in_its_picture(false);
+    }
+
+    #[test]
+    fn a_chat_that_tells_all_its_rows_is_gone_through_and_names_the_picture_of_every_message() {
+        every_message_is_in_its_picture(true);
+    }
+}

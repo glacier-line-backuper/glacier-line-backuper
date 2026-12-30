@@ -140,6 +140,11 @@ pub struct AndroidLine {
     covers: Vec<Frame>,
     /// The covers already named in the trace.
     named: std::collections::HashSet<String>,
+    /// Whether the picture of the screen comes sooner as its bare dots than as a PNG, once
+    /// both were tried on this device.
+    bare: std::cell::Cell<Option<bool>>,
+    /// How much memory Android lets LINE use, in KB, once it was asked for.
+    heap_limit: Option<u64>,
 }
 
 impl AndroidLine {
@@ -158,6 +163,8 @@ impl AndroidLine {
             latest: None,
             covers: Vec::new(),
             named: std::collections::HashSet::new(),
+            bare: std::cell::Cell::new(None),
+            heap_limit: None,
             helper: std::cell::RefCell::new(None),
             scrolled: std::cell::Cell::new(None),
             dragged: std::cell::Cell::new(false),
@@ -209,6 +216,84 @@ impl AndroidLine {
     /// The picture of the screen, as a PNG.
     pub fn screenshot(&self) -> Result<Vec<u8>> {
         self.bytes("screencap -p")
+    }
+
+    /// The picture of the screen. It can be had as its bare dots (the device has no PNG to
+    /// pack and this program none to unpack, but far more goes over the wire) or as a PNG:
+    /// which is sooner depends on the device and the wire, so the first picture is taken
+    /// both ways and the sooner way is kept. Where the bare dots come in a way that is not
+    /// understood, the PNG is taken.
+    pub fn picture(&self) -> Result<crate::vlm::Picture> {
+        let bare = || {
+            self.bytes("screencap")
+                .ok()
+                .and_then(|raw| bare_picture(&raw))
+        };
+        let packed = || crate::vlm::Picture::decode(&self.screenshot()?);
+        match self.bare.get() {
+            Some(true) => bare().map_or_else(packed, Ok),
+            Some(false) => packed(),
+            None => {
+                let began = std::time::Instant::now();
+                let dots = bare();
+                let for_dots = began.elapsed();
+                let began = std::time::Instant::now();
+                let picture = packed()?;
+                let sooner = dots.is_some() && for_dots < began.elapsed();
+                self.bare.set(Some(sooner));
+                if std::env::var_os("GLB_READER_TRACE").is_some() {
+                    eprintln!(
+                        "android: a picture as bare dots took {} ms, as a PNG {} ms",
+                        for_dots.as_millis(),
+                        began.elapsed().as_millis()
+                    );
+                }
+                Ok(picture)
+            }
+        }
+    }
+
+    /// How many dots the screen has to the inch, as it is set now.
+    pub fn density(&self) -> Option<f64> {
+        let told = self.shell("wm density").ok()?;
+        // `Physical density: 420`, and `Override density: 480` under it where one is set.
+        told.lines()
+            .filter_map(|line| line.rsplit(':').next()?.trim().parse::<f64>().ok())
+            .next_back()
+    }
+
+    /// How high the bar at the top of the screen is, in pixels.
+    pub fn status_bar(&self) -> Option<usize> {
+        let told = self
+            .shell("dumpsys window displays | grep -m1 statusBars")
+            .ok()?;
+        RE_STATUS_BAR.captures(&told)?[1].parse().ok()
+    }
+
+    /// Whether the screen in front is a chat of LINE, by the name Android knows it under.
+    pub fn shows_chat(&self) -> bool {
+        self.shell("dumpsys activity activities | grep -m1 ResumedActivity")
+            .is_ok_and(|front| {
+                // The menu of a chat has "chathistory" in its name too, and is no chat.
+                front.contains(LINE_PACKAGE) && front.to_lowercase().contains("chathistoryactivity")
+            })
+    }
+
+    /// Whether the screen in front is one of LINE's.
+    pub fn shows_line_in_front(&self) -> bool {
+        self.shell("dumpsys activity activities | grep -m1 ResumedActivity")
+            .is_ok_and(|front| front.contains(LINE_PACKAGE))
+    }
+
+    /// Light the screen, whatever it shows.
+    pub fn wake(&self) -> Result<()> {
+        self.shell("input keyevent KEYCODE_WAKEUP").map(drop)
+    }
+
+    /// The key that goes back.
+    pub fn press_back(&mut self) -> Result<()> {
+        self.latest = None;
+        self.shell("input keyevent KEYCODE_BACK").map(drop)
     }
 
     /// Touch the screen at one place.
@@ -366,6 +451,8 @@ impl AndroidLine {
 
 static RE_SCROLLED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"<hierarchy[^>]*\bscrolled="(-?\d+)""#).unwrap());
+static RE_STATUS_BAR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"frame=\[\d+,\d+\]\[\d+,(\d+)\]").unwrap());
 static RE_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<(/?)node\b([^>]*?)(/?)>").unwrap());
 static RE_ATTRIBUTE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"([\w:-]+)="([^"]*)""#).unwrap());
@@ -522,10 +609,88 @@ const EXPORT_LABELS: [&str; 7] = [
     "대화 내보내기",
 ];
 
+/// What `screencap` writes without `-p`: width, height and the kind of dot as numbers of four
+/// bytes (newer Androids add a fourth, the colours meant), then four bytes a dot, row by row.
+fn bare_picture(raw: &[u8]) -> Option<crate::vlm::Picture> {
+    let number = |at: usize| {
+        raw.get(at..at + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let (width, height, kind) = (number(0)?, number(4)?, number(8)?);
+    let dots = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    let head = raw.len().checked_sub(dots)?;
+    // Red, green, blue and how solid, a byte each.
+    if width == 0 || height == 0 || kind != 1 || !(head == 12 || head == 16) {
+        return None;
+    }
+    let mut pixels = Vec::with_capacity(dots / 4 * 3);
+    for dot in raw[head..].as_chunks::<4>().0 {
+        pixels.extend_from_slice(&dot[..3]);
+    }
+    Some(crate::vlm::Picture {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// How much LINE holds in the memory Android limits, in KB, from `dumpsys meminfo`: of the
+/// processes it names, the one that holds the most. The last three columns of the line are the
+/// size of that heap, what is in it, and what is free.
+fn heap_in_use(told: &str) -> Option<u64> {
+    told.lines()
+        .filter_map(|line| line.trim().strip_prefix("Dalvik Heap"))
+        .filter_map(|line| line.split_whitespace().rev().nth(1)?.parse().ok())
+        .max()
+}
+
+/// `512m`, as Android writes it, in KB.
+fn kilobytes(told: &str) -> Option<u64> {
+    let told = told.trim().to_ascii_lowercase();
+    let (number, unit) = told.split_at(told.len().checked_sub(1)?);
+    let number: u64 = number.parse().ok()?;
+    match unit {
+        "g" => Some(number * 1024 * 1024),
+        "m" => Some(number * 1024),
+        "k" => Some(number),
+        _ => None,
+    }
+}
+
+impl crate::line::Beside for AndroidLine {
+    fn memory(&mut self) -> Option<crate::line::Memory> {
+        if self.heap_limit.is_none() {
+            // An app that asked for a large heap may use all of `heapsize`, others less.
+            let large = self
+                .shell(&format!(
+                    "dumpsys package {LINE_PACKAGE} | grep -m1 LARGE_HEAP"
+                ))
+                .is_ok_and(|told| told.contains("LARGE_HEAP"));
+            let name = if large { "heapsize" } else { "heapgrowthlimit" };
+            self.heap_limit = kilobytes(&self.shell(&format!("getprop dalvik.vm.{name}")).ok()?);
+        }
+        Some(crate::line::Memory {
+            used: heap_in_use(
+                &self
+                    .shell(&format!("dumpsys meminfo {LINE_PACKAGE}"))
+                    .ok()?,
+            )?,
+            limit: self.heap_limit?,
+        })
+    }
+
+    fn chat_in_front(&mut self) -> Option<bool> {
+        self.shell("true").ok()?;
+        Some(self.shows_chat())
+    }
+}
+
 impl Screen for AndroidLine {
     /// Wake the device and bring LINE to the front, as tapping its icon would.
     fn begin(&mut self) -> Result<()> {
-        self.shell("input keyevent KEYCODE_WAKEUP")?;
+        self.wake()?;
         let front = self
             .shell("dumpsys activity activities | grep -m1 ResumedActivity")
             .unwrap_or_default();
@@ -586,6 +751,18 @@ impl Screen for AndroidLine {
 
     fn scrolled(&self) -> Option<f64> {
         self.scrolled.get()
+    }
+
+    fn shown(&mut self, list: Frame) -> Result<Option<crate::keep::Shown>> {
+        let png = self.screenshot()?;
+        // Something else may have come in front since the rows were read.
+        Ok(self
+            .shows_chat()
+            .then(|| crate::keep::Shown::of(crate::keep::Dots::Png(png), list, 0.0, 0.0, 1.0)))
+    }
+
+    fn covered(&self) -> &[Frame] {
+        &self.covers
     }
 
     fn waits_for_rest(&self) -> bool {
@@ -779,6 +956,16 @@ impl Screen for AndroidLine {
         outcome
     }
 
+    /// What LINE has loaded of the chats read so far fills its memory, and it does not let go
+    /// of it by itself. Ended and started again it stands at its chat list; nothing is lost.
+    fn start_anew(&mut self) -> Result<bool> {
+        self.latest = None;
+        self.shell(&format!("am force-stop {LINE_PACKAGE}"))?;
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        Screen::begin(self)?;
+        Ok(true)
+    }
+
     fn back(&mut self) -> Result<bool> {
         self.latest = None;
         AndroidLine::back(self)?;
@@ -797,6 +984,17 @@ impl Screen for AndroidLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_heap_in_use_is_that_of_the_fullest_process() {
+        let told = "** MEMINFO in pid 10762 [x:web] **\n  Dalvik Heap     3000     2900      0       10     5000    12000     6500     5500\n\
+                    ** MEMINFO in pid 9751 [x] **\n  Native Heap    90000    89000      0       10   95000   130000   110000    20000\n\
+                    \x20 Dalvik Heap    49628    49000      4       10    71336   120000   101000    19000\n  Dalvik Other     9000     8000        0        0    12000\n";
+        assert_eq!(heap_in_use(told), Some(101000));
+        assert_eq!(heap_in_use("No process found for: x"), None);
+        assert_eq!(kilobytes("512m\n"), Some(524288));
+        assert_eq!(kilobytes(""), None);
+    }
 
     #[test]
     fn a_layout_dump_becomes_a_tree() {

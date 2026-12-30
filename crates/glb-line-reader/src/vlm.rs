@@ -125,7 +125,12 @@ impl VisionModel {
             }
             keys.push(Some(key));
         }
-        for group in wanted.chunks(AT_ONCE) {
+        // More at once where each question is slow to arrive (a service far away).
+        let at_once = std::env::var("GLB_READER_OCR_AT_ONCE")
+            .ok()
+            .and_then(|number| number.trim().parse::<usize>().ok())
+            .map_or(AT_ONCE, |number| number.clamp(1, 32));
+        for group in wanted.chunks(at_once) {
             let this = &*self;
             let said: Vec<Result<String>> = std::thread::scope(|scope| {
                 let asked: Vec<_> = group
@@ -151,6 +156,33 @@ impl VisionModel {
                     .unwrap_or_default()
             })
             .collect())
+    }
+
+    /// What the model reads at each place of a picture, with `room` pixels left around it.
+    fn texts_with_room(&mut self, png: &[u8], frames: &[Frame], room: u32) -> Result<Vec<String>> {
+        if frames.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.texts_on(&Picture::decode(png)?, frames, room)
+    }
+
+    fn texts_on(&mut self, picture: &Picture, frames: &[Frame], room: u32) -> Result<Vec<String>> {
+        if frames.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut parts = Vec::with_capacity(frames.len());
+        for frame in frames {
+            let left = (frame.x.max(0.0) as u32).saturating_sub(room);
+            let top = (frame.y.max(0.0) as u32).saturating_sub(room);
+            let right = ((frame.x + frame.width).max(0.0) as u32 + room).min(picture.width);
+            let bottom = (frame.bottom().max(0.0) as u32 + room).min(picture.height);
+            if right <= left || bottom <= top || frame.width < 2.0 || frame.height < 2.0 {
+                parts.push((0, 0, 0, 0));
+                continue;
+            }
+            parts.push((left, top, right - left, bottom - top));
+        }
+        self.read_parts(picture, &parts)
     }
 }
 
@@ -192,20 +224,20 @@ impl Recognizer for VisionModel {
     }
 
     fn texts_at(&mut self, png: &[u8], frames: &[Frame]) -> Result<Option<Vec<String>>> {
-        let picture = Picture::decode(png)?;
-        let mut parts = Vec::with_capacity(frames.len());
-        for frame in frames {
-            let left = (frame.x.max(0.0) as u32).saturating_sub(MARGIN);
-            let top = (frame.y.max(0.0) as u32).saturating_sub(MARGIN);
-            let right = ((frame.x + frame.width).max(0.0) as u32 + MARGIN).min(picture.width);
-            let bottom = (frame.bottom().max(0.0) as u32 + MARGIN).min(picture.height);
-            if right <= left || bottom <= top || frame.width < 2.0 || frame.height < 2.0 {
-                parts.push((0, 0, 0, 0));
-                continue;
-            }
-            parts.push((left, top, right - left, bottom - top));
-        }
-        Ok(Some(self.read_parts(&picture, &parts)?))
+        self.texts_with_room(png, frames, MARGIN).map(Some)
+    }
+
+    fn texts_in(&mut self, png: &[u8], frames: &[Frame]) -> Result<Option<Vec<String>>> {
+        self.texts_with_room(png, frames, 0).map(Some)
+    }
+
+    fn texts_of(
+        &mut self,
+        picture: &Picture,
+        frames: &[Frame],
+        room: u32,
+    ) -> Result<Option<Vec<String>>> {
+        self.texts_on(picture, frames, room).map(Some)
     }
 
     fn describe(&self) -> String {
@@ -281,14 +313,14 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 /// A picture as rows of red, green and blue.
-struct Picture {
-    width: u32,
-    height: u32,
-    pixels: Vec<u8>,
+pub struct Picture {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) pixels: Vec<u8>,
 }
 
 impl Picture {
-    fn decode(png: &[u8]) -> Result<Self> {
+    pub fn decode(png: &[u8]) -> Result<Self> {
         let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
         decoder.set_transformations(png::Transformations::normalize_to_color8());
         let mut reader = decoder.read_info().context("that is no PNG picture")?;
@@ -313,7 +345,10 @@ impl Picture {
     }
 
     /// A part of the picture (left, top, width, height), kept inside it.
-    fn cut(&self, (left, top, width, height): (u32, u32, u32, u32)) -> (Vec<u8>, u32, u32) {
+    pub(crate) fn cut(
+        &self,
+        (left, top, width, height): (u32, u32, u32, u32),
+    ) -> (Vec<u8>, u32, u32) {
         let left = left.min(self.width);
         let top = top.min(self.height);
         let width = width.min(self.width - left);

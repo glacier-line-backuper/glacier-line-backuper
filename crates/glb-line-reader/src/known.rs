@@ -26,6 +26,9 @@ pub struct Mark {
 #[derive(Default, Serialize, Deserialize)]
 struct Stored {
     version: u32,
+    /// The ways the chats were read. Another way is another reading: nothing is known then.
+    #[serde(default)]
+    ways: String,
     chats: BTreeMap<String, Mark>,
 }
 
@@ -33,6 +36,7 @@ struct Stored {
 #[derive(Default)]
 pub struct Known {
     path: Option<PathBuf>,
+    ways: String,
     chats: BTreeMap<String, Mark>,
 }
 
@@ -99,16 +103,21 @@ impl Mark {
 }
 
 impl Known {
-    /// Read the file; one that is missing or cannot be read means nothing is known.
-    pub fn load(path: Option<PathBuf>) -> Self {
+    /// Read the file; one that is missing or cannot be read means nothing is known, and so
+    /// does one of a run that read in other `ways`.
+    pub fn load(path: Option<PathBuf>, ways: &str) -> Self {
         let chats = path
             .as_deref()
             .and_then(|path| std::fs::read(path).ok())
             .and_then(|bytes| serde_json::from_slice::<Stored>(&bytes).ok())
-            .filter(|stored| stored.version == 1)
+            .filter(|stored| stored.version == 1 && stored.ways == ways)
             .map(|stored| stored.chats)
             .unwrap_or_default();
-        Self { path, chats }
+        Self {
+            path,
+            ways: ways.to_string(),
+            chats,
+        }
     }
 
     /// Whether the chat of this row was read when its row said what it says now.
@@ -130,6 +139,7 @@ impl Known {
         self.chats.insert(key, mark);
         let stored = Stored {
             version: 1,
+            ways: self.ways.clone(),
             chats: self.chats.clone(),
         };
         // Under another name first: a file cut short would be read as "nothing is known".
@@ -152,12 +162,12 @@ mod tests {
     fn a_chat_nothing_was_written_in_is_known_again() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("known.json");
-        let mut known = Known::load(Some(path.clone()));
+        let mut known = Known::load(Some(path.clone()), "");
         let row = ChatRow::of_label(0, "讀書會, 12, 明天見, 下午 9:41");
         assert!(!known.unchanged(&row, day(27)));
         known.note(&row, day(27)).unwrap();
 
-        let known = Known::load(Some(path.clone()));
+        let known = Known::load(Some(path.clone()), "");
         assert!(known.unchanged(&row, day(27)));
         // Unread and member counts are not messages.
         let counted = ChatRow::of_label(0, "讀書會, 13, 2, 明天見, 下午 9:41");
@@ -179,7 +189,7 @@ mod tests {
 
     #[test]
     fn without_a_file_every_chat_is_read() {
-        let mut known = Known::load(None);
+        let mut known = Known::load(None, "");
         let row = ChatRow::of_label(0, "A, hello, 2026/12/20");
         known.note(&row, day(27)).unwrap();
         assert!(!known.unchanged(&row, day(27)));

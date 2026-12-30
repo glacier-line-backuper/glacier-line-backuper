@@ -27,6 +27,8 @@ pub(crate) enum Trouble {
     SignedOut,
     /// Backups fail for another reason.
     Failing,
+    /// LINE keeps every message it has loaded in memory, and there is hardly any left.
+    LineFull,
 }
 
 /// One notice.
@@ -50,6 +52,13 @@ impl Notice {
                         .into(),
                 urgent: true,
                 tag: "warning",
+            },
+            Trouble::LineFull => Self {
+                title: "Glacier Line Backuper：請重新啟動 LINE".into(),
+                text: "LINE 的記憶體快用完了，這次備份提早結束。關閉 LINE 再打開後，備份會從停下的地方接續。"
+                    .into(),
+                urgent: false,
+                tag: "arrows_counterclockwise",
             },
             Trouble::Failing => Self {
                 title: "Glacier Line Backuper：備份連續失敗".into(),
@@ -185,6 +194,7 @@ impl Week {
             None => "正常",
             Some(Trouble::SignedOut) => "LINE 已登出，需要重新登入",
             Some(Trouble::Failing) => "備份連續失敗，需要查看",
+            Some(Trouble::LineFull) => "LINE 需要重新啟動",
         };
         Notice {
             title: "Glacier Line Backuper：每週備份報告".into(),
@@ -268,7 +278,12 @@ pub(crate) async fn watch(state: AppState) {
                 changed = true;
             }
             if !status.running {
-                trouble = seen.trouble_of(status.run.as_ref().and_then(|run| run.error.as_deref()));
+                trouble = seen
+                    .trouble_of(status.run.as_ref().and_then(|run| run.error.as_deref()))
+                    .or_else(|| {
+                        let run = status.run.as_ref()?;
+                        run.line_was_full.then_some(Trouble::LineFull)
+                    });
             } else {
                 trouble = seen.told;
             }

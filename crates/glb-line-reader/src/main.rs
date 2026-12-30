@@ -62,6 +62,7 @@ enum Method {
     Files,
     Ocr,
     Hybrid,
+    Picture,
 }
 
 /// The device chosen on the command line.
@@ -108,6 +109,71 @@ fn connect_desktop() -> Result<(Box<dyn glb_line_reader::ui::Screen>, &'static s
     glb_line_reader::connect(DEVICE.get().expect("set in main"))
 }
 
+#[derive(clap::Args)]
+struct SyncArgs {
+    /// The folder the transcripts go to
+    #[arg(long)]
+    out: std::path::PathBuf,
+    /// Only the last so many days (and only chats with messages in them)
+    #[arg(long)]
+    days: Option<u32>,
+    /// Only the chat with this title; may be given several times
+    #[arg(long = "chat")]
+    chats: Vec<String>,
+    /// Leave out the chat with this title; may be given several times
+    #[arg(long = "exclude")]
+    exclude: Vec<String>,
+    /// Read chats that may have unread messages too: LINE marks a chat as read when it is
+    /// opened. Without this they are left for another time
+    #[arg(long)]
+    with_unread: bool,
+    /// What happens anyway unless `--with-unread` is given
+    #[arg(long, hide = true, conflicts_with = "with_unread")]
+    skip_unread: bool,
+    /// Stop after this many chats
+    #[arg(long)]
+    max_chats: Option<usize>,
+    /// Give up on one chat after this many seconds, keeping what was read
+    #[arg(long)]
+    chat_seconds: Option<u64>,
+    /// How to read. `screen`: look at what LINE's window tells of itself. `export`: have LINE
+    /// write each chat into a text file itself. `files`: read LINE's own databases, opening no
+    /// chat (Android only, on a device that allows it). `picture` (experimental): pictures of
+    /// the open chat alone, read by the recognition service `--ocr http://host:port` names;
+    /// chats with a background that is not of one colour are refused. `ocr`: recognize the
+    /// text in pictures of the screen (Android only; needs Tesseract). `auto`: the best that
+    /// works here. `export`, `screen` and `picture` may be given together, with commas between
+    /// them: each is then a reading of its own of the same chat
+    #[arg(long, value_enum, value_delimiter = ',', default_value = "auto")]
+    method: Vec<Method>,
+    /// Keep the pictures of the screen each chat was read from, beside its transcript. They
+    /// are readable chats
+    #[arg(long)]
+    keep_screens: bool,
+    /// For `--method ocr` and `hybrid`: `macos` for the text recognition macOS brings
+    /// along, or how Tesseract is run. For `picture` the address of a recognition service
+    #[arg(long, default_value = "tesseract", env = "GLB_OCR")]
+    ocr: String,
+    /// For `--method ocr`: the languages of the chats, as Tesseract names them
+    #[arg(long, default_value = "chi_tra+eng", env = "GLB_OCR_LANGUAGES")]
+    ocr_languages: String,
+    /// A file to keep how far each chat was read, so that a chat nothing was written in
+    /// since the last run is left out
+    #[arg(long)]
+    state: Option<std::path::PathBuf>,
+    /// Do not put a cover over LINE's window while its chats are read
+    #[arg(long)]
+    no_cover: bool,
+    /// Leave out photos, videos, voice messages and files: only what the chats say
+    #[arg(long)]
+    no_media: bool,
+    /// A folder for the photos, videos and files LINE saves itself, where they are to
+    /// stay: LINE for Windows saves each once only and shows from then on where it went.
+    /// Without it they go to `--out` like everything else
+    #[arg(long)]
+    media_dir: Option<std::path::PathBuf>,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Show the structure of LINE's window with its texts masked, to diagnose a new LINE version
@@ -131,56 +197,35 @@ enum Command {
         apart: bool,
     },
     /// Read the chats and write one transcript file per chat into a folder
-    Sync {
+    Sync(SyncArgs),
+    /// Take over transcripts the Android app of the aletsch reader wrote, as chats read by a
+    /// source of their own
+    Convert {
         /// The folder the transcripts go to
         #[arg(long)]
         out: std::path::PathBuf,
-        /// Only the last so many days (and only chats with messages in them)
+        #[arg(required = true)]
+        files: Vec<std::path::PathBuf>,
+    },
+    /// Read a chat from pictures kept in a folder, the newest end first by their names, as
+    /// `--method picture` reads it from a device (diagnosis)
+    #[command(hide = true)]
+    Replay {
+        folder: std::path::PathBuf,
+        /// The folder the transcript goes to
         #[arg(long)]
-        days: Option<u32>,
-        /// Only the chat with this title; may be given several times
-        #[arg(long = "chat")]
-        chats: Vec<String>,
-        /// Leave out the chat with this title; may be given several times
-        #[arg(long = "exclude")]
-        exclude: Vec<String>,
-        /// Leave out chats that may have unread messages: reading a chat marks it as read
+        out: std::path::PathBuf,
+        /// `desk`, `desk:1.25` or `phone:420:128`
+        #[arg(long, default_value = "desk")]
+        kind: String,
+        /// The day the pictures were taken on
         #[arg(long)]
-        skip_unread: bool,
-        /// Stop after this many chats
+        today: Option<chrono::NaiveDate>,
+        /// They are every look of one reading, in the order it took them
         #[arg(long)]
-        max_chats: Option<usize>,
-        /// Give up on one chat after this many seconds, keeping what was read
+        taken: bool,
         #[arg(long)]
-        chat_seconds: Option<u64>,
-        /// How to read. `screen`: look at LINE's window. `export`: have LINE write each chat
-        /// into a text file itself. `files`: read LINE's own databases, opening no chat
-        /// (Android only, on a device that allows it). `ocr`: recognize the text in pictures
-        /// of the screen (Android only; needs Tesseract). `auto`: the best that works here
-        #[arg(long, value_enum, default_value_t = Method::Auto)]
-        method: Method,
-        /// For `--method ocr` and `hybrid`: `macos` for the text recognition macOS brings
-        /// along, or how Tesseract is run
-        #[arg(long, default_value = "tesseract", env = "GLB_OCR")]
         ocr: String,
-        /// For `--method ocr`: the languages of the chats, as Tesseract names them
-        #[arg(long, default_value = "chi_tra+eng", env = "GLB_OCR_LANGUAGES")]
-        ocr_languages: String,
-        /// A file to keep how far each chat was read, so that a chat nothing was written in
-        /// since the last run is left out
-        #[arg(long)]
-        state: Option<std::path::PathBuf>,
-        /// Do not put a cover over LINE's window while its chats are read
-        #[arg(long)]
-        no_cover: bool,
-        /// Leave out photos, videos, voice messages and files: only what the chats say
-        #[arg(long)]
-        no_media: bool,
-        /// A folder for the photos, videos and files LINE saves itself, where they are to
-        /// stay: LINE for Windows saves each once only and shows from then on where it went.
-        /// Without it they go to `--out` like everything else
-        #[arg(long)]
-        media_dir: Option<std::path::PathBuf>,
     },
     /// Show how the message list hands out its rows while it is moved (diagnosis, Mac only)
     Rows {
@@ -260,36 +305,16 @@ fn main() -> Result<()> {
         Command::Probe { unmasked } => probe(unmasked),
         Command::Compare => compare(),
         Command::Recognize { languages, apart } => recognize(&languages, apart),
-        Command::Sync {
+        Command::Sync(args) => sync(args),
+        Command::Convert { out, files } => convert(&out, &files),
+        Command::Replay {
+            folder,
             out,
-            days,
-            chats,
-            exclude,
-            skip_unread,
-            max_chats,
-            chat_seconds,
-            method,
+            kind,
+            today,
+            taken,
             ocr,
-            ocr_languages,
-            state,
-            no_cover,
-            no_media,
-            media_dir,
-        } => sync(
-            out,
-            days,
-            chats,
-            exclude,
-            skip_unread,
-            max_chats,
-            chat_seconds,
-            method,
-            (ocr, ocr_languages),
-            state,
-            no_cover,
-            no_media,
-            media_dir,
-        ),
+        } => replay(&folder, &out, &kind, today, taken, &ocr),
         Command::Chats { scroll } => chats(scroll),
         Command::Windows {
             key,
@@ -478,23 +503,256 @@ fn control() -> std::sync::Arc<glb_line_reader::control::Control> {
     control
 }
 
-#[allow(clippy::too_many_arguments)]
-fn sync(
-    out: std::path::PathBuf,
-    days: Option<u32>,
-    chats: Vec<String>,
-    exclude: Vec<String>,
-    skip_unread: bool,
-    max_chats: Option<usize>,
-    chat_seconds: Option<u64>,
-    method: Method,
-    ocr: (String, String),
-    state: Option<std::path::PathBuf>,
-    no_cover: bool,
-    no_media: bool,
-    media_dir: Option<std::path::PathBuf>,
+/// Write a transcript under another name first (the backup must never pick up half a file) and
+/// tell of it.
+fn hand_over(
+    out: &std::path::Path,
+    name: &str,
+    transcript: &glb_line_reader::line::Transcript,
+    offset: Option<i32>,
 ) -> Result<()> {
-    use glb_line_reader::line::{Chat, Options, Reader, Saving};
+    let partial = out.join(format!("{name}.part"));
+    std::fs::write(&partial, serde_json::to_vec(transcript)?)?;
+    std::fs::rename(&partial, out.join(name))?;
+    report(
+        "chat",
+        serde_json::json!({
+            "kind": "transcript",
+            "file": name,
+            "title": transcript.title,
+            "method": transcript.method,
+            "lines": transcript.lines.len(),
+            "reached_start": transcript.reached_start,
+            "ended": transcript.ended,
+            "read_back_to": transcript.read_back_to,
+            "gaps": transcript.gaps,
+            "chat_kind": transcript.kind,
+            "screens": transcript.screens,
+            "utc_offset": offset,
+        }),
+    );
+    Ok(())
+}
+
+/// Transcripts of the Android app, each told of like a chat that was just read. One that
+/// cannot be taken over does not keep the others from it.
+fn convert(out: &std::path::Path, files: &[std::path::PathBuf]) -> Result<()> {
+    use anyhow::Context as _;
+    std::fs::create_dir_all(out)?;
+    report(
+        "started",
+        serde_json::json!({ "source": "line-android-app", "method": "app" }),
+    );
+    let mut failed = 0;
+    for (at, file) in files.iter().enumerate() {
+        let taken = std::fs::read(file)
+            .context("the file could not be read")
+            .and_then(|bytes| glb_line_reader::app::transcript(&bytes));
+        match taken {
+            Ok(transcript) => {
+                hand_over(out, &format!("chat-{:04}.json", at + 1), &transcript, None)?;
+            }
+            Err(error) => {
+                failed += 1;
+                report(
+                    "chat_failed",
+                    serde_json::json!({
+                        "title": file.file_name().map(|name| name.to_string_lossy()),
+                        "text": format!("{error:#}"),
+                        "method": "app",
+                    }),
+                );
+            }
+        }
+    }
+    report(
+        "finished",
+        serde_json::json!({ "chats": files.len() - failed, "left_out": failed, "failed": failed }),
+    );
+    if failed == files.len() {
+        anyhow::bail!("none of these files is a transcript of the Android app");
+    }
+    Ok(())
+}
+
+fn replay(
+    folder: &std::path::Path,
+    out: &std::path::Path,
+    kind: &str,
+    today: Option<chrono::NaiveDate>,
+    taken: bool,
+    ocr: &str,
+) -> Result<()> {
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(folder)?
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path.extension().is_some_and(|ending| ending == "png"))
+        .collect();
+    files.sort();
+    let kind = glb_line_reader::sight::Kind::told(kind)?;
+    let source = match kind {
+        glb_line_reader::sight::Kind::Desk(_) => "line-windows",
+        glb_line_reader::sight::Kind::Phone(_) => "line-android",
+    };
+    let mut pictures = glb_line_reader::sight::Replay::new(
+        files,
+        kind,
+        today.unwrap_or_else(|| chrono::Local::now().date_naive()),
+    );
+    if taken {
+        pictures = pictures.in_the_order_taken();
+    }
+    let mut screen = glb_line_reader::sight::Sight::new(pictures, service(ocr)?);
+    let mut reader = glb_line_reader::line::Reader::new(
+        &mut screen,
+        source,
+        glb_line_reader::line::Options::default(),
+        std::sync::Arc::default(),
+    );
+    let transcript = reader.read_open_chat()?;
+    std::fs::create_dir_all(out)?;
+    hand_over(out, "chat-0001.json", &transcript, None)
+}
+
+/// The service that reads pictures of chats, by its address.
+fn service(address: &str) -> Result<Box<dyn glb_line_reader::ocr::Recognizer>> {
+    let address = address.trim();
+    if !address.starts_with("http://") && !address.starts_with("https://") {
+        anyhow::bail!(
+            "`--method picture` reads chats from pictures of the screen and needs a recognition \
+             service to read them: --ocr http://host:port"
+        );
+    }
+    Ok(Box::new(glb_line_reader::vlm::VisionModel::new(address)?))
+}
+
+/// The open chat of the device as pictures alone, for one reading.
+fn chat_in_pictures(ocr: &str) -> Result<Box<dyn glb_line_reader::ui::Screen>> {
+    let recognizer = service(ocr)?;
+    match DEVICE.get().expect("set in main") {
+        glb_line_reader::Device::Android(serial) => {
+            let phone = glb_line_reader::android::AndroidLine::connect(serial.clone())?;
+            Ok(Box::new(glb_line_reader::sight::SightPhone::new(
+                phone, recognizer,
+            )))
+        }
+        glb_line_reader::Device::Desktop => {
+            #[cfg(windows)]
+            {
+                let mut line = glb_line_reader::windows::WinLine::connect()?;
+                // Their cards and announcements came out without their times.
+                if line.kind_of_open_chat()? == Some(glb_line_reader::plain::ChatKind::Official) {
+                    return Err(glb_line_reader::line::Refused(
+                        "This chat is an official account, and those are not read well from \
+                         pictures yet"
+                            .to_string(),
+                    )
+                    .into());
+                }
+                let glass = glb_line_reader::windows::WinGlass::new(line);
+                Ok(Box::new(glb_line_reader::sight::Sight::new(
+                    glass, recognizer,
+                )))
+            }
+            #[cfg(target_os = "macos")]
+            {
+                Ok(Box::new(glb_line_reader::sight::Sight::new(
+                    glb_line_reader::macos::MacGlass::connect()?,
+                    recognizer,
+                )))
+            }
+            #[cfg(not(any(target_os = "macos", windows)))]
+            {
+                drop(recognizer);
+                anyhow::bail!("LINE has no app for this system: read an Android device (--android)")
+            }
+        }
+    }
+}
+
+/// How a run reads, from the ways that were asked for.
+struct Ways {
+    saving: glb_line_reader::line::Saving,
+    tree: bool,
+    pictures: bool,
+    /// What another run has to have in common with this one to know its chats.
+    mark: String,
+    /// As the program that started this one is told.
+    name: String,
+}
+
+impl Ways {
+    fn of(asked: &[Method], android: bool, screens: bool) -> Result<Self> {
+        use glb_line_reader::line::Saving;
+        let has = |method| asked.contains(&method);
+        if asked.len() > 1 && (has(Method::Files) || has(Method::Ocr) || has(Method::Hybrid)) {
+            anyhow::bail!(
+                "of the ways to read, only `auto`, `export`, `screen` and `picture` go together"
+            );
+        }
+        // On a computer LINE is asked to save each chat, and the screen is read only where a
+        // chat cannot be saved. A phone's export needs what reading its files needs, and those
+        // were tried first.
+        let saving = match (has(Method::Export), has(Method::Screen), has(Method::Auto)) {
+            (true, true, _) => Saving::Beside,
+            (true, false, false) if has(Method::Picture) => Saving::Wanted,
+            (true, false, false) => Saving::Only,
+            (_, false, true) if !android => Saving::Wanted,
+            _ => Saving::Never,
+        };
+        let mut names = Vec::new();
+        for (method, name) in [
+            (Method::Auto, if android { "screen" } else { "export" }),
+            (Method::Export, "export"),
+            (Method::Screen, "screen"),
+            (Method::Ocr, "ocr"),
+            (Method::Hybrid, "hybrid"),
+            (Method::Files, "files"),
+            (Method::Picture, "picture"),
+        ] {
+            if has(method) && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        let name = names.join("+");
+        Ok(Self {
+            saving,
+            tree: has(Method::Auto)
+                || has(Method::Screen)
+                || has(Method::Ocr)
+                || has(Method::Hybrid),
+            pictures: has(Method::Picture),
+            // One way alone was never told apart, and what is known of it stays known.
+            mark: match (asked.len() > 1 || has(Method::Picture), screens) {
+                (false, false) => String::new(),
+                (_, false) => name.clone(),
+                (_, true) => format!("{name}+screens"),
+            },
+            name,
+        })
+    }
+}
+
+fn sync(args: SyncArgs) -> Result<()> {
+    use glb_line_reader::line::{Chat, Chats, ChatsOptions};
+    let SyncArgs {
+        out,
+        days,
+        chats,
+        exclude,
+        with_unread,
+        skip_unread: _,
+        max_chats,
+        chat_seconds,
+        method,
+        keep_screens,
+        ocr,
+        ocr_languages,
+        state,
+        no_cover,
+        no_media,
+        media_dir,
+    } = args;
+    let known = state.as_ref().is_some_and(|state| state.exists());
     let android = matches!(DEVICE.get(), Some(glb_line_reader::Device::Android(_)));
     std::fs::create_dir_all(&out)?;
     let out = out.canonicalize()?;
@@ -505,24 +763,23 @@ fn sync(
         }
         None => None,
     };
-    let options = Options {
+    let ways = Ways::of(&method, android, keep_screens)?;
+    let has = |way| method.contains(&way);
+    let options = ChatsOptions {
         since: days.map(|days| {
             chrono::Local::now().date_naive() - chrono::Duration::days(i64::from(days))
         }),
         only: chats,
         except: exclude,
-        skip_unread,
+        skip_unread: !with_unread,
         max_chats,
         per_chat: chat_seconds.map(std::time::Duration::from_secs),
         folder: out.clone(),
         kept,
-        saving: match method {
-            Method::Export => Saving::Only,
-            Method::Screen | Method::Ocr | Method::Hybrid => Saving::Never,
-            // A phone's export needs what reading its files needs, and those were tried first.
-            _ if android => Saving::Never,
-            _ => Saving::Wanted,
-        },
+        saving: ways.saving,
+        tree: ways.tree,
+        screens: keep_screens,
+        ways: ways.mark,
         known: state,
         photos: !no_media,
     };
@@ -548,6 +805,7 @@ fn sync(
                         "kind": "line-export",
                         "file": file.file_name().map(|n| n.to_string_lossy().to_string()),
                         "title": title.clone(),
+                        "method": "export",
                         "utc_offset": clock.get(),
                     }),
                 );
@@ -569,22 +827,17 @@ fn sync(
                 }
             }
             Chat::Read(transcript) => {
-                let name = format!("chat-{number:04}.json");
-                // Written under another name first: the backup must never pick up half a file.
-                let partial = out.join(format!("{name}.part"));
-                std::fs::write(&partial, serde_json::to_vec(&transcript)?)?;
-                std::fs::rename(&partial, out.join(&name))?;
+                hand_over(
+                    &out,
+                    &format!("chat-{number:04}.json"),
+                    &transcript,
+                    clock.get(),
+                )?;
+            }
+            Chat::Failed { title, why, method } => {
                 report(
-                    "chat",
-                    serde_json::json!({
-                        "kind": "transcript",
-                        "file": name,
-                        "title": transcript.title,
-                        "lines": transcript.lines.len(),
-                        "reached_start": transcript.reached_start,
-                        "gaps": transcript.gaps,
-                        "utc_offset": clock.get(),
-                    }),
+                    "chat_failed",
+                    serde_json::json!({ "title": title, "text": why, "method": method }),
                 );
             }
         }
@@ -595,7 +848,7 @@ fn sync(
     // is opened, so nothing is marked as read.
     if let (glb_line_reader::Device::Android(serial), true) = (
         DEVICE.get().expect("set in main"),
-        matches!(method, Method::Auto | Method::Files),
+        (has(Method::Auto) && !ways.pictures) || has(Method::Files),
     ) {
         let android = glb_line_reader::android::AndroidLine::connect(serial.clone())?;
         // The copies hold every chat: they stay in a folder of their own and go when read.
@@ -666,14 +919,14 @@ fn sync(
                 report("finished", serde_json::json!({ "chats": read }));
                 return Ok(());
             }
-            Err(error) if method == Method::Files => return Err(error),
+            Err(error) if has(Method::Files) => return Err(error),
             Err(error) => report("note", serde_json::json!({ "text": format!("{error:#}") })),
         }
-    } else if method == Method::Files {
+    } else if has(Method::Files) {
         anyhow::bail!("LINE's own files can only be read on an Android device (--android)");
     }
 
-    let (mut screen, source) = if matches!(method, Method::Ocr | Method::Hybrid) {
+    let (mut screen, source) = if has(Method::Ocr) || has(Method::Hybrid) {
         let glb_line_reader::Device::Android(serial) = DEVICE.get().expect("set in main") else {
             anyhow::bail!(
                 "reading LINE from pictures of its screen is only there for an Android device \
@@ -681,8 +934,8 @@ fn sync(
             );
         };
         let phone = glb_line_reader::android::AndroidLine::connect(serial.clone())?;
-        let recognizer = recognizer(&ocr.0, &ocr.1)?;
-        let screen: Box<dyn glb_line_reader::ui::Screen> = if method == Method::Hybrid {
+        let recognizer = recognizer(&ocr, &ocr_languages)?;
+        let screen: Box<dyn glb_line_reader::ui::Screen> = if has(Method::Hybrid) {
             Box::new(glb_line_reader::ocr::HybridPhone::new(phone, recognizer))
         } else {
             Box::new(glb_line_reader::ocr::RecognizedPhone::new(
@@ -697,24 +950,37 @@ fn sync(
         "started",
         serde_json::json!({
             "source": source,
-            "method": match method {
-                Method::Export => "export",
-                Method::Ocr => "ocr",
-                Method::Hybrid => "hybrid",
-                // On a computer LINE is asked to save each chat; the screen is read only
-                // where a chat cannot be saved.
-                Method::Auto if !android => "export",
-                _ => "screen",
-            },
+            "method": ways.name,
+            "resumed": known,
             "device": screen.describe(),
         }),
     );
     clock.set(screen.utc_offset_minutes());
-    let mut reader = Reader::new(screen.as_mut(), source, options, control());
+    if ways.pictures {
+        // Before any chat is opened: without it nothing of this way comes about.
+        service(&ocr)?;
+    }
+    let mut reader = Chats::new(screen.as_mut(), source, options, control());
+    if ways.pictures {
+        reader = reader.from_pictures(Box::new(|| chat_in_pictures(&ocr)));
+    }
+    if let glb_line_reader::Device::Android(serial) = DEVICE.get().expect("set in main") {
+        reader = reader.beside(Box::new(move || {
+            Ok(Box::new(glb_line_reader::android::AndroidLine::connect(
+                serial.clone(),
+            )?) as Box<dyn glb_line_reader::line::Beside>)
+        }));
+    }
     let read = reader.read_all(take)?;
     report(
         "finished",
-        serde_json::json!({ "chats": read, "left_out": reader.left_out() }),
+        serde_json::json!({
+            "chats": read,
+            "left_out": reader.left_out(),
+            "failed": reader.left_out(),
+            "left_unread": reader.left_unread(),
+            "line_is_full": reader.line_is_full(),
+        }),
     );
     Ok(())
 }

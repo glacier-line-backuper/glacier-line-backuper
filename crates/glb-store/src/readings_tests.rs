@@ -350,7 +350,9 @@ fn an_archive_and_the_trash_keep_what_the_sources_said() {
 
         // A message that is removed for good takes the pictures it is on with it.
         let gone = all(&store)[0].id.clone();
-        store.delete_messages(CHAT, &[gone.clone()]).unwrap();
+        store
+            .delete_messages(CHAT, std::slice::from_ref(&gone))
+            .unwrap();
         store.purge_messages(CHAT, &[gone]).unwrap();
         assert_eq!(store.read_media_bytes(CHAT, screen).unwrap(), None);
         assert!(

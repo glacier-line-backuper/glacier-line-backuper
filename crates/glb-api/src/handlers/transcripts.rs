@@ -4,7 +4,7 @@
 //! They come from the reader of the LINE app and from files the user imports (what the app for
 //! reading LINE on a phone writes has the same form).
 
-use super::chats::{ImportTxtRequest, import_transcript};
+use super::chats::{ImportTxtRequest, take_transcript};
 use super::line_app::Event;
 use crate::AppState;
 use anyhow::{Context, Result, bail};
@@ -336,17 +336,26 @@ pub(super) struct Origin {
     pub(super) clock: Option<FixedOffset>,
     /// It was read just now, up to the newest message, and is not a file from some time ago.
     pub(super) just_read: bool,
+    /// What chats are called here that are not to be backed up.
+    pub(super) excluded: Vec<String>,
     /// Kept pictures of the screen by their names.
     pub(super) screens: Vec<(String, Vec<u8>)>,
 }
 
-/// Take a transcript into the backup: messages that are not there are added, those that are get
+/// What came of a transcript: what is new, what the chat held before, and what was read.
+pub(super) struct Stored {
+    pub(super) result: ImportResult,
+    pub(super) existing: Vec<MessageRecord>,
+    pub(super) records: Vec<MessageRecord>,
+}
+
+/// Take a transcript into the backup, or nothing of a chat that is not to be backed up: messages that are not there are added, those that are get
 /// one reading more.
 pub(super) fn store_transcript(
     store: &BackupStore,
     transcript: &Transcript,
     origin: Origin,
-) -> Result<(ImportResult, Vec<MessageRecord>, Vec<MessageRecord>)> {
+) -> Result<Option<Stored>> {
     let read_at = Local::now().fixed_offset();
     let title = origin
         .title
@@ -357,6 +366,9 @@ pub(super) fn store_transcript(
     let own_name = origin.own_name.as_deref();
     let probe = transcript.records("", own_name, origin.clock, read_at, &HashMap::new());
     let (chat_id, title) = store.chat_for_reading(title, &probe)?;
+    if origin.excluded.contains(&title) {
+        return Ok(None);
+    }
     let screens = if origin.screens.is_empty() {
         HashMap::new()
     } else {
@@ -394,7 +406,11 @@ pub(super) fn store_transcript(
     {
         result.coverage = store.record_reading_run(&chat_id, run)?;
     }
-    Ok((result, existing, records))
+    Ok(Some(Stored {
+        result,
+        existing,
+        records,
+    }))
 }
 
 /// What files that are only the small picture of a photo are called in the backup, so that the
@@ -645,6 +661,7 @@ fn same_file(stored: &Path, kept: &Path) {
 }
 
 /// What one chat of the reader added to the backup.
+#[derive(Default)]
 pub(super) struct Taken {
     pub(super) messages: usize,
     pub(super) files: usize,
@@ -678,10 +695,12 @@ pub(super) async fn take_in(
     let bytes = tokio::fs::read(&path).await?;
     let _ = tokio::fs::remove_file(&path).await;
     let own_name = own_name.map(str::to_string);
+    // Chats that share a name in LINE are left out here: the reader cannot tell them apart.
+    let excluded = state.collector().status().config.excluded_chat_titles;
     let title_of = |title: &str| event.title.clone().unwrap_or_else(|| title.to_string());
     match event.kind.as_str() {
         "line-export" => {
-            let result = import_transcript(
+            let result = take_transcript(
                 state,
                 ImportTxtRequest {
                     content: String::from_utf8_lossy(&bytes).to_string(),
@@ -689,9 +708,13 @@ pub(super) async fn take_in(
                     chat_title: event.title.clone(),
                     utc_offset_minutes: event.utc_offset,
                 },
+                excluded,
             )
             .await
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            let Some(result) = result else {
+                return Ok(Taken::default());
+            };
             *latest = Some((title_of(&result.chat_title), result.chat_id));
             Ok(Taken {
                 messages: result.appended_count,
@@ -708,17 +731,27 @@ pub(super) async fn take_in(
                     .utc_offset
                     .and_then(|minutes| FixedOffset::east_opt(minutes * 60)),
                 just_read: true,
+                excluded,
                 screens,
             };
             let collector = state.collector();
-            let (result, transcript) = state
+            let (stored, transcript) = state
                 .with_store(move |store| {
-                    let (result, existing, records) = store_transcript(store, &transcript, origin)?;
-                    collector.resolve_history_gaps_verified(&result.chat_id, &existing, &records);
-                    Ok((result, transcript))
+                    let stored = store_transcript(store, &transcript, origin)?;
+                    if let Some(stored) = &stored {
+                        collector.resolve_history_gaps_verified(
+                            &stored.result.chat_id,
+                            &stored.existing,
+                            &stored.records,
+                        );
+                    }
+                    Ok((stored, transcript))
                 })
                 .await
                 .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            let Some(Stored { result, .. }) = stored else {
+                return Ok(Taken::default());
+            };
             *latest = Some((title_of(&transcript.title), result.chat_id.clone()));
             // A file that does not find its message is no reason to call the chat failed.
             let files = match attach_media(state, folders, &result.chat_id, &transcript).await {

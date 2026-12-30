@@ -38,6 +38,12 @@ pub(crate) struct Run {
     pub files_added: usize,
     /// Chats that were read but could not be taken in.
     pub failed_chats: usize,
+    /// Chats the reader itself could not read, or left out on purpose, and said so.
+    pub chats_not_read: usize,
+    /// Chats left alone because opening them would mark their messages as read.
+    pub chats_unread: usize,
+    /// The run ended early because LINE's memory was nearly used up.
+    pub line_was_full: bool,
     pub error: Option<String>,
     /// The way of reading the reader ended up using (`files`, `export`, `screen`, `ocr`).
     pub method: Option<String>,
@@ -133,6 +139,12 @@ pub(super) struct Event {
     /// world time, where that is not this computer.
     #[serde(default)]
     pub(super) utc_offset: Option<i32>,
+    /// With `finished`: how many chats were left alone because they may have unread messages.
+    #[serde(default)]
+    left_unread: usize,
+    /// With `finished`: the run ended early because LINE's memory was nearly used up.
+    #[serde(default)]
+    line_is_full: bool,
 }
 
 /// How much one run is to read.
@@ -186,8 +198,9 @@ fn reader_arguments(
     for title in &config.excluded_chat_titles {
         arguments.extend(["--exclude".to_string(), title.clone()]);
     }
-    if config.preserve_unread_badge {
-        arguments.push("--skip-unread".to_string());
+    // The reader leaves chats with unread messages alone unless it is told otherwise.
+    if !config.preserve_unread_badge {
+        arguments.push("--with-unread".to_string());
     }
     if let Some(max) = max_chats {
         arguments.extend(["--max-chats".to_string(), max.to_string()]);
@@ -299,6 +312,8 @@ async fn run_device(
         let _ = std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700));
     }
 
+    // Whether everything the reader handed over was taken up, however the reader ended.
+    let mut heard_out = false;
     let outcome = async {
         let mut child = tokio::process::Command::new(&reader)
             .args(reader_arguments(
@@ -360,7 +375,10 @@ async fn run_device(
                     bail!("The backup was begun anew");
                 }
             };
-            let Some(line) = line else { break };
+            let Some(line) = line else {
+                heard_out = true;
+                break;
+            };
             let Ok(event) = serde_json::from_str::<Event>(&line) else {
                 continue;
             };
@@ -376,6 +394,20 @@ async fn run_device(
                     "note" => {
                         tracing::warn!("The reader of the LINE app: {:?}", event.text);
                         run.note = event.text;
+                    }
+                    "chat_failed" => {
+                        // The run goes on, and the next one tries that chat again.
+                        run.chats_not_read += 1;
+                        tracing::warn!(
+                            "A chat was not read ({:?}): {:?}",
+                            event.method,
+                            event.text
+                        );
+                        run.note = event.text;
+                    }
+                    "finished" => {
+                        run.chats_unread += event.left_unread;
+                        run.line_was_full |= event.line_is_full;
                     }
                     _ => {}
                 }
@@ -431,13 +463,14 @@ async fn run_device(
         let _ = tokio::fs::remove_dir(kept).await;
     }
     // The reader notes a chat as read once it has handed it over. One that could not be taken
-    // in would be left out from now on: rather read every chat again next time.
+    // in would be left out from now on: rather read every chat again next time. A run that
+    // broke off goes on from where it was.
     let failed = line_app
         .lock()
         .run
         .as_ref()
         .is_some_and(|run| run.failed_chats > failed_before);
-    if failed || outcome.is_err() {
+    if failed || !heard_out {
         let _ = tokio::fs::remove_file(known_path(state, device)).await;
     }
     outcome
@@ -669,7 +702,6 @@ mod tests {
                 "A",
                 "--exclude",
                 "B",
-                "--skip-unread",
                 "--max-chats",
                 "7",
                 "--state",

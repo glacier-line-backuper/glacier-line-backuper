@@ -848,7 +848,8 @@ async fn chats_that_share_a_name_are_told_apart() {
     )
     .await;
     assert_ne!(first["chat_id"], second["chat_id"]);
-    assert_eq!(second["chat_title"], "沒有成員 (2)");
+    assert_eq!(first["chat_title"], "沒有成員 (小安、阿哲)");
+    assert_eq!(second["chat_title"], "沒有成員 (小安、阿哲) (2)");
     assert_eq!(second["appended_count"], 5);
     // Each finds its own again.
     let again = import(
@@ -858,4 +859,19 @@ async fn chats_that_share_a_name_are_told_apart() {
     .await;
     assert_eq!(again["chat_id"], second["chat_id"]);
     assert_eq!(again["appended_count"], 0);
+
+    // A chat that had a name while somebody was in it is found by its messages.
+    let named = import(
+        "春酒籌備",
+        ["餐廳訂在車站旁邊", "素食的有三位", "記得跟店家說一聲"],
+    )
+    .await;
+    let left = import(
+        "沒有成員",
+        ["餐廳訂在車站旁邊", "素食的有三位", "記得跟店家說一聲"],
+    )
+    .await;
+    assert_eq!(left["chat_id"], named["chat_id"]);
+    assert_eq!(left["chat_title"], "春酒籌備");
+    assert_eq!(left["appended_count"], 0);
 }
