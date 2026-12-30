@@ -38,6 +38,28 @@ pub struct VisionModel {
     read: HashMap<u64, String>,
 }
 
+/// How long it is waited before a question that was not answered is asked again.
+const AGAIN_AFTER: [Duration; 3] = [
+    Duration::from_millis(300),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
+
+/// A question that took longer than this to fail is not asked again.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// The server does not want the question: asked again it would say the same.
+#[derive(Debug)]
+struct Refused(u16);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the vision model answered with an error ({})", self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 impl VisionModel {
     /// `address` as `http://host:port`, with a path if the server wants another one.
     pub fn new(address: &str) -> Result<Self> {
@@ -65,8 +87,24 @@ impl VisionModel {
         })
     }
 
-    /// What the model reads in one PNG picture.
+    /// What the model reads in one PNG picture. A chat is thousands of questions long: one that
+    /// is not answered, for the server is busy or was started again, is asked again.
     fn ask(&self, png: &[u8]) -> Result<String> {
+        let mut waits = AGAIN_AFTER.iter();
+        loop {
+            let began = std::time::Instant::now();
+            let error = match self.ask_once(png) {
+                Err(error) if !error.is::<Refused>() && began.elapsed() < PATIENCE => error,
+                said => return said,
+            };
+            let Some(wait) = waits.next() else {
+                return Err(error);
+            };
+            std::thread::sleep(*wait);
+        }
+    }
+
+    fn ask_once(&self, png: &[u8]) -> Result<String> {
         let body = serde_json::json!({
             "messages": [{"role": "user", "content": [
                 {"type": "text", "text": self.prompt},
@@ -92,6 +130,9 @@ impl VisionModel {
         let mut answer = Vec::new();
         stream.read_to_end(&mut answer)?;
         let (status, body) = answer_of(&answer)?;
+        if (400..500).contains(&status) {
+            return Err(Refused(status).into());
+        }
         if status != 200 {
             bail!("the vision model answered with an error ({status})");
         }
@@ -392,6 +433,47 @@ mod tests {
         assert_eq!(base64(b"f"), "Zg==");
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    /// A server that gives the answers one after another, one to a connection.
+    fn server(answers: Vec<&'static str>) -> (VisionModel, std::thread::JoinHandle<usize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let serving = std::thread::spawn(move || {
+            let count = answers.len();
+            for answer in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut asked = Vec::new();
+                let mut some = [0; 4096];
+                while !asked.ends_with(b"}") {
+                    match stream.read(&mut some).unwrap() {
+                        0 => break,
+                        n => asked.extend_from_slice(&some[..n]),
+                    }
+                }
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+            count
+        });
+        (VisionModel::new(&address).unwrap(), serving)
+    }
+
+    #[test]
+    fn a_question_that_was_not_answered_is_asked_again() {
+        let right = "HTTP/1.1 200 OK\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"hi\"}}]}";
+        let (model, serving) = server(vec!["", "HTTP/1.1 502 Bad Gateway\r\n\r\nno", right]);
+        assert_eq!(model.ask(b"a picture").unwrap(), "hi");
+        serving.join().unwrap();
+        // What the server does not want is not asked twice.
+        let (model, serving) = server(vec!["HTTP/1.1 400 Bad Request\r\n\r\nno"]);
+        assert!(
+            model
+                .ask(b"a picture")
+                .unwrap_err()
+                .to_string()
+                .contains("400")
+        );
+        serving.join().unwrap();
     }
 
     #[test]
