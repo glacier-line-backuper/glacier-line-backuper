@@ -11,7 +11,7 @@ use crate::control::Control;
 use crate::keep::{Keeper, Shots};
 use crate::ui::{Frame, Node, Role, Screen};
 use anyhow::{Context, Result};
-use chrono::NaiveDate;
+use chrono::{NaiveDate, NaiveTime};
 use parse::{Item, Sender};
 use regex::Regex;
 use serde::Serialize;
@@ -128,6 +128,20 @@ impl Seen {
             Entry::Piece { piece, .. } => Some(piece.said.as_ref().unwrap_or(&piece.text)),
             _ => None,
         }
+    }
+
+    /// The mark of a photo, a video or a sticker and its time, the lower end of its row being
+    /// in view.
+    fn timed_mark(&self) -> Option<(&str, NaiveTime)> {
+        match &self.entry {
+            Entry::Item(Item::Message { text, time, .. }) => Some((text.as_str(), *time)),
+            Entry::Piece {
+                upper: false,
+                piece,
+            } if piece.said.is_none() => piece.time.map(|time| (piece.text.as_str(), time)),
+            _ => None,
+        }
+        .filter(|(text, _)| text.starts_with('['))
     }
 
     /// The end of the row that is where it seems to be.
@@ -474,7 +488,7 @@ fn part_of(whole: &Entry, part: &Entry) -> bool {
     };
     piece.said.as_ref().is_none_or(|said| said == text)
         && if *upper {
-            piece.sender == *sender
+            piece.sender == *sender || piece.sender == Sender::Unknown
         } else {
             piece.time.is_none_or(|shown| shown == *time)
         }
@@ -528,6 +542,11 @@ fn way(old: &Seen, new: &Seen) -> Option<f64> {
 fn same_room(a: (f64, f64), b: (f64, f64)) -> bool {
     let shared = a.1.min(b.1) - a.0.max(b.0);
     shared * 2.0 > (a.1 - a.0).min(b.1 - b.0)
+}
+
+/// Whether this is the mark of something known to be no text.
+fn media(text: &str) -> bool {
+    text.starts_with('[') && text != parse::MEDIA_PLACEHOLDER
 }
 
 impl Strip {
@@ -885,23 +904,38 @@ impl Strip {
                 let at = old.anchor() + expected;
                 let hidden = matches!(
                     &last.entry,
-                    Entry::Piece { upper: true, piece } if piece.said.is_none()
+                    Entry::Piece { upper: true, piece }
+                        if piece.said.is_none() && !media(&piece.text)
                 ) && (last.top - at).abs() < SHIFT;
                 words.filter(|_| !hidden).is_some_and(|words| {
                     view.contains(&at) && !now.iter().any(|new| new.words() == Some(words))
                 })
             })
         });
-        gone || self.known_again(now).any(|(old, new)| {
-            way(old, new).is_some_and(|way| way > expected + SHIFT)
-                || matches!(
-                    (&old.entry, &new.entry),
-                    (
-                        Entry::Piece { upper: false, .. },
-                        Entry::Piece { upper: true, .. }
-                    )
-                ) && old.top + old.height + expected < new.top
-        })
+        // Photos read alike, but not one that is the only one of its minute in both looks. Those
+        // sent in one minute may be mistaken for each other: so it is looked at once more, and
+        // nothing is moved by it.
+        let only = |rows: &[Seen], mark: (&str, NaiveTime)| {
+            let mut found = rows.iter().filter(|row| row.timed_mark() == Some(mark));
+            let end = found.next().map(|row| row.top + row.height);
+            end.filter(|_| found.next().is_none())
+        };
+        let below = self.last.iter().filter_map(Seen::timed_mark).any(|mark| {
+            only(&self.last, mark)
+                .zip(only(now, mark))
+                .is_some_and(|(old, new)| new > old + expected + SHIFT)
+        });
+        gone || below
+            || self.known_again(now).any(|(old, new)| {
+                way(old, new).is_some_and(|way| way > expected + SHIFT)
+                    || matches!(
+                        (&old.entry, &new.entry),
+                        (
+                            Entry::Piece { upper: false, .. },
+                            Entry::Piece { upper: true, .. }
+                        )
+                    ) && old.top + old.height + expected < new.top
+            })
     }
 
     /// Whether a row whose words stand once in each of the two looks went a little less or
@@ -1245,6 +1279,20 @@ impl Strip {
         let mut upper: Option<(phone::Piece, f64)> = None;
         // Which of the entries were put together from parts.
         let mut pieced: Vec<usize> = Vec::new();
+        let names: std::collections::HashSet<String> = self
+            .rows
+            .iter()
+            .filter_map(|row| match &row.entry {
+                Entry::Item(Item::Message { sender, .. }) => Some(sender),
+                Entry::Piece { piece, .. } => Some(&piece.sender),
+                _ => None,
+            })
+            .filter_map(|sender| match sender {
+                Sender::Named(name) => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        let several = names.len() > 1;
         for row in self.rows {
             match row.entry {
                 Entry::Piece { .. } if inside(&row) => {}
@@ -1264,7 +1312,10 @@ impl Strip {
                             .take()
                             .filter(|(above, _)| match (&above.said, &piece.said) {
                                 (Some(above), Some(below)) => above == below,
-                                _ => true,
+                                // A text and a photo are no two ends of one message.
+                                (Some(_), None) => !media(&piece.text),
+                                (None, Some(_)) => !media(&above.text),
+                                (None, None) => true,
                             });
                     loose.extend((had && above.is_none()).then_some(entries.len()));
                     // Without its time a message cannot be kept; the lower part has it.
@@ -1276,11 +1327,25 @@ impl Strip {
                     let end = row.at + 2.0 * SAME_PLACE;
                     let begins = above.as_ref().map_or(end - row.height, |(_, at)| *at);
                     let (sender, text) = match above {
+                        // A name stands at the upper end; the side is told by the time, which
+                        // stands at the lower one.
                         Some((above, _)) => (
-                            above.sender,
+                            match (above.sender, piece.sender) {
+                                (named @ Sender::Named(_), _) => named,
+                                (side, Sender::Unknown) => side,
+                                (_, side) => side,
+                            },
                             above.said.or(piece.said).unwrap_or(above.text),
                         ),
-                        None => (piece.sender, piece.said.unwrap_or(piece.text)),
+                        // Whose name stood at the end that was not seen is not known where
+                        // several write.
+                        None => (
+                            match piece.sender {
+                                Sender::Unnamed if several => Sender::Unknown,
+                                sender => sender,
+                            },
+                            piece.said.unwrap_or(piece.text),
+                        ),
                     };
                     pieced.push(entries.len());
                     rooms.push((begins, end));
@@ -1315,7 +1380,8 @@ impl Strip {
             text == part_text
                 && (read
                     || time == part_time
-                        && (*part_sender == Sender::Unnamed || part_sender == sender)
+                        && (matches!(part_sender, Sender::Unnamed | Sender::Unknown)
+                            || part_sender == sender)
                         && near(rooms[part].1, bottom, bottom - top))
         };
         let twice: Vec<usize> = pieced
@@ -1354,7 +1420,9 @@ pub struct Line {
     /// `HH:MM`, as LINE shows it. Absent for a line LINE shows no time with: a notice.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time: Option<String>,
-    /// Absent for a notice, empty for a message of the signed-in user.
+    /// Empty for a message of the signed-in user, absent for a notice. Of a message (which
+    /// has a time) that LINE does not tell the sender of it is absent too: see
+    /// [`Line::sender_unknown`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sender: Option<String>,
     pub text: String,
@@ -1407,6 +1475,13 @@ pub struct Media {
     pub preview: bool,
 }
 
+impl Line {
+    /// Whether this is a message LINE does not tell the sender of.
+    pub fn of_nobody_known(&self) -> bool {
+        self.sender.is_none() && self.time.is_some()
+    }
+}
+
 /// One chat, read.
 #[derive(Default, Debug, Serialize)]
 pub struct Transcript {
@@ -1449,8 +1524,12 @@ pub const FORMAT: &str = "glb-line-transcript/2";
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Ended {
-    /// The beginning of what LINE holds.
+    /// The beginning of the chat, as far as LINE on the phone holds it.
     Beginning,
+    /// The beginning of what LINE holds on this computer. LINE gives a computer only a part of
+    /// a chat: older messages, and whole days in between, may be on the phone alone, and
+    /// nothing on the computer's screen tells of them.
+    ThisComputer,
     /// The day that was asked for (`--since`).
     Since,
     /// The time allowed (`--chat-seconds`).
@@ -1475,10 +1554,28 @@ pub enum Ended {
 }
 
 impl Ended {
+    /// The same said of the LINE it was read from: whether a chat is whole is known of no
+    /// computer.
+    /// (Whoever takes the transcript is told which LINE it is of, and says it.)
+    #[allow(dead_code)]
+    fn of(self, source: &str) -> Self {
+        match self {
+            Ended::Beginning if matches!(source, "line-windows" | "line-mac") => {
+                Ended::ThisComputer
+            }
+            other => other,
+        }
+    }
+
     /// Why nothing older was read; nothing where there is nothing older.
     pub fn why(self, chinese: bool) -> Option<&'static str> {
         let (zh, en) = match self {
             Ended::Beginning => return None,
+            Ended::ThisComputer => (
+                "這台電腦的 LINE 只有到這裡；手機上可能還有更早的，中間也可能有幾天只在手機上",
+                "LINE on this computer has nothing older; the phone may have older messages, \
+                 and whole days in between that are not here",
+            ),
             Ended::Since => ("只要求讀到這一天", "that day was asked for"),
             Ended::Time => ("設定的時間到了", "the time allowed was over"),
             Ended::Stopped => ("使用者停止", "stopped by the user"),
@@ -1669,6 +1766,17 @@ fn to_lines_from(
     let mut waiting: Vec<usize> = Vec::new();
     // Who wrote the message before, if it was not the user.
     let mut before: Option<String> = None;
+    // A chat is named after the other person only where there is one other person: where
+    // somebody of another name wrote, it says nothing of who sent a message.
+    let several = senders.iter().any(|name| name != title);
+    let who = |sender: Sender, before: Option<&String>| match sender {
+        Sender::Me => Some(String::new()),
+        Sender::Named(name) => Some(name),
+        Sender::Unnamed => before
+            .cloned()
+            .or_else(|| (!several).then(|| title.to_string())),
+        Sender::Unknown => None,
+    };
     // Which entry each line is: an item makes one line or none.
     let mut from: Vec<usize> = Vec::new();
     for (item, origin) in items.into_iter().zip(origins) {
@@ -1693,12 +1801,8 @@ fn to_lines_from(
             }
             Item::DayWithoutYear { .. } => {}
             Item::Message { sender, text, time } => {
-                let sender = match sender {
-                    Sender::Me => String::new(),
-                    Sender::Named(name) => name,
-                    Sender::Unnamed => before.clone().unwrap_or_else(|| title.to_string()),
-                };
-                before = (!sender.is_empty()).then(|| sender.clone());
+                let sender = who(sender, before.as_ref());
+                before = sender.clone().filter(|name| !name.is_empty());
                 let Some(date) = day else { continue };
                 last_time = time.format("%H:%M").to_string();
                 timed = true;
@@ -1710,24 +1814,20 @@ fn to_lines_from(
                 lines.push(Line {
                     date,
                     time: Some(last_time.clone()),
-                    sender: Some(sender),
+                    sender,
                     text,
                     ..Line::default()
                 });
             }
             Item::Untimed { sender, text } => {
-                let sender = match sender {
-                    Sender::Me => String::new(),
-                    Sender::Named(name) => name,
-                    Sender::Unnamed => before.clone().unwrap_or_else(|| title.to_string()),
-                };
-                before = (!sender.is_empty()).then(|| sender.clone());
+                let sender = who(sender, before.as_ref());
+                before = sender.clone().filter(|name| !name.is_empty());
                 let Some(date) = day else { continue };
                 waiting.push(lines.len());
                 lines.push(Line {
                     date,
                     time: Some(last_time.clone()),
-                    sender: Some(sender),
+                    sender,
                     text,
                     ..Line::default()
                 });
@@ -1755,6 +1855,9 @@ fn to_lines_from(
         }
     }
     from.truncate(lines.len());
+    for line in &mut lines {
+        line.sender_unknown = line.of_nobody_known();
+    }
     if let Some(since) = since {
         let mut dates = lines.iter().map(|line| line.date);
         from.retain(|_| dates.next().is_some_and(|date| date >= since));
@@ -2105,10 +2208,11 @@ impl<'a> Reader<'a> {
             check.mark(&mut transcript.lines);
         }
         for line in &mut transcript.lines {
-            if !line.sender_unknown {
-                line.kind = kind_of(line.sender.as_deref(), &line.text);
-            }
-            line.cut = line.sender.is_some() && self.screen.cut_short(&line.text);
+            let sender = line.sender.as_deref();
+            let sender = sender.or(line.sender_unknown.then_some(""));
+            line.kind = kind_of(sender, &line.text);
+            line.cut = line.time.is_some()
+                && (self.screen.cut_short(&line.text) || ends_at_the_limit(&line.text));
         }
         for (line, mark) in transcript.lines.iter_mut().zip(marks) {
             if line.seen.is_none() {
@@ -2117,6 +2221,11 @@ impl<'a> Reader<'a> {
         }
         if let (Some(keeper), Some((shots, rows))) = (&mut self.keeper, self.placed.take()) {
             keeper.name_in(&mut transcript, shots, &rows, self.options.since.is_some());
+        }
+        for line in &mut transcript.lines {
+            if line.text.contains('\u{fffc}') {
+                line.text = line.text.replace('\u{fffc}', SMALL_PICTURE);
+            }
         }
         Ok(transcript)
     }
@@ -2737,8 +2846,21 @@ pub(crate) fn kind_of(sender: Option<&str>, text: &str) -> Option<&'static str> 
     })
 }
 
+/// Whether a text is as long as LINE on a computer tells one at most, and ends the way it cuts
+/// a longer one off.
+fn ends_at_the_limit(text: &str) -> bool {
+    text.ends_with("...") && text.chars().count() >= 990
+}
+
+/// Stands for a small picture in a text (one of LINE's own emoji), of which LINE tells screen
+/// readers only that something is there.
+const SMALL_PICTURE: &str = "(emoji)";
+
 /// What is written under a text LINE showed only the beginning of.
 pub const CUT: &str = "[LINE 只顯示了開頭，後面還有]";
+
+/// Stands for the sender of a message LINE does not tell the sender of.
+pub const NOBODY_KNOWN: &str = "[LINE 沒有說是誰]";
 
 /// The day a reading came back to, where it did not come to the beginning.
 /// Two readings of one chat as one: `newer` as far as it goes back, before it what `older` has.
@@ -2840,7 +2962,19 @@ pub fn note(transcript: &Transcript) -> Option<String> {
             transcript.gaps
         ));
     }
-    (!zh.is_empty()).then(|| format!("不完整：{}。Incomplete: {}.", zh.join("；"), en.join("; ")))
+    // Read to the end of what a computer has, and joined everywhere: then it is not known.
+    let (sure_zh, sure_en) = if transcript.ended == Ended::ThisComputer && transcript.gaps == 0 {
+        ("可能不完整", "Maybe incomplete")
+    } else {
+        ("不完整", "Incomplete")
+    };
+    (!zh.is_empty()).then(|| {
+        format!(
+            "{sure_zh}：{}。{sure_en}: {}.",
+            zh.join("；"),
+            en.join("; ")
+        )
+    })
 }
 
 /// The chat as LINE's phone apps write one out as text: a format other programs read.
@@ -2872,6 +3006,9 @@ pub fn as_export(transcript: &Transcript, own_name: &str) -> String {
             text.push_str(&format!("\n\t\t{CUT}"));
         }
         match line.sender.as_deref() {
+            None if line.of_nobody_known() => {
+                out.push_str(&format!("{time}\t{NOBODY_KNOWN}\t{text}\n"));
+            }
             None => out.push_str(&format!("{time}\t{text}\n")),
             Some("") => out.push_str(&format!("{time}\t{own_name}\t{text}\n")),
             Some(sender) => out.push_str(&format!("{time}\t{sender}\t{text}\n")),
@@ -2882,14 +3019,66 @@ pub fn as_export(transcript: &Transcript, own_name: &str) -> String {
 
 /// Whether a line without a sender is the one LINE leaves where one unsent a message oneself.
 fn says_own_unsent(notice: &str) -> bool {
-    ["您已收回訊息", "你已收回訊息", "You unsent a message"]
-        .iter()
-        .any(|own| notice.trim_start().starts_with(own))
+    // (Japanese and Thai as they follow from what LINE says of somebody else, which has the
+    // name in front.)
+    const OWN: [&str; 5] = [
+        "您已收回訊息",
+        "你已收回訊息",
+        "You unsent a message",
+        "メッセージの送信を取り消しました",
+        "คุณยกเลิกข้อความ",
+    ];
+    OWN.iter().any(|own| notice.trim_start().starts_with(own))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sender_line_does_not_tell_is_said_to_be_unknown() {
+        let today = NaiveDate::from_ymd_opt(2026, 1, 3).unwrap();
+        let rows = |all: &[&str]| all.iter().map(|r| Entry::Sentence(r.to_string())).collect();
+        let lines = to_lines(
+            rows(&[
+                "2026.01.02 星期五",
+                "Alice, hi, 下午 8:49",
+                "取消, 下午 8:50",
+                "Alice joined the chat.",
+            ]),
+            None,
+            today,
+            "Alice",
+        );
+        assert_eq!(lines[1].sender, None);
+        let written = serde_json::to_string(&lines[1]).unwrap();
+        assert!(written.contains(r#""sender_unknown":true"#), "{written}");
+        let notice = serde_json::to_string(&lines[2]).unwrap();
+        assert!(!notice.contains("sender"), "{notice}");
+        // In a chat of several the chat's name is not the name of a sender.
+        let unnamed = |title: &str| {
+            let mut all: Vec<Entry> = rows(&[
+                "2026.01.02 星期五",
+                "Alice, hi, 下午 8:49",
+                "ok, 下午 8:50, 已讀",
+            ]);
+            all.push(Entry::Item(Item::Message {
+                sender: Sender::Unnamed,
+                text: "yes".into(),
+                time: chrono::NaiveTime::from_hms_opt(20, 51, 0).unwrap(),
+            }));
+            to_lines(all, None, today, title)[2].sender.clone()
+        };
+        assert_eq!(unnamed("Alice").as_deref(), Some("Alice"));
+        assert_eq!(unnamed("Book club"), None);
+    }
+
+    #[test]
+    fn a_text_line_cuts_off_is_known_by_its_length_and_end() {
+        assert!(ends_at_the_limit(&("字".repeat(994) + "...")));
+        assert!(!ends_at_the_limit(&"字".repeat(997)));
+        assert!(!ends_at_the_limit("well..."));
+    }
 
     #[test]
     fn times_that_run_back_for_good_tell_of_a_day_that_was_missed() {
@@ -2952,6 +3141,26 @@ mod tests {
         let json = serde_json::to_value(&transcript).unwrap();
         assert_eq!(json["lines"][0]["cut"], true);
         assert!(json["lines"][1].get("cut").is_none());
+    }
+
+    #[test]
+    fn ones_own_unsent_message_is_told_from_another_ones_in_every_language() {
+        for own in [
+            "您已收回訊息",
+            "You unsent a message.",
+            "メッセージの送信を取り消しました",
+            "คุณยกเลิกข้อความ",
+        ] {
+            assert!(says_own_unsent(own), "{own}");
+        }
+        for other in [
+            "Alice已收回訊息",
+            "Alice unsent a message.",
+            "Aliceがメッセージの送信を取り消しました",
+            "Alice ยกเลิกข้อความ",
+        ] {
+            assert!(!says_own_unsent(other), "{other}");
+        }
     }
 
     #[test]
@@ -3614,6 +3823,147 @@ mod tests {
         assert_eq!(strip.joins(&now("other"), 1900.0), Some(1900.0));
     }
 
+    /// Two looks that share nothing but videos, which all read alike, and a card between them.
+    #[test]
+    fn a_push_is_noticed_where_only_photos_and_videos_are_in_common() {
+        let bob = || Sender::Named("乙".to_string());
+        let part = |upper,
+                    top: f64,
+                    height: f64,
+                    sender,
+                    said: Option<&str>,
+                    text: &str,
+                    minute: Option<u32>| Seen {
+            top,
+            height,
+            text: format!("part of {text}"),
+            entry: Entry::Piece {
+                upper,
+                piece: phone::Piece {
+                    sender,
+                    said: said.map(str::to_string),
+                    text: text.into(),
+                    time: minute.map(|m| chrono::NaiveTime::from_hms_opt(4, m, 0).unwrap()),
+                },
+            },
+        };
+        let row =
+            |top: f64, height: f64, words: &str, minute| message(top, height, bob(), words, minute);
+        let begun = |rows: Vec<Seen>| {
+            let mut strip = Strip::default();
+            strip.add(rows, 0.0);
+            strip.sure = true;
+            strip
+        };
+        // The text under the video ought to be in view, and only a video's upper end is there.
+        let strip = begun(vec![
+            part(
+                false,
+                271.0,
+                273.0,
+                Sender::Unnamed,
+                None,
+                "[影片]",
+                Some(4),
+            ),
+            row(562.0, 255.0, "short", 5),
+            row(1328.0, 380.0, "[影片]", 44),
+        ]);
+        let now = |words: &str| {
+            vec![
+                part(
+                    false,
+                    271.0,
+                    1523.0,
+                    Sender::Unnamed,
+                    Some("long"),
+                    "long",
+                    Some(3),
+                ),
+                part(true, 1812.0, 257.0, bob(), None, words, None),
+            ]
+        };
+        assert_eq!(strip.joins(&now("[影片]"), 1090.0), None);
+        // An end that shows nothing of what it is may be that text.
+        assert_eq!(
+            strip.joins(&now(parse::MEDIA_PLACEHOLDER), 1090.0),
+            Some(1090.0)
+        );
+        // The photo of 9:50 is 558 lower than the list went, among others that read alike.
+        let strip = begun(vec![
+            part(
+                false,
+                271.0,
+                118.0,
+                Sender::Unnamed,
+                None,
+                "[照片]",
+                Some(50),
+            ),
+            row(407.0, 379.0, "[照片]", 57),
+        ]);
+        let now = vec![
+            part(
+                false,
+                271.0,
+                1471.0,
+                Sender::Unnamed,
+                Some("long"),
+                "long",
+                Some(50),
+            ),
+            row(1760.0, 269.0, "[照片]", 50),
+        ];
+        assert_eq!(strip.joins(&now, 1082.0), None);
+    }
+
+    /// The upper end of a video and the lower end of a text are no message, and whose text it
+    /// is nobody knows where several write.
+    #[test]
+    fn ends_of_a_text_and_of_a_photo_are_not_put_together() {
+        let piece = |sender, said: Option<&str>, text: &str, minute: Option<u32>| phone::Piece {
+            sender,
+            said: said.map(str::to_string),
+            text: text.into(),
+            time: minute.map(|m| chrono::NaiveTime::from_hms_opt(9, m, 0).unwrap()),
+        };
+        let mut strip = Strip::default();
+        for (at, height, entry) in [
+            (0.0, 60.0, said("甲", "one", 1)),
+            (100.0, 60.0, said("乙", "two", 2)),
+            (
+                200.0,
+                300.0,
+                Entry::Piece {
+                    upper: true,
+                    piece: piece(Sender::Named("乙".into()), None, "[影片]", None),
+                },
+            ),
+            (
+                900.0,
+                300.0,
+                Entry::Piece {
+                    upper: false,
+                    piece: piece(Sender::Unnamed, Some("long"), "long", Some(3)),
+                },
+            ),
+        ] {
+            strip.rows.push(Placed {
+                at,
+                height,
+                entry,
+                stretch: 0,
+                id: 0,
+            });
+        }
+        let (entries, _, loose) = strip.oldest_first_placed();
+        assert_eq!(loose, [2]);
+        assert!(matches!(
+            &entries[2],
+            Entry::Item(Item::Message { sender: Sender::Unknown, text, .. }) if text == "long"
+        ));
+    }
+
     fn said(sender: &str, text: &str, minute: u32) -> Entry {
         Entry::Item(Item::Message {
             sender: Sender::Named(sender.into()),
@@ -3708,6 +4058,25 @@ mod tests {
             strip.oldest_first(),
             [said("a", "ok", 1), said("b", "ok", 1), said("a", "ok", 2)]
         );
+        // Where the upper end tells no side, the lower one, by which the time stands, does.
+        let mut strip = Strip::default();
+        strip.add(
+            vec![
+                part(true, Sender::Unknown, None, 200.0),
+                part(false, Sender::Me, Some(1), 350.0),
+            ],
+            0.0,
+        );
+        assert!(matches!(
+            strip.oldest_first()[..],
+            [Entry::Item(Item::Message {
+                sender: Sender::Me,
+                ..
+            })]
+        ));
+        // A part that tells no side may be of anybody's message.
+        let end = part(true, Sender::Unknown, None, 200.0).entry;
+        assert!(part_of(&said("a", "ok", 1), &end));
     }
 
     #[test]
@@ -4119,7 +4488,7 @@ mod tests {
         let lines = to_lines(entries, None, today, "Carol");
         let got: Vec<(String, &str)> = lines
             .iter()
-            .map(|l| (l.date.to_string(), l.sender.as_deref().unwrap()))
+            .map(|l| (l.date.to_string(), l.sender.as_deref().unwrap_or("?")))
             .collect();
         assert_eq!(
             got,
@@ -4127,7 +4496,8 @@ mod tests {
                 ("2025-12-30".to_string(), "Bob"),
                 ("2025-12-30".to_string(), "Bob"),
                 ("2026-01-02".to_string(), ""),
-                ("2026-01-02".to_string(), "Carol"),
+                // Bob wrote here too: the chat is not named after the one other person.
+                ("2026-01-02".to_string(), "?"),
             ]
         );
     }
@@ -4453,6 +4823,37 @@ mod tests {
                 assert!(second.contains(&format!("read back to {day}")), "{second}");
             }
         }
+    }
+
+    #[test]
+    fn of_a_computer_it_is_never_said_that_the_chat_is_whole() {
+        for source in ["line-windows", "line-mac"] {
+            assert_eq!(Ended::Beginning.of(source), Ended::ThisComputer);
+            assert_eq!(Ended::Time.of(source), Ended::Time);
+        }
+        assert_eq!(Ended::Beginning.of("line-android"), Ended::Beginning);
+        let (mut transcript, ..) = read_fake(0, 0, vec![10], Options::default(), false);
+        transcript.ended = transcript.ended.of("line-windows");
+        transcript.read_back_to = back_to(transcript.ended, &transcript.lines);
+        let first = transcript.lines[0].date;
+        let said = note(&transcript).unwrap();
+        assert!(
+            said.starts_with(&format!("可能不完整：只往回讀到 {first}")),
+            "{said}"
+        );
+        assert!(
+            said.contains(&format!("Maybe incomplete: read back to {first}")),
+            "{said}"
+        );
+        assert!(
+            said.contains("LINE on this computer has nothing older"),
+            "{said}"
+        );
+        // Where two looks could not be joined as well, it is not whole for certain.
+        transcript.gaps = 1;
+        assert!(note(&transcript).unwrap().starts_with("不完整"));
+        let json = serde_json::to_value(&transcript).unwrap();
+        assert_eq!(json["ended"], "this_computer");
     }
 
     #[test]

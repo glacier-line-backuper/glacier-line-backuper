@@ -873,6 +873,9 @@ pub struct Measures {
     /// Whether a chat on a wallpaper with a picture in it is read, the picture learned from
     /// the list moving over it. Where not, such a chat is not read at all.
     pub pictures: bool,
+    /// Whether the rows only ever go the way the list was turned. On a phone they also go the
+    /// other way: a card or a photo that is laid out late moves what is beside it.
+    pub one_way: bool,
 }
 
 impl Measures {
@@ -917,6 +920,7 @@ impl Measures {
             pill: false,
             lighter: 30,
             pictures: true,
+            one_way: false,
         }
     }
 
@@ -967,6 +971,7 @@ impl Measures {
             pill: true,
             lighter: 18,
             pictures: false,
+            one_way: true,
         }
     }
 }
@@ -983,6 +988,16 @@ pub enum Side {
     Left,
     /// One of the user's own.
     Right,
+}
+
+impl Side {
+    /// What stands in a row for it: see [`crate::line::phone::OWN`].
+    fn told(self) -> &'static str {
+        match self {
+            Self::Left => crate::line::phone::THEIRS,
+            Self::Right => crate::line::phone::OWN,
+        }
+    }
 }
 
 /// One thing a message is drawn as: a bubble with text, or a picture, a sticker, a card.
@@ -2064,7 +2079,7 @@ impl Layout {
                             small
                                 && line.x0 > x0 + 2
                                 && line.x1 + 2 < x1
-                                && line.width() <= px(138.0)
+                                && line.width() <= px(m.time[4])
                         })
                     })
                     .collect();
@@ -2081,7 +2096,22 @@ impl Layout {
             if part.loose {
                 return loose();
             }
-            strict().or_else(|| if part.text { None } else { loose() })
+            // What is drawn of a sticker can end well before its box does: a time that goes
+            // on past where one beside a bubble would end is cut off there, and is looked
+            // for as that of a sticker.
+            let cut = |time: &Rect| {
+                let far = px(m.time[4]);
+                match side {
+                    Side::Left => time.x1 + 1 >= part.frame.x1 + far,
+                    Side::Right => time.x0 <= part.frame.x0.saturating_sub(far) + 1,
+                }
+            };
+            match strict() {
+                Some((time, _)) if !part.text && cut(&time) => loose().or_else(strict),
+                Some(found) => Some(found),
+                None if part.text => None,
+                None => loose(),
+            }
         };
         // The parts of one message stand right under each other. A part with no time beside
         // it is not the last of its message: what follows closely on its side belongs to it.
@@ -3023,6 +3053,9 @@ const LIST: &str = "chathistory_message_list";
 /// How long a screen that keeps moving is waited for. The effects LINE plays over a chat
 /// last a few seconds; a picture that never stops moving is taken as it is after this.
 const STILL_WITHIN: Duration = Duration::from_secs(9);
+/// How long it is waited for once the last look was waited for in vain: what still moves
+/// then is no effect that passes but something in the chat that goes on moving.
+const RESTLESS_WITHIN: Duration = Duration::from_millis(2500);
 /// How far under the top of the list the day may float that LINE shows while the list moves
 /// and a while after, in the units bubbles are measured in.
 const FLOATS: f64 = 76.0;
@@ -3177,6 +3210,12 @@ pub trait Glass {
 
     fn reading_chat(&mut self, _title: &str) {}
 
+    /// Whether a list that stands still does so because it is at its end: see
+    /// [`Screen::in_place`].
+    fn in_place(&mut self) -> bool {
+        true
+    }
+
     /// Give the chat a background of one colour, where that was asked for and can be done:
     /// called when the background is found not to be of one colour. Whether it was done;
     /// the chat is judged again then. An error where it was asked for and failed.
@@ -3285,6 +3324,9 @@ pub struct Sight<G: Glass> {
     /// that has just moved may still have stood there: what begins under it is left for
     /// the next look.
     early: bool,
+    /// Whether the last look was taken while something still moved: see
+    /// [`RESTLESS_WITHIN`].
+    restless: bool,
     /// How far the list went in all since the chat was begun, as far as the pictures told:
     /// a row of the picture less this is a place in the chat.
     travel: f64,
@@ -3359,6 +3401,7 @@ impl<G: Glass> Sight<G> {
             wallpaper: None,
             list_rows: None,
             early: false,
+            restless: false,
             travel: 0.0,
             asked: None,
             wholes: Vec::new(),
@@ -3409,18 +3452,25 @@ impl<G: Glass> Sight<G> {
         self.early = false;
         let mut before = self.phone.picture()?;
         let mut taken = 1;
-        while began.elapsed() < STILL_WITHIN {
+        let within = if self.restless {
+            RESTLESS_WITHIN
+        } else {
+            STILL_WITHIN
+        };
+        self.restless = true;
+        while began.elapsed() < within {
             std::thread::sleep(Duration::from_millis(80));
             let now = self.phone.picture()?;
             taken += 1;
             if let Some(all) = self.same_list(&now, &before) {
                 self.early = !all;
+                self.restless = false;
                 break;
             }
             before = now;
         }
         if std::env::var_os("GLB_READER_TRACE").is_some() {
-            if began.elapsed() >= STILL_WITHIN {
+            if self.restless {
                 eprintln!("sight: the screen kept moving");
             }
             eprintln!(
@@ -3720,6 +3770,7 @@ impl<G: Glass> Sight<G> {
             height: high,
         };
         let mut inside = Vec::new();
+        inside.push(self.node_at(Role::Other, part.side.told(), String::new(), bubble, vec![]));
         if part.avatar {
             let face = Frame {
                 x: 21.0 * u,
@@ -4567,6 +4618,13 @@ impl<G: Glass> Sight<G> {
                     // the name may be past the edge: who sent it is not to be told yet.
                     let named = !senders[at].is_empty();
                     let mut inside = Vec::new();
+                    inside.push(self.node(
+                        Role::Other,
+                        message.side.told(),
+                        String::new(),
+                        message.frame,
+                        vec![],
+                    ));
                     if message.avatar {
                         let face = Rect {
                             x0: px(metrics.face[0] - 4.0),
@@ -4813,6 +4871,10 @@ impl<G: Glass> Sight<G> {
 }
 
 impl<G: Glass> Screen for Sight<G> {
+    fn in_place(&mut self) -> bool {
+        self.phone.in_place()
+    }
+
     fn begin(&mut self) -> Result<()> {
         self.phone.begin()
     }
@@ -4921,7 +4983,12 @@ impl<G: Glass> Screen for Sight<G> {
         }
         // How far the list went since the look before, told by the pictures themselves.
         let now = marks(&picture, &layout, wallpaper.is_some());
-        self.moved = moved_near(&self.marks, &now, self.asked.take());
+        let asked = self.asked.take();
+        // A few rows alike at the edges of two looks far apart can say that the list went
+        // the other way than it was turned: a computer's never does, so nothing is told then.
+        let one_way = self.measures(&picture).one_way;
+        self.moved = moved_near(&self.marks, &now, asked)
+            .filter(|moved| !(one_way && the_other_way(*moved, asked)));
         if std::env::var_os("GLB_READER_TRACE").is_some() {
             eprintln!("sight: the list went {:?}", self.moved);
         }
@@ -5235,6 +5302,11 @@ pub fn moved_by(before: &[u64], now: &[u64]) -> Option<f64> {
     moved_near(before, now, None)
 }
 
+/// Whether a list is told to have gone well the other way than it was asked to go.
+fn the_other_way(moved: f64, asked: Option<f64>) -> bool {
+    asked.is_some_and(|asked| moved * asked < 0.0 && moved.abs() > 100.0)
+}
+
 /// How far the rows went down the screen from a look taken some time before to this one,
 /// if the two show part of the same stretch of the chat. More is asked than of two looks
 /// in a row: what stands in a chat twice (a sticker sent again, cards of one kind) makes
@@ -5503,6 +5575,21 @@ mod tests {
         density: 420.0,
         status_bar: 128,
     };
+
+    #[test]
+    fn only_a_computers_list_never_goes_the_other_way() {
+        assert!(the_other_way(-300.0, Some(500.0)));
+        assert!(!the_other_way(-60.0, Some(500.0)), "a row laid out anew");
+        assert!(!the_other_way(300.0, Some(500.0)) && !the_other_way(-300.0, None));
+        // On a phone it does: a card laid out late moves the rows beside it.
+        assert!(!Measures::phone(Metrics::default()).one_way);
+        let window = Desk {
+            left: 60,
+            line: 100,
+            bottom: 900,
+        };
+        assert!(Measures::desk(&window, 1.0).one_way);
+    }
 
     #[test]
     fn bubbles_times_and_names_are_found_by_where_they_stand() {
@@ -5931,6 +6018,57 @@ mod tests {
         assert_eq!(sticker.side, Side::Left);
         assert!(sticker.parts[0].loose && !sticker.parts[0].text);
         assert_eq!(sticker.time.map(|time| time.y0), Some(850));
+    }
+
+    #[test]
+    fn a_time_with_an_hour_of_two_digits_is_found_whole_beside_a_sticker_on_a_computer() {
+        const WALL: Colour = [45, 46, 48];
+        // As on a screen with two points for a unit: "下午 10:38" is 104 wide there, and
+        // stands at the foot of the sticker's box, not of what is drawn of it.
+        for (right, foot) in [(439, 700), (435, 722)] {
+            let mut picture = Picture {
+                width: 1328,
+                height: 1200,
+                pixels: WALL.repeat(1328 * 1200),
+            };
+            let mut fill = |x0: usize, y0: usize, x1: usize, y1: usize, of: Colour| {
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        picture.pixels[(y * 1328 + x) * 3..][..3].copy_from_slice(&of);
+                    }
+                }
+            };
+            fill(24, 380, 100, 456, [200, 90, 60]);
+            for step in 0..29 {
+                let (dx, y) = (step % 7 * 6, 404 + step * 10);
+                let shade = 120 + (step * 37 % 130) as u8;
+                fill(150 + dx, y, right - 30 - dx, y + 10, [250, shade, 200]);
+            }
+            fill(150, 540, right, 560, [90, 50, 20]);
+            for glyph in 0..8 {
+                let x = 485 + glyph * 13;
+                fill(x, foot - 23, x + 11, foot, [150, 150, 150]);
+            }
+            let desk = Desk {
+                left: 0,
+                line: 100,
+                bottom: 1190,
+            };
+            let layout = Layout::by(&picture, &Measures::desk(&desk, 2.0), None);
+            let time = layout.found.iter().find_map(|found| match found {
+                Found::Message(message) if message.frame.y0 < 500 => message.time,
+                _ => None,
+            });
+            assert_eq!(
+                time,
+                Some(Rect {
+                    x0: 485,
+                    y0: foot - 23,
+                    x1: 485 + 7 * 13 + 11,
+                    y1: foot
+                })
+            );
+        }
     }
 
     #[test]

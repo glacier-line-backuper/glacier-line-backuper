@@ -42,6 +42,19 @@ pub const TABS: [(ChatKind, &[&str]); 4] = [
     ),
 ];
 
+pub const NOTHING_CHANGED: &str = "nothing was changed";
+
+/// What became of giving a chat a background of one colour.
+#[derive(Debug, Clone, Copy)]
+pub struct Plain {
+    /// Which of the colours LINE offers, counted from 1.
+    pub nth: usize,
+    /// The colour as LINE shows it among those it offers.
+    pub colour: Colour,
+    /// Whether the chat had that colour already, so that nothing was pressed.
+    pub had_it: bool,
+}
+
 /// The colours LINE offers, in the order it shows them: the first row, then the second.
 /// The chat is then drawn in a shade close to the one chosen, not in it to the dot.
 pub const OFFERED: [Colour; 8] = [
@@ -132,10 +145,26 @@ fn is(label: &str, names: &[&str]) -> bool {
 /// The tabs over the chat list that sort the chats by kind, as the window tells them: of
 /// each what it shows (`None`: every chat) and what to press. Empty where LINE shows none.
 pub fn tabs(root: &Node) -> Vec<(Option<ChatKind>, usize)> {
-    let Some(bar) = root.walk().into_iter().find(|n| n.native_role == "TabBar") else {
-        return Vec::new();
+    let all = root.walk();
+    let within: Vec<&Node> = match all.iter().find(|n| n.native_role == "TabBar") {
+        Some(bar) => bar.walk(),
+        // LINE for Mac tells of no bar: the tabs stand in one row with the one for every
+        // chat. (A button at the window's left edge is called like one of them.)
+        None => {
+            let Some(every) = all
+                .iter()
+                .find(|n| n.native_role == "AXRadioButton" && is(&n.label, ALL))
+            else {
+                return Vec::new();
+            };
+            let row = every.frame.y;
+            all.iter()
+                .copied()
+                .filter(|n| n.native_role == "AXRadioButton" && (n.frame.y - row).abs() < 2.0)
+                .collect()
+        }
     };
-    bar.walk()
+    within
         .into_iter()
         .filter(|n| n.role == Role::Button)
         .filter_map(|n| {
@@ -1130,5 +1159,64 @@ mod tests {
         let (colour, share) = ground_of_chat(&chat, 1.0);
         assert!(near(colour, [0x25, 0x29, 0x33], 4));
         assert!(share > 0.9);
+    }
+
+    /// LINE for Mac as it tells itself with a chat open, the texts of the chats left out:
+    /// the places are those of a window 1029 wide and 852 high at (168, 41).
+    fn window_on_a_mac() -> Node {
+        let tab = |label: &str, frame| node(Role::Button, "AXRadioButton", label, frame, vec![]);
+        let button = |label: &str, frame| node(Role::Button, "AXButton", label, frame, vec![]);
+        numbered(node(
+            Role::Window,
+            "AXWindow",
+            "LINE",
+            [168.0, 41.0, 1029.0, 852.0],
+            vec![
+                tab("全部", [242.0, 60.0, 28.0, 31.0]),
+                tab("好友", [288.0, 60.0, 28.0, 31.0]),
+                tab("群組", [334.0, 60.0, 28.0, 31.0]),
+                tab("社群", [380.0, 60.0, 28.0, 31.0]),
+                tab("官方帳號", [432.0, 60.0, 54.0, 31.0]),
+                // At the left edge of the window, for the list of friends.
+                tab("好友", [183.0, 77.0, 32.0, 32.0]),
+                button("in the header", [1109.0, 113.0, 24.0, 24.0]),
+                button("in the header", [1139.0, 113.0, 24.0, 24.0]),
+                button("the menu", [1168.0, 113.0, 16.0, 24.0]),
+                // Of the announcement under the header.
+                button("", [1161.0, 167.0, 16.0, 24.0]),
+            ],
+        ))
+    }
+
+    #[test]
+    fn the_tabs_of_line_for_mac_are_the_ones_in_a_row_with_every_chat() {
+        let window = window_on_a_mac();
+        let handles: Vec<_> = tabs(&window);
+        let row: Vec<usize> = window.children[..5].iter().map(|n| n.handle).collect();
+        assert_eq!(
+            handles,
+            vec![
+                (None, row[0]),
+                (Some(ChatKind::Friend), row[1]),
+                (Some(ChatKind::Group), row[2]),
+                (Some(ChatKind::Community), row[3]),
+                (Some(ChatKind::Official), row[4]),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_menu_button_of_line_for_mac_is_found_over_an_announcement() {
+        let window = window_on_a_mac();
+        let messages = Frame {
+            x: 533.0,
+            y: 208.0,
+            width: 664.0,
+            height: 564.0,
+        };
+        assert_eq!(
+            menu_button(&window, messages, 1.0).map(|n| n.label.as_str()),
+            Some("the menu")
+        );
     }
 }
