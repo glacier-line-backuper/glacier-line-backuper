@@ -1,8 +1,10 @@
 //! Whole runs over a made-up app: a list of chats, each a list of rows that grows, jumps and
 //! fetches as LINE's does, read from the outside as a run reads LINE.
 
+use super::chats::key_of;
 use super::*;
 use crate::control::Control;
+use chrono::NaiveTime;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -23,6 +25,8 @@ type Said = (NaiveDate, Option<String>, Option<String>, String);
 
 struct MadeUpChat {
     title: String,
+    /// What its row in the list of chats says after the title.
+    last: String,
     rows: Vec<(String, f64)>,
     said: Vec<Said>,
 }
@@ -127,6 +131,7 @@ fn made_up_chat(title: &str, messages: usize, dice: &mut Dice) -> MadeUpChat {
     }
     MadeUpChat {
         title: title.to_string(),
+        last: "最後一則, 下午 9:41".to_string(),
         rows,
         said,
     }
@@ -212,7 +217,7 @@ impl Screen for App {
                         height: 40.0,
                         ..list
                     };
-                    let label = format!("{}, 最後一則, 下午 9:41", chat.title);
+                    let label = format!("{}, {}", chat.title, chat.last);
                     let button = node(Role::Button, &label, place, at + 1, vec![]);
                     node(Role::Row, "", place, 0, vec![button])
                 })
@@ -687,6 +692,9 @@ fn a_line_that_is_full_and_not_started_again_ends_the_run_with_what_was_read() {
         })
         .unwrap();
     assert!(reader.line_is_full());
+    // What was not come to is told.
+    assert_eq!((reader.why_over(), reader.not_reached()), (Over::Full, 2));
+    assert!(!reader.whole_list());
     assert_eq!(chats.len(), 1);
     assert!(matches!(&chats[0], Chat::Read(t) if t.ended == Ended::Memory && !t.reached_start));
 }
@@ -738,4 +746,147 @@ fn chats_kept_from_pictures_alone_are_refused_one_by_one() {
     assert_eq!(read.unwrap(), 0);
     assert_eq!(chats.len(), 3);
     assert!(chats.iter().all(|c| matches!(c, Chat::Failed { .. })));
+}
+
+/// Chats without members: one title, each with what its row says.
+fn same_title(rows: &[&str]) -> Vec<MadeUpChat> {
+    let mut dice = Dice(41);
+    rows.iter()
+        .map(|last| {
+            let mut chat = made_up_chat("無成員", 20, &mut dice);
+            chat.last = (*last).to_string();
+            chat
+        })
+        .collect()
+}
+
+#[test]
+fn chats_that_look_alike_are_each_read() {
+    let folder = tempfile::tempdir().unwrap();
+    let options = || ChatsOptions {
+        known: Some(folder.path().join("known.json")),
+        ..by_the_tree()
+    };
+    let alike = "好, 2026/12/20";
+    let mut app = App::new(
+        same_title(&[alike, alike, "哈, 2026/12/2"]),
+        Manners::default(),
+        9,
+    );
+    assert_eq!(run(&mut app, options()).1.unwrap(), 3);
+    assert_eq!(app.opened, [0, 1, 2]);
+
+    // The two alone are known again; a third one that looks like them is not passed over.
+    std::fs::remove_file(folder.path().join("known.json")).unwrap();
+    let mut app = App::new(same_title(&[alike, alike]), Manners::default(), 9);
+    run(&mut app, options()).1.unwrap();
+    run(&mut app, options()).1.unwrap();
+    assert_eq!(app.opened, [0, 1]);
+    let mut app = App::new(same_title(&[alike, alike, alike]), Manners::default(), 9);
+    run(&mut app, options()).1.unwrap();
+    assert_eq!(app.opened, [0, 1, 2]);
+
+    // Of two that look alike the first failed: none of them is taken for read.
+    std::fs::remove_file(folder.path().join("known.json")).unwrap();
+    let mut app = App::new(same_title(&[alike, alike]), Manners::default(), 9);
+    app.broken = Some(0);
+    assert_eq!(run(&mut app, options()).1.unwrap(), 1);
+    app.broken = None;
+    assert_eq!(run(&mut app, options()).1.unwrap(), 2);
+}
+
+#[test]
+fn chats_asked_for_by_a_title_are_all_that_have_it() {
+    let mut app = App::new(
+        same_title(&["好, 2026/12/20", "哈, 2026/12/2"]),
+        Manners::default(),
+        9,
+    );
+    let options = ChatsOptions {
+        only: vec!["無成員".to_string(), "沒有這個".to_string()],
+        ..by_the_tree()
+    };
+    let mut reader = Chats::new(&mut app, "line-test", options, Arc::default());
+    assert_eq!(reader.read_all(|_| Ok(())).unwrap(), 2);
+    // One title no chat has.
+    assert_eq!((reader.not_reached(), reader.whole_list()), (1, true));
+}
+
+#[test]
+fn what_a_run_did_not_read_is_counted() {
+    let told = |rows: &[&str], options: ChatsOptions, broken| {
+        let mut app = App::new(same_title(rows), Manners::default(), 9);
+        app.broken = broken;
+        let mut reader = Chats::new(&mut app, "line-test", options, Arc::default());
+        let read = reader.read_all(|_| Ok(())).unwrap();
+        (
+            read,
+            reader.left_out(),
+            reader.left_unread(),
+            reader.not_reached(),
+            reader.why_over(),
+        )
+    };
+    let unread = || ChatsOptions {
+        skip_unread: true,
+        ..by_the_tree()
+    };
+    let rows = [
+        "3, 好, 2026/12/20",
+        "3, 好, 2026/12/20",
+        "哈, 2026/12/2",
+        "嗯, 2026/12/1",
+    ];
+    assert_eq!(told(&rows, unread(), Some(2)), (1, 1, 2, 0, Over::Done));
+    let one = ChatsOptions {
+        max_chats: Some(1),
+        ..unread()
+    };
+    assert_eq!(told(&rows, one, None), (1, 0, 2, 1, Over::Enough));
+}
+
+#[test]
+fn a_chat_that_is_written_in_again_during_the_run_is_not_read_without_end() {
+    let mut app = App::new(three_chats(), Manners::default(), 9);
+    let mut reader = Chats::new(&mut app, "line-test", by_the_tree(), Arc::default());
+    let row = |label: &str| ChatRow::of_label(1, label);
+    let before = row("一, 好, 下午 1:00");
+    assert_eq!(reader.left(std::slice::from_ref(&before)).len(), 1);
+    reader.opened.insert(key_of(&before), 1);
+    reader.begun = NaiveTime::from_hms_opt(13, 30, 0).unwrap();
+    assert!(reader.left(&[row("一, 又一則, 下午 1:31")]).is_empty());
+    assert_eq!(reader.not_told_apart(), 0);
+    // Another chat of the name, last written in before the run, is one to read.
+    let two = [row("一, 又一則, 下午 1:31"), row("一, 嗯, 2026/12/20")];
+    assert_eq!(reader.left(&two).len(), 1);
+    // Where two have the name, the row that was written in may be either, and that is told.
+    assert_eq!(reader.not_told_apart(), 1);
+}
+
+#[test]
+fn a_computer_is_not_said_to_have_the_beginning_of_a_chat() {
+    let folder = tempfile::tempdir().unwrap();
+    let options = || ChatsOptions {
+        known: Some(folder.path().join("known.json")),
+        ..by_the_tree()
+    };
+    let mut app = App::new(three_chats(), Manners::default(), 9);
+    let mut read = Vec::new();
+    for _ in 0..2 {
+        Chats::new(&mut app, "line-windows", options(), Arc::default())
+            .read_all(|chat| {
+                read.push(chat);
+                Ok(())
+            })
+            .unwrap();
+    }
+    // They are read once: LINE there has no more of them.
+    assert_eq!(read.len(), 3);
+    for chat in &read {
+        let Chat::Read(chat) = chat else {
+            panic!("{chat:?}")
+        };
+        assert!(chat.ended == Ended::ThisComputer && !chat.reached_start);
+        assert_eq!(chat.read_back_to, Some(chat.lines[0].date));
+    }
 }

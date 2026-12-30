@@ -9,8 +9,9 @@ use crate::keep::Keeper;
 use crate::known::Known;
 use crate::ui::{Frame, Node, Role, Screen};
 use anyhow::{Context, Result};
-use chrono::NaiveDate;
+use chrono::{NaiveDate, NaiveTime, Timelike};
 use regex::Regex;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use std::thread::sleep;
@@ -155,6 +156,37 @@ fn chat_row(row: &Node, today: NaiveDate) -> Option<ChatRow> {
     })
 }
 
+/// What a row says, but for the counts in it: chats that differ in it are not the same, or
+/// something was written meanwhile. The title comes first.
+pub(super) fn key_of(row: &ChatRow) -> String {
+    let counts = |field: &&String| {
+        !field.is_empty()
+            && field
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == ',' || c == '+')
+    };
+    let said = row.fields().iter().skip(1).filter(|field| !counts(field));
+    std::iter::once(row.title_hint())
+        .chain(said.map(String::as_str))
+        .collect::<Vec<_>>()
+        .join("\u{1f}")
+}
+
+/// What ended a run through the chats.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Over {
+    /// There was nothing left to read.
+    #[default]
+    Done,
+    /// As many chats were read as were asked for (`--max-chats`).
+    Enough,
+    /// The user.
+    Stopped,
+    /// LINE's memory was nearly used up.
+    Full,
+}
+
 /// One chat, read.
 #[derive(Debug)]
 pub enum Chat {
@@ -237,7 +269,7 @@ fn ends_well(chat: &Chat) -> bool {
     match chat {
         Chat::Saved { .. } => true,
         Chat::Read(transcript) => match transcript.ended {
-            Ended::Beginning | Ended::Since => true,
+            Ended::Beginning | Ended::ThisComputer | Ended::Since => true,
             Ended::Stopped | Ended::Left | Ended::Failed => false,
             // Not even one day was read as a whole.
             _ => transcript.read_back_to.is_some(),
@@ -414,7 +446,26 @@ pub struct Chats<'a> {
     /// LINE's memory is nearly used up: no further chat is opened.
     line_is_full: bool,
     /// The chats that were left alone because they may have unread messages.
-    unread: std::collections::BTreeSet<String>,
+    unread: BTreeMap<String, usize>,
+    /// How often a row that says the same was opened in this run, and how many of those chats,
+    /// from the first on, were read: chats without members have one name, and may show the
+    /// same last message.
+    pub(super) opened: BTreeMap<String, usize>,
+    noted: BTreeMap<String, usize>,
+    /// Which of the chats that look alike is being read, counted from 0 down the list.
+    twin: usize,
+    /// The titles that several chats have.
+    shared: BTreeSet<String>,
+    /// Rows of a chat's title that say something was written since the run began: that chat
+    /// again, or another of the name, which nothing tells.
+    not_told_apart: BTreeSet<String>,
+    /// When the run began, by the clock of the device.
+    pub(super) begun: NaiveTime,
+    /// How many chats that were to be read were in view when the run ended.
+    not_reached: usize,
+    /// Whether the list of chats was gone through to its end.
+    whole_list: bool,
+    why_over: Over,
     /// LINE was started again and has read no chat since.
     fresh: bool,
     /// LINE was started again and the chat being read is no longer open.
@@ -457,6 +508,15 @@ impl<'a> Chats<'a> {
             pictures: None,
             line_is_full: false,
             unread: Default::default(),
+            opened: Default::default(),
+            noted: Default::default(),
+            twin: 0,
+            shared: Default::default(),
+            not_told_apart: Default::default(),
+            begun: NaiveTime::MIN,
+            not_reached: 0,
+            whole_list: false,
+            why_over: Over::default(),
             fresh: false,
             anew: false,
         }
@@ -476,7 +536,29 @@ impl<'a> Chats<'a> {
 
     /// How many chats were left alone because they may have unread messages.
     pub fn left_unread(&self) -> usize {
-        self.unread.len()
+        self.unread.values().sum()
+    }
+
+    /// How many chats that were to be read were not: those in view when the run was ended, and
+    /// those asked for by a title that no row had. Further down the list there may be more,
+    /// where [`Self::whole_list`] is not so.
+    pub fn not_reached(&self) -> usize {
+        self.not_reached
+    }
+
+    /// Whether every chat the list has was looked at.
+    pub fn whole_list(&self) -> bool {
+        self.whole_list
+    }
+
+    /// Rows that may be a chat of their own or one that was read, and were not opened.
+    pub fn not_told_apart(&self) -> usize {
+        self.not_told_apart.len()
+    }
+
+    /// What ended the run.
+    pub fn why_over(&self) -> Over {
+        self.why_over
     }
 
     /// Whether the run ended because LINE's memory was nearly used up.
@@ -484,7 +566,56 @@ impl<'a> Chats<'a> {
         self.line_is_full
     }
 
-    fn wanted(&mut self, row: &ChatRow) -> bool {
+    /// The rows of a view that are still to be read, each with its place among those in view
+    /// that say the same: chats without members share one name, and may share the last message.
+    pub(super) fn left(&mut self, rows: &[ChatRow]) -> Vec<(ChatRow, usize)> {
+        let keys: Vec<String> = rows.iter().map(key_of).collect();
+        let mut left = Vec::new();
+        for (at, row) in rows.iter().enumerate() {
+            let twin = keys[..at].iter().filter(|key| **key == keys[at]).count();
+            let alike = keys.iter().filter(|key| **key == keys[at]).count();
+            let title = row.title_hint();
+            if rows.iter().filter(|r| r.title_hint() == title).count() > 1 {
+                self.shared.insert(title.to_string());
+            }
+            if self.opened.get(&keys[at]).is_some_and(|n| *n > twin) || !self.wanted(row, alike) {
+                continue;
+            }
+            // A chat that was read and got a message since says something else now. To read it
+            // again each time would never end where people write.
+            let read = |key: &String| key.split('\u{1f}').next() == Some(title);
+            if !self.opened.contains_key(&keys[at])
+                && self.opened.keys().any(read)
+                && self.written_since(row)
+            {
+                if self.shared.contains(title) {
+                    self.not_told_apart.insert(keys[at].clone());
+                }
+                continue;
+            }
+            left.push((row.clone(), twin));
+        }
+        left
+    }
+
+    /// Whether the latest message of a chat was written since the run began.
+    fn written_since(&self, row: &ChatRow) -> bool {
+        row.fields()
+            .last()
+            .and_then(|when| parse::parse_clock(when.trim()))
+            .is_some_and(|time| time >= self.begun)
+    }
+
+    /// Open one of the chats that are left and read it.
+    fn read_row(&mut self, row: &ChatRow, twin: usize, number: usize) -> Result<Vec<Chat>> {
+        self.twin = twin;
+        let opened = self.opened.entry(key_of(row)).or_default();
+        *opened = (*opened).max(twin + 1);
+        self.try_chat(row, number)
+    }
+
+    /// Whether a chat is to be read. `alike` rows in view say what this one says.
+    fn wanted(&mut self, row: &ChatRow, alike: usize) -> bool {
         let titled = |title: &String| row.is_titled(title);
         if !self.options.only.is_empty() && !self.options.only.iter().any(titled) {
             return false;
@@ -492,7 +623,7 @@ impl<'a> Chats<'a> {
         if self.options.except.iter().any(titled) {
             return false;
         }
-        if self.known.unchanged(row, self.today) {
+        if self.known.unchanged(row, self.today, alike) {
             return false;
         }
         if let (Some(since), Some(last)) = (self.options.since, row.last_date())
@@ -501,7 +632,16 @@ impl<'a> Chats<'a> {
             return false;
         }
         if self.options.skip_unread && row.may_have_unread() {
-            self.unread.insert(row.title_hint().to_string());
+            let key = key_of(row);
+            let of_it = |known: &String| known.split('\u{1f}').next() == Some(row.title_hint());
+            // One that is written in while the run goes on is still one chat.
+            let same = !self.unread.contains_key(&key)
+                && self.unread.keys().any(of_it)
+                && self.written_since(row);
+            if !same {
+                let most = self.unread.entry(key).or_default();
+                *most = (*most).max(alike);
+            }
             return false;
         }
         true
@@ -512,6 +652,13 @@ impl<'a> Chats<'a> {
         self.screen.attach(Arc::clone(&self.control));
         self.screen.begin()?;
         self.today = self.screen.today();
+        self.begun = match self.screen.utc_offset_minutes() {
+            Some(minutes) => {
+                (chrono::Utc::now() + chrono::Duration::minutes(i64::from(minutes))).time()
+            }
+            None => chrono::Local::now().time(),
+        };
+        self.begun = self.begun.with_second(0).unwrap_or(self.begun);
         let outcome = self.read_chats(&mut sink);
         self.screen.end();
         outcome.map(|chats| chats.saturating_sub(self.left_out))
@@ -534,16 +681,12 @@ impl<'a> Chats<'a> {
                 Ok(readings)
             }
             // A chat that is not read on purpose says nothing about the ones after it.
-            Err(error) if refused(&error) => {
-                self.left_out += 1;
-                Ok(vec![Chat::Failed {
-                    title: row.title_hint().to_string(),
-                    why: format!("{error:#}"),
-                    method: None,
-                }])
-            }
+            Err(error) if refused(&error) => Ok(vec![Chat::Failed {
+                title: row.title_hint().to_string(),
+                why: format!("{error:#}"),
+                method: None,
+            }]),
             Err(error) => {
-                self.left_out += 1;
                 self.failed_in_a_row += 1;
                 if self.failed_in_a_row >= FAILED_CHATS_IN_A_ROW || self.control.stopping() {
                     return Err(error.context(format!(
@@ -565,12 +708,16 @@ impl<'a> Chats<'a> {
     /// Between two chats: stand still while a pause is wanted. `true` if the run is to end.
     fn pause_point(&mut self) -> Result<bool> {
         if self.line_is_full {
+            self.why_over = Over::Full;
             return Ok(true);
         }
         let passed = self.control.between_chats();
         if passed.waited && !passed.stop {
             // The user had LINE meanwhile: it may show anything now.
             self.screen.begin()?;
+        }
+        if passed.stop {
+            self.why_over = Over::Stopped;
         }
         Ok(passed.stop)
     }
@@ -586,12 +733,16 @@ impl<'a> Chats<'a> {
         sink: &mut dyn FnMut(Chat) -> Result<()>,
     ) -> Result<()> {
         let read = readings.iter().any(ends_well);
+        let mut none = true;
         for reading in readings {
-            sink(match reading {
+            let reading = match reading {
                 // A chat of which nothing can be told is not a chat that was read.
                 Chat::Read(nothing)
                     if nothing.lines.is_empty()
-                        && !matches!(nothing.ended, Ended::Beginning | Ended::Since) =>
+                        && !matches!(
+                            nothing.ended,
+                            Ended::Beginning | Ended::ThisComputer | Ended::Since
+                        ) =>
                 {
                     Chat::Failed {
                         title: nothing.title,
@@ -603,11 +754,18 @@ impl<'a> Chats<'a> {
                         method: Some(nothing.method),
                     }
                 }
+                Chat::Read(transcript) => Chat::Read(transcript.told_for_its_line()),
                 reading => reading,
-            })?;
+            };
+            none &= matches!(reading, Chat::Failed { .. });
+            sink(reading)?;
         }
-        if read {
-            self.known.note(row, self.today)?;
+        self.left_out += usize::from(none);
+        // Of chats that look alike none is known for read unless all before it are.
+        let noted = self.noted.entry(key_of(row)).or_default();
+        if read && *noted == self.twin {
+            *noted += 1;
+            self.known.note(row, self.today, *noted)?;
         }
         self.control.set_progress(done, total.max(done));
         Ok(())
@@ -665,36 +823,54 @@ impl<'a> Chats<'a> {
     ) -> Result<Option<usize>> {
         let titles = self.options.only.clone();
         let mut done = 0;
-        for (index, title) in titles.iter().enumerate() {
-            if self.pause_point()? {
-                break;
-            }
-            if !self.search(title)? {
-                if index == 0 {
-                    return Ok(None);
+        'titles: for (index, title) in titles.iter().enumerate() {
+            // Several chats may have the title: each is looked for anew.
+            loop {
+                if self.pause_point()? {
+                    self.not_reached += titles.len() - index;
+                    break 'titles;
                 }
-                continue;
-            }
-            let (chat_list, ..) = self.look()?;
-            let Some(list) = chat_list else { continue };
-            let rows: Vec<ChatRow> = self.chat_rows(list)?;
-            if std::env::var_os("GLB_READER_TRACE").is_some() {
-                eprintln!("search for {:?}:", crate::mask(title));
-                for row in &rows {
-                    eprintln!(
-                        "   {:?} wanted={}",
-                        crate::mask(&row.label),
-                        self.wanted(row)
-                    );
+                if !self.search(title)? {
+                    if index == 0 && done == 0 {
+                        return Ok(None);
+                    }
+                    self.not_reached += 1;
+                    break;
                 }
-            }
-            let found = rows
-                .iter()
-                .find(|row| row.is_titled(title) && self.wanted(row));
-            if let Some(row) = found.cloned() {
+                let (chat_list, ..) = self.look()?;
+                let Some(list) = chat_list else {
+                    self.not_reached += 1;
+                    break;
+                };
+                let rows: Vec<ChatRow> = self.chat_rows(list)?;
+                if std::env::var_os("GLB_READER_TRACE").is_some() {
+                    eprintln!("search for {:?}:", crate::mask(title));
+                    for row in &rows {
+                        eprintln!(
+                            "   {:?} wanted={}",
+                            crate::mask(&row.label),
+                            self.wanted(row, 1)
+                        );
+                    }
+                }
+                let named: Vec<ChatRow> = rows
+                    .into_iter()
+                    .filter(|row| row.is_titled(title))
+                    .collect();
+                if named.is_empty() {
+                    self.not_reached += 1;
+                    break;
+                }
+                let left = self.left(&named);
+                let Some((row, twin)) = left.first() else {
+                    break;
+                };
                 done += 1;
-                let readings = self.try_chat(&row, done)?;
-                self.hand_over(&row, readings, done, titles.len(), sink)?;
+                let readings = self.read_row(row, *twin, done)?;
+                self.hand_over(row, readings, done, titles.len(), sink)?;
+                if left.len() == 1 {
+                    break;
+                }
             }
         }
         self.search("")?;
@@ -712,39 +888,45 @@ impl<'a> Chats<'a> {
                 return Ok(done);
             }
         }
-        let mut done: Vec<String> = Vec::new();
+        let mut done = 0;
+        let mut named: BTreeSet<usize> = BTreeSet::new();
+        let mut in_view = 0;
         let mut unchanged = 0;
         let mut before: Vec<String> = Vec::new();
         // How many chats there are to read, where the app tells all of them at once.
         let mut total = 0;
         loop {
             if self.pause_point()? {
+                self.not_reached = in_view;
                 break;
             }
             let list = self.show_chat_list()?;
             let rows = self.chat_rows(list)?;
-            if self.screen.tells_all_rows() {
-                let left = rows
-                    .iter()
-                    .filter(|row| !done.contains(&row.label) && self.wanted(row))
-                    .count();
-                total = (done.len() + left).min(self.options.max_chats.unwrap_or(usize::MAX));
-                self.control.set_progress(done.len(), total);
+            let left = self.left(&rows);
+            for (at, title) in self.options.only.iter().enumerate() {
+                if rows.iter().any(|row| row.is_titled(title)) {
+                    named.insert(at);
+                }
             }
-            let next = rows
-                .iter()
-                .find(|row| !done.contains(&row.label) && self.wanted(row))
-                .cloned();
-            if let Some(row) = next {
-                done.push(row.label.clone());
-                let readings = self.try_chat(&row, done.len())?;
-                self.hand_over(&row, readings, done.len(), total, sink)?;
-                let all_named =
-                    !self.options.only.is_empty() && done.len() >= self.options.only.len();
-                if all_named || self.options.max_chats.is_some_and(|max| done.len() >= max) {
+            if self.screen.tells_all_rows() {
+                total = (done + left.len()).min(self.options.max_chats.unwrap_or(usize::MAX));
+                self.control.set_progress(done, total);
+            }
+            in_view = left.len().saturating_sub(1);
+            if let Some((row, twin)) = left.first() {
+                done += 1;
+                let readings = self.read_row(row, *twin, done)?;
+                self.hand_over(row, readings, done, total, sink)?;
+                if self.options.max_chats.is_some_and(|max| done >= max) {
+                    self.why_over = Over::Enough;
+                    self.not_reached = in_view;
                     break;
                 }
                 continue;
+            }
+            // Every title that was asked for has been seen, and what has it in view was read.
+            if !self.options.only.is_empty() && named.len() == self.options.only.len() {
+                break;
             }
             // The list is in the order of the latest message: below a chat that is too old
             // there are only older ones.
@@ -752,23 +934,23 @@ impl<'a> Chats<'a> {
                 (self.options.since, rows.last().and_then(ChatRow::last_date))
                 && last < since
             {
+                self.whole_list = true;
                 break;
             }
             // Nothing left among the chats in view: move the list on, until it moves no more.
             let labels: Vec<String> = rows.into_iter().map(|row| row.label).collect();
             unchanged = if labels == before { unchanged + 1 } else { 0 };
-            if unchanged >= 2 {
+            if unchanged >= 2 || !self.screen.scroll(list, -(list.height * 0.7))? {
+                self.whole_list = true;
+                self.not_reached = self.options.only.len() - named.len();
                 break;
             }
             before = labels;
-            if !self.screen.scroll(list, -(list.height * 0.7))? {
-                break;
-            }
             self.settle();
         }
         // Leave the app where it was found: at its chat list.
         let _ = self.show_chat_list();
-        Ok(done.len())
+        Ok(done)
     }
 
     fn chat_rows(&mut self, list: Frame) -> Result<Vec<ChatRow>> {
@@ -1528,10 +1710,18 @@ impl<'a> Chats<'a> {
         loop {
             let list = self.show_chat_list()?;
             let rows = self.chat_rows(list)?;
+            let key = key_of(row);
+            // Where several chats have the title, only the row that says the same is this one.
             if let Some(now) = rows
                 .iter()
-                .find(|now| now.label == row.label)
-                .or_else(|| rows.iter().find(|now| now.title_hint() == row.title_hint()))
+                .filter(|now| key_of(now) == key)
+                .nth(self.twin)
+                .or_else(|| {
+                    rows.iter().find(|now| {
+                        now.title_hint() == row.title_hint()
+                            && !self.shared.contains(row.title_hint())
+                    })
+                })
             {
                 self.screen.press(now.handle)?;
                 self.wait_for_chat(row)?;

@@ -129,6 +129,16 @@ fn rows_of(db: &Connection, chat: &str, since_ms: i64) -> Result<Vec<Stored>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Whether a chat has messages from before that time.
+fn older_than(db: &Connection, chat: &str, since_ms: i64) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM chat_history \
+                        WHERE chat_id = ?1 AND CAST(created_time AS INTEGER) < ?2)",
+        (chat, since_ms),
+        |row| row.get(0),
+    )?)
+}
+
 /// What kind of file a message is, by the number LINE stores with it, and the name the sender
 /// gave it.
 fn wanted_media(row: &Stored) -> Option<Wanted<'_>> {
@@ -388,6 +398,14 @@ pub fn read(
         if lines.is_empty() {
             continue;
         }
+        let db = match &open_chats {
+            Some(db) if chat.open_chat => db,
+            _ => &main,
+        };
+        let ended = match older_than(db, &chat.id, since_ms)? {
+            true => Ended::Since,
+            false => Ended::Beginning,
+        };
         done += 1;
         sink(Chat::Read(Transcript {
             format: FORMAT,
@@ -399,9 +417,10 @@ pub fn read(
                 .then(|| people.get(&me).cloned())
                 .flatten()
                 .filter(|n| !n.is_empty()),
-            // The database is all the device holds of the chat.
-            reached_start: true,
-            ended: Ended::Beginning,
+            // The database is all the device holds of the chat, but for what was not asked for.
+            reached_start: ended == Ended::Beginning,
+            ended,
+            read_back_to: crate::line::back_to(ended, &lines),
             lines,
             ..Transcript::default()
         }))?;
@@ -539,6 +558,15 @@ mod tests {
             },
         );
         assert_eq!(recent.len(), 1);
+        // The chat has older ones, and that they are not here is said.
+        assert!(recent[0].ended == Ended::Since && !recent[0].reached_start);
+        assert_eq!(recent[0].read_back_to, Some(since));
+        let whole = read_all(folder.path(), &ChatsOptions::default());
+        assert!(
+            whole
+                .iter()
+                .all(|t| t.ended == Ended::Beginning && t.reached_start)
+        );
         let said: Vec<(&str, &str)> = recent[0]
             .lines
             .iter()

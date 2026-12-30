@@ -8,6 +8,8 @@ use super::parse::{self, Item, Sender};
 use super::{ChatRow, Window};
 use crate::ui::{Frame, Node};
 use chrono::NaiveDate;
+use regex::Regex;
+use std::sync::LazyLock;
 
 const CHAT_LIST: &str = "chat_list_recycler_view";
 const MESSAGE_LIST: &str = "chathistory_message_list";
@@ -100,7 +102,7 @@ fn kind_of(all: &[&Node]) -> Option<&'static str> {
     let has = |part: &str| all.iter().any(|n| n.id().contains(part));
     if has("sticker") {
         Some("[貼圖]")
-    } else if has("row_image") || has("image_balloon") {
+    } else if has("row_image") || has("image_balloon") || has("grid_image") {
         Some("[照片]")
     } else if has("video") && !has("link_preview") {
         Some("[影片]")
@@ -194,9 +196,24 @@ fn words_of(all: &[&Node]) -> String {
         .join("\n")
 }
 
+/// The words of a message. One of nothing but LINE's own small pictures has none on screen: the
+/// pictures are shown large, and each tells all of their names, written as LINE's export writes
+/// them: `(smile)(heart)`.
+fn said_in(all: &[&Node]) -> Option<String> {
+    static RE_NAMES: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"((?:\((?:[^()]|\([^()]*\))+\))+)[.。]?\s*$").unwrap());
+    if let Some(text) = value_of(all, "chat_ui_message_text") {
+        return Some(text.to_string());
+    }
+    let picture = all.iter().find(|n| n.id().contains("sticon_image"))?;
+    RE_NAMES
+        .captures(&picture.label)
+        .map(|names| names[1].to_string())
+}
+
 /// What the message of a row says.
 fn text_of(all: &[&Node]) -> String {
-    let said = value_of(all, "chat_ui_message_text").map(str::to_string);
+    let said = said_in(all);
     match (said, kind_of(all)) {
         (Some(text), _) => text,
         (None, Some(kind)) => match words_of(all) {
@@ -228,7 +245,7 @@ fn message(node: &Node) -> Option<(Item, Option<Piece>)> {
     });
     let piece = of_a_message.then(|| Piece {
         sender: sender.clone(),
-        said: value_of(&all, "chat_ui_message_text").map(str::to_string),
+        said: said_in(&all),
         text: text_of(&all),
         time,
     });
@@ -316,6 +333,58 @@ mod tests {
         format!(
             r#"<node text="{text}" resource-id="jp.naver.line.android:id/{id}" class="android.widget.{class}" content-desc="" bounds="{bounds}">{inner}</node>"#
         )
+    }
+
+    /// A message of small pictures alone says their names, one of several photos that it is photos.
+    #[test]
+    fn small_pictures_have_names_and_a_grid_is_photos() {
+        let text = |inner: &str| {
+            let parts = node(
+                "chat_ui_row_message_layout",
+                "FrameLayout",
+                "",
+                "[114,400][600,560]",
+                inner,
+            ) + &node(
+                "chat_ui_row_timestamp",
+                "TextView",
+                "9:41\u{202f}PM",
+                "[620,520][720,560]",
+                "",
+            );
+            let xml = format!("<hierarchy>{}</hierarchy>", message_row(400, &parts));
+            let root = parse_dump(&xml, &mut Vec::new());
+            let today = NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
+            match &entries(&root, today)[0].item {
+                Item::Message { text, .. } => text.clone(),
+                other => format!("{other:?}"),
+            }
+        };
+        let picture = |says: &str| {
+            node(
+                "chat_ui_row_first_sticon_image",
+                "ImageView",
+                "",
+                "[114,400][270,560]",
+                "",
+            )
+            .replace(r#"content-desc="""#, &format!(r#"content-desc="{says}""#))
+        };
+        assert_eq!(
+            text(&picture("(smile)(heart (red))")),
+            "(smile)(heart (red))"
+        );
+        let reply = "回覆Bob的訊息。Bob的原始訊息：(no)。回覆訊息：(smile)(heart)。";
+        assert_eq!(text(&picture(reply)), "(smile)(heart)");
+        assert_eq!(text(&picture("something else")), parse::MEDIA_PLACEHOLDER);
+        let grid = node(
+            "chathistory_row_msg_grid_image_root",
+            "FrameLayout",
+            "",
+            "[114,400][600,560]",
+            "",
+        );
+        assert_eq!(text(&grid), "[照片]");
     }
 
     fn message_row(top: u32, parts: &str) -> String {

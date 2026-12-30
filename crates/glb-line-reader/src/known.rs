@@ -21,6 +21,13 @@ pub struct Mark {
     when: String,
     /// The day that means, where it can be told.
     day: Option<NaiveDate>,
+    /// How many chats whose rows say all this were read: some have the same title.
+    #[serde(default = "one")]
+    times: usize,
+}
+
+fn one() -> usize {
+    1
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -83,6 +90,7 @@ pub fn mark_of(row: &ChatRow, today: NaiveDate) -> Option<(String, Mark)> {
             content: number_of(&said.join("\u{1f}")),
             when,
             day,
+            times: 1,
         },
     ))
 }
@@ -125,22 +133,27 @@ impl Known {
         }
     }
 
-    /// Whether the chat of this row was read when its row said what it says now.
-    pub fn unchanged(&self, row: &ChatRow, today: NaiveDate) -> bool {
+    /// Whether the chat of this row was read when its row said what it says now. Where more
+    /// rows say the same (`alike`) than were read then, nothing tells which of them is new.
+    pub fn unchanged(&self, row: &ChatRow, today: NaiveDate, alike: usize) -> bool {
         self.path.is_some()
             && mark_of(row, today).is_some_and(|(key, now)| {
-                self.chats.get(&key).is_some_and(|m| m.same_as(&now, today))
+                self.chats
+                    .get(&key)
+                    .is_some_and(|m| m.same_as(&now, today) && m.times >= alike)
             })
     }
 
-    /// Note that the chat of this row is read as far as the row tells, and keep that.
-    pub fn note(&mut self, row: &ChatRow, today: NaiveDate) -> Result<()> {
+    /// Note that the chat of this row, and so many `times` chats in all that look like it, are
+    /// read as far as the row tells, and keep that.
+    pub fn note(&mut self, row: &ChatRow, today: NaiveDate, times: usize) -> Result<()> {
         let Some(path) = self.path.clone() else {
             return Ok(());
         };
-        let Some((key, mark)) = mark_of(row, today) else {
+        let Some((key, mut mark)) = mark_of(row, today) else {
             return Ok(());
         };
+        mark.times = times;
         self.chats.insert(key, mark);
         let stored = Stored {
             version: 1,
@@ -169,24 +182,26 @@ mod tests {
         let path = folder.path().join("known.json");
         let mut known = Known::load(Some(path.clone()), "");
         let row = ChatRow::of_label(0, "讀書會, 12, 明天見, 下午 9:41");
-        assert!(!known.unchanged(&row, day(27)));
-        known.note(&row, day(27)).unwrap();
+        assert!(!known.unchanged(&row, day(27), 1));
+        known.note(&row, day(27), 1).unwrap();
 
         let known = Known::load(Some(path.clone()), "");
-        assert!(known.unchanged(&row, day(27)));
+        assert!(known.unchanged(&row, day(27), 1));
         // Unread and member counts are not messages.
         let counted = ChatRow::of_label(0, "讀書會, 13, 2, 明天見, 下午 9:41");
-        assert!(known.unchanged(&counted, day(27)));
+        assert!(known.unchanged(&counted, day(27), 1));
         // The same words at another time are another message.
         let again = ChatRow::of_label(0, "讀書會, 12, 明天見, 下午 9:55");
-        assert!(!known.unchanged(&again, day(27)));
+        assert!(!known.unchanged(&again, day(27), 1));
         let other = ChatRow::of_label(0, "讀書會, 12, 好, 下午 9:41");
-        assert!(!known.unchanged(&other, day(27)));
+        assert!(!known.unchanged(&other, day(27), 1));
         // The day after, the row says "yesterday" for the same message.
         let later = ChatRow::of_label(0, "讀書會, 12, 明天見, 昨天");
-        assert!(known.unchanged(&later, day(28)));
+        assert!(known.unchanged(&later, day(28), 1));
         // ... but a time means a new message of that day.
-        assert!(!known.unchanged(&row, day(28)));
+        assert!(!known.unchanged(&row, day(28), 1));
+        // Two chats that look alike: one of them was not read yet.
+        assert!(!known.unchanged(&row, day(27), 2));
         // Neither titles nor messages are in the file.
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("讀書會") && !text.contains("明天見"));
@@ -196,8 +211,8 @@ mod tests {
     fn without_a_file_every_chat_is_read() {
         let mut known = Known::load(None, "");
         let row = ChatRow::of_label(0, "A, hello, 2026/12/20");
-        known.note(&row, day(27)).unwrap();
-        assert!(!known.unchanged(&row, day(27)));
+        known.note(&row, day(27), 1).unwrap();
+        assert!(!known.unchanged(&row, day(27), 1));
         // A row that does not show its latest message is never taken as read.
         assert!(mark_of(&ChatRow::of_label(0, "A"), day(27)).is_none());
     }
