@@ -688,7 +688,7 @@ fn calendar_days(root: &Node, today: chrono::NaiveDate) -> Vec<(chrono::NaiveDat
 /// one for calls: only what is called this is pressed.
 const SEARCH_LABELS: [&str; 6] = ["搜尋", "搜索", "Search", "検索", "ค้นหา", "검색"];
 
-pub(crate) const LINE_PACKAGE: &str = "jp.naver.line.android";
+const LINE_PACKAGE: &str = "jp.naver.line.android";
 
 /// Where LINE writes the text file of a chat before it offers to share it.
 const EXPORTS: &str = "/data/data/jp.naver.line.android/cache/external_share/chat_export";

@@ -307,7 +307,13 @@ fn main() -> Result<()> {
     match cli.command {
         Command::Probe { unmasked } => probe(unmasked),
         Command::LineVersion => {
-            let version = DEVICE.get().and_then(glb_line_reader::version::of);
+            use glb_line_reader::ui::Screen as _;
+            let version = match DEVICE.get() {
+                Some(glb_line_reader::Device::Android(serial)) => {
+                    glb_line_reader::android::AndroidLine::connect(serial.clone())?.line_version()
+                }
+                _ => connect_desktop()?.0.line_version(),
+            };
             report("version", serde_json::json!({ "version": version }));
             Ok(())
         }
