@@ -2995,7 +2995,7 @@ const PICTURED: &str = "The background of this chat is not of one colour (it has
     runs from one colour into another), and reading from pictures needs a background of one \
     colour. Set a plain colour as the background of this chat in LINE (the chat's own \
     settings; that changes it on this device only, for nobody else), or read this chat with \
-    --source tree";
+    --method screen";
 
 /// Why a chat is not read from pictures: its background is not of one colour. Every such
 /// refusal is this error, so that whoever reads many chats can tell it from a failure and

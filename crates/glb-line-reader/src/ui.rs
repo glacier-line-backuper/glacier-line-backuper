@@ -140,6 +140,13 @@ pub trait Screen {
         Ok(false)
     }
 
+    /// Go to a day of the open chat, by what the app itself offers and without typing: the
+    /// list then stands with the divider of that day in view. `Ok(false)` where the app does
+    /// not offer that, or the day was not found.
+    fn go_to_day(&mut self, _day: chrono::NaiveDate) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Whether the app is still where it can be read (in front, on a computer where a
     /// covered window stops filling its lists). Where it is not, it is put back there and the
     /// answer is `false`: what was just seen says nothing about the chat.

@@ -215,6 +215,33 @@ fn final_name(at: usize) -> String {
     format!("{:04}.png", at + 1)
 }
 
+/// The pictures of a further part of a chat go to those of the first: `transcript`, the further
+/// part, then names them by what they are called there.
+pub fn move_together(
+    out: &Path,
+    first: &str,
+    part: usize,
+    transcript: &mut Transcript,
+) -> Result<()> {
+    let Some(folder) = transcript.screens.take() else {
+        return Ok(());
+    };
+    let from = out.join(&folder);
+    let called = |name: &str| format!("part{part}-{name}");
+    for entry in std::fs::read_dir(&from)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        std::fs::rename(from.join(&name), out.join(first).join(called(&name)))?;
+    }
+    std::fs::remove_dir(&from)?;
+    for line in &mut transcript.lines {
+        for name in &mut line.screens {
+            *name = called(name);
+        }
+    }
+    transcript.screens = Some(first.to_string());
+    Ok(())
+}
+
 /// The folder of the pictures of a chat, beside its transcript.
 fn folder_name(chat: &str) -> String {
     format!("{chat}-screens")
