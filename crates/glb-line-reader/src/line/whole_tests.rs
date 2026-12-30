@@ -1062,7 +1062,8 @@ fn a_row_cut_off_by_the_edge_of_the_list_is_no_other_chat() {
         row
     };
     let whole = row("一", &["一", "好", "2026/12/20"]);
-    let cut = row("一", &[]);
+    let mut cut = whole.clone();
+    cut.cut = true;
     // Whether it has unread messages may be what is cut off: it is not opened, whoever asks.
     assert!(reader.open(&cut).is_err());
     let mut unread = whole.clone();
@@ -1071,11 +1072,28 @@ fn a_row_cut_off_by_the_edge_of_the_list_is_no_other_chat() {
     assert!(reader.open(&unread).is_err());
     reader.options.skip_unread = false;
     assert!(reader.left(std::slice::from_ref(&cut)).is_empty());
-    assert_eq!(reader.nothing_shown(), 1);
+    assert_eq!(reader.not_reached(), 1);
     assert_eq!(reader.left(std::slice::from_ref(&whole)).len(), 1);
-    reader.opened.insert(key_of(&whole), 1);
-    assert!(reader.left(&[whole.clone(), cut]).is_empty());
+    assert_eq!(reader.not_reached(), 0);
+    // A row without a last message is a chat like any other, and the same chat with one.
+    let bare = row("一", &[]);
+    reader.options.skip_unread = true;
+    assert!(reader.left(std::slice::from_ref(&bare)).is_empty() && reader.open(&bare).is_err());
+    assert_eq!(reader.nothing_shown(), 1);
+    // It is read as soon as its row tells more.
+    assert_eq!(reader.left(std::slice::from_ref(&whole)).len(), 1);
     assert_eq!(reader.nothing_shown(), 0);
+    reader.options.skip_unread = false;
+    for (first, then) in [(&whole, &bare), (&bare, &whole)] {
+        reader.opened.clear();
+        assert_eq!(reader.left(std::slice::from_ref(first)).len(), 1);
+        reader.opened.insert(key_of(first), 1);
+        assert!(reader.left(std::slice::from_ref(then)).is_empty());
+        // Two rows with the title are two chats.
+        assert_eq!(reader.left(&[whole.clone(), bare.clone()]).len(), 1);
+    }
+    reader.opened.clear();
+    reader.opened.insert(key_of(&whole), 1);
     // Another chat with the title is one to read.
     let other = row("一", &["一", "嗯", "2026/12/2"]);
     assert_eq!(reader.left(&[whole, other]).len(), 1);

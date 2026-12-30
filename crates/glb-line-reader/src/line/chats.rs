@@ -43,6 +43,8 @@ pub struct ChatRow {
     /// Whether the row shows unread messages, where the app tells.
     pub(crate) unread: Option<bool>,
     pub(crate) last: Option<NaiveDate>,
+    /// The edge of the list lies over a part of the row.
+    pub(crate) cut: bool,
 }
 
 impl ChatRow {
@@ -60,6 +62,7 @@ impl ChatRow {
             label: label.to_string(),
             title: None,
             unread: None,
+            cut: false,
         }
     }
 
@@ -89,10 +92,15 @@ impl ChatRow {
         self.last
     }
 
-    /// Whether the row tells no more than its title, where the app tells the parts of a row:
-    /// the edge of the list lies over the rest, or it is not drawn yet. Whether the chat has
-    /// unread messages is not known then.
+    /// Whether the row is not seen whole, where the app tells the parts of a row: that the chat
+    /// has unread messages may be what is hidden.
     pub fn is_cut_off(&self) -> bool {
+        self.cut
+    }
+
+    /// Whether the row, seen whole, shows neither a last message nor when it was written, where
+    /// the app tells the parts of a row. That it shows no unread messages then says nothing.
+    pub fn tells_nothing(&self) -> bool {
         self.title.is_some() && self.fields.is_empty()
     }
 
@@ -173,7 +181,7 @@ pub(super) fn rows_of(rows: &[Node], list: Frame, today: NaiveDate) -> Vec<ChatR
             let at_the_edge =
                 row.frame.y <= list.y + 2.0 || row.frame.bottom() >= list.bottom() - 2.0;
             if chat.title.is_some() && at_the_edge && row.frame.height < whole - 2.0 {
-                chat.fields.clear();
+                chat.cut = true;
             }
             Some(chat)
         })
@@ -489,7 +497,9 @@ pub struct Chats<'a> {
     /// Rows of a chat's title that say something was written since the run began: that chat
     /// again, or another of the name, which nothing tells.
     not_told_apart: BTreeSet<String>,
-    /// Chats whose rows never showed a last message, and those whose rows did.
+    /// Titles of rows that were only seen cut off, and of those seen whole.
+    only_cut: BTreeSet<String>,
+    /// Titles of rows that show no last message, and were not opened for it.
     nothing_shown: BTreeSet<String>,
     seen_whole: BTreeSet<String>,
     /// When the run began, by the clock of the device.
@@ -549,6 +559,7 @@ impl<'a> Chats<'a> {
             twin: 0,
             shared: Default::default(),
             not_told_apart: Default::default(),
+            only_cut: Default::default(),
             nothing_shown: Default::default(),
             seen_whole: Default::default(),
             begun: NaiveTime::MIN,
@@ -578,10 +589,11 @@ impl<'a> Chats<'a> {
     }
 
     /// How many chats that were to be read were not: those in view when the run was ended, and
-    /// those asked for by a title that no row had. Further down the list there may be more,
+    /// those asked for by a title that no row had, and
+    /// those whose rows were never seen whole. Further down the list there may be more,
     /// where [`Self::whole_list`] is not so.
     pub fn not_reached(&self) -> usize {
-        self.not_reached
+        self.not_reached + self.only_cut.len()
     }
 
     /// Whether every chat the list has was looked at.
@@ -600,8 +612,8 @@ impl<'a> Chats<'a> {
         self.not_joined
     }
 
-    /// Chats that show no last message in the list, and so have none to read. They are not
-    /// opened.
+    /// How many titles have a row that shows no last message, so that nothing tells whether the
+    /// chat has unread ones. They are not opened where those are to be left alone.
     pub fn nothing_shown(&self) -> usize {
         self.nothing_shown.len()
     }
@@ -636,27 +648,58 @@ impl<'a> Chats<'a> {
             let twin = keys[..at].iter().filter(|key| **key == keys[at]).count();
             let alike = keys.iter().filter(|key| **key == keys[at]).count();
             let title = row.title_hint();
-            // A phone's row that the edge of the list cuts off tells its title, and neither its
-            // last message nor for sure that it has unread ones. It is seen whole further on.
+            // It is seen whole further on.
             if row.is_cut_off() {
                 if !self.seen_whole.contains(title) {
+                    self.only_cut.insert(title.to_string());
+                }
+                continue;
+            }
+            self.only_cut.remove(title);
+            self.seen_whole.insert(title.to_string());
+            if row.tells_nothing() && self.options.skip_unread {
+                let asked_for = self.options.only.is_empty()
+                    || self.options.only.iter().any(|title| row.is_titled(title));
+                let read = self
+                    .opened
+                    .keys()
+                    .any(|key| key.split('\u{1f}').next() == Some(title));
+                if asked_for && !read && !self.options.except.iter().any(|t| row.is_titled(t)) {
                     self.nothing_shown.insert(title.to_string());
                 }
                 continue;
             }
-            self.nothing_shown.remove(title);
-            self.seen_whole.insert(title.to_string());
+            if !row.tells_nothing() && !self.shared.contains(title) {
+                self.nothing_shown.remove(title);
+            }
             if rows.iter().filter(|r| r.title_hint() == title).count() > 1 {
                 self.shared.insert(title.to_string());
             }
             if self.opened.get(&keys[at]).is_some_and(|n| *n > twin) || !self.wanted(row, alike) {
                 continue;
             }
-            let read = |key: &String| key.split('\u{1f}').next() == Some(title);
+            let read = |key: &&String| key.split('\u{1f}').next() == Some(title);
+            // LINE shows some rows without the last message for a while, before or after the
+            // chat was opened: by its title alone such a row is the chat that was read, unless
+            // more rows have the title than chats were read.
+            if !self.opened.contains_key(&keys[at])
+                && (keys[at] == title || self.opened.contains_key(title))
+            {
+                let in_view = rows.iter().filter(|r| r.title_hint() == title).count();
+                let opened: usize = self
+                    .opened
+                    .iter()
+                    .filter(|(key, _)| read(key))
+                    .map(|(_, times)| times)
+                    .sum();
+                if opened >= in_view {
+                    continue;
+                }
+            }
             // A chat that was read and got a message since says something else now. To read it
             // again each time would never end where people write.
             if !self.opened.contains_key(&keys[at])
-                && self.opened.keys().any(read)
+                && self.opened.keys().any(|key| read(&key))
                 && self.written_since(row)
             {
                 if self.shared.contains(title) {
@@ -707,9 +750,10 @@ impl<'a> Chats<'a> {
             let key = key_of(row);
             let of_it = |known: &String| known.split('\u{1f}').next() == Some(row.title_hint());
             // One that is written in while the run goes on is still one chat.
+            let bare = key == row.title_hint() || self.unread.contains_key(row.title_hint());
             let same = !self.unread.contains_key(&key)
                 && self.unread.keys().any(of_it)
-                && self.written_since(row);
+                && (bare || self.written_since(row));
             if !same {
                 let most = self.unread.entry(key).or_default();
                 *most = (*most).max(alike);
@@ -1593,6 +1637,9 @@ impl<'a> Chats<'a> {
     pub(super) fn open(&mut self, row: &ChatRow) -> Result<()> {
         if row.is_cut_off() {
             anyhow::bail!("a chat whose row is not seen whole is not opened");
+        }
+        if self.options.skip_unread && row.tells_nothing() {
+            anyhow::bail!("a chat whose row does not tell of unread messages is not opened");
         }
         if self.options.skip_unread && row.may_have_unread() {
             return Err(Refused("this chat has unread messages by now".to_string()).into());

@@ -73,6 +73,7 @@ pub fn chat_row(row: &Node, today: NaiveDate) -> Option<ChatRow> {
         title: Some(title),
         unread: Some(all.iter().any(|n| n.id() == "unread_message_count")),
         last,
+        cut: false,
     })
 }
 
