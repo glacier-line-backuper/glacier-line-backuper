@@ -184,6 +184,25 @@ fn ways_to_read(config: &CollectorConfig) -> Vec<LineAppMethod> {
     ways
 }
 
+/// The recognition service of the configuration.
+fn recognizer_address(config: &CollectorConfig) -> Option<&str> {
+    config
+        .line_app_recognizer
+        .as_deref()
+        .map(str::trim)
+        .filter(|address| !address.is_empty())
+}
+
+/// What keeps the ways that were chosen from being used, in words for the user.
+fn not_set_up(config: &CollectorConfig) -> Option<&'static str> {
+    (ways_to_read(config).contains(&LineAppMethod::Picture) && recognizer_address(config).is_none())
+        .then_some(
+            "Reading chats from pictures of the screen needs a recognition service, and none is \
+             set. Enter its address in the settings of the LINE app, or choose another way of \
+             reading",
+        )
+}
+
 /// The arguments the reader is started with for this configuration.
 fn reader_arguments(
     config: &CollectorConfig,
@@ -219,12 +238,8 @@ fn reader_arguments(
         let names: Vec<&str> = ways.iter().map(|way| way.as_argument()).collect();
         arguments.extend(["--method".to_string(), names.join(",")]);
     }
-    if ways.contains(&LineAppMethod::Picture)
-        && let Some(address) = config
-            .line_app_recognizer
-            .as_deref()
-            .map(str::trim)
-            .filter(|address| !address.is_empty())
+    if (ways.contains(&LineAppMethod::Picture) || ways.contains(&LineAppMethod::Ocr))
+        && let Some(address) = recognizer_address(config)
     {
         arguments.extend(["--ocr".to_string(), address.to_string()]);
     }
@@ -327,6 +342,9 @@ async fn run_device(
     let reader = reader_path().context(
         "The reader for the LINE app (glb-line-reader) is not installed next to this program",
     )?;
+    if let Some(why) = not_set_up(config) {
+        bail!(why);
+    }
     let device = config.line_app_device;
     let version = line_version::ask(&reader, config).await;
     let before = line_version::before(state, device).await;
@@ -856,6 +874,25 @@ mod tests {
         config.line_app_device = LineAppDevice::Computer;
         config.line_app_methods = vec![LineAppMethod::Files];
         assert!(!told(&config).contains("--method"));
+    }
+
+    #[test]
+    fn a_recognition_service_is_named_for_every_way_that_reads_pictures() {
+        let mut config = CollectorConfig {
+            line_app_device: LineAppDevice::Android,
+            line_app_methods: vec![LineAppMethod::Ocr],
+            line_app_recognizer: Some("http://127.0.0.1:8097".to_string()),
+            ..CollectorConfig::default()
+        };
+        let told = |config: &CollectorConfig| {
+            reader_arguments(config, Path::new("/x"), Limits::default(), None, None).join(" ")
+        };
+        assert!(told(&config).contains("--method ocr --ocr http://127.0.0.1:8097"));
+        // Tesseract does without one, reading from pictures alone does not.
+        config.line_app_recognizer = Some("  ".to_string());
+        assert!(!told(&config).contains("--ocr") && not_set_up(&config).is_none());
+        config.line_app_methods = vec![LineAppMethod::Picture];
+        assert!(not_set_up(&config).unwrap().contains("recognition service"));
     }
 
     #[test]
