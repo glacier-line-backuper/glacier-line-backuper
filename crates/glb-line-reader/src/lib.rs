@@ -78,6 +78,19 @@ pub fn connect_desktop() -> Result<(Box<dyn ui::Screen>, &'static str)> {
     }
 }
 
+/// The version `told` is, or the last part of a path that is one (LINE for Windows is in a
+/// folder of that name).
+pub fn version_in(told: &str) -> Option<String> {
+    told.rsplit(['/', '\\'])
+        .map(str::trim)
+        .find(|part| {
+            part.contains('.')
+                && part.starts_with(|first: char| first.is_ascii_digit())
+                && part.chars().all(|c| c.is_ascii_digit() || c == '.')
+        })
+        .map(str::to_string)
+}
+
 /// Text with its letters and digits replaced, so that a screen can be shown for diagnosis
 /// without showing what the chats say. Punctuation stays: it is what the formats are told by.
 pub fn mask(text: &str) -> String {
@@ -107,4 +120,19 @@ pub fn mask(text: &str) -> String {
         out.push(masked);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_version_is_found_in_what_a_system_tells() {
+        let version = |told| super::version_in(told);
+        assert_eq!(version("26.20.0"), Some("26.20.0".to_string()));
+        assert_eq!(
+            version(r"C:\apps\LINE\bin\9.8.0.3597\LINE.exe"),
+            Some("9.8.0.3597".to_string())
+        );
+        assert_eq!(version(r"C:\apps\LINE\bin\current\LINE.exe"), None);
+        assert_eq!(version(""), None);
+    }
 }

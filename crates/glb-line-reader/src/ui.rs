@@ -325,4 +325,9 @@ pub trait Screen {
         chrono::Local::now().date_naive()
     }
     fn describe(&self) -> String;
+
+    /// Which version of the LINE app is read, where that can be told.
+    fn line_version(&self) -> Option<String> {
+        None
+    }
 }

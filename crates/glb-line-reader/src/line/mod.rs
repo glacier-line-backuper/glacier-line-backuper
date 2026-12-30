@@ -1926,6 +1926,7 @@ impl<'a> Reader<'a> {
         rows: &[(f64, f64)],
         shots: &mut Shots,
         stretch: usize,
+        leaving: Option<f64>,
         place: impl Fn(f64) -> f64,
     ) {
         let Some(keeper) = &mut self.keeper else {
@@ -1961,7 +1962,15 @@ impl<'a> Reader<'a> {
         };
         // A picture is only taken if there is something new to see; where the look was read
         // from one, it is there already.
-        if !self.screen.reads_pictures() && !wanted(shots, list.y, list.bottom()) {
+        // A picture of its own takes about as long as reading does: where the next look will
+        // still show what is new in this one, it is left to that look.
+        let from = leaving.map_or(list.y, |from| from.max(list.y));
+        let going: Vec<(f64, f64)> = whole(list.y, list.bottom())
+            .into_iter()
+            .filter(|(_, bottom)| *bottom > place(from))
+            .collect();
+        if !self.screen.reads_pictures() && !shots.wants(place(from), place(list.bottom()), &going)
+        {
             return;
         }
         let began = Instant::now();
@@ -2213,7 +2222,7 @@ impl<'a> Reader<'a> {
                 if keeps {
                     shots.laid(None, 0, firsts.0 as f64);
                     let place = |at: f64| firsts.1 as f64 + by_rows(&on_screen, at);
-                    self.keep_look(list, &on_screen, &mut shots, 0, place);
+                    self.keep_look(list, &on_screen, &mut shots, 0, None, place);
                     let (top, bottom) = (place(list.y), place(list.bottom()));
                     if let Some(last) = last_top.map(|last| last + firsts.0 as f64)
                         && last > top
@@ -2455,7 +2464,10 @@ impl<'a> Reader<'a> {
             if let Some(place) = self.screen.place() {
                 strip.stands(place);
             }
-            self.keep_strip(list, &mut strip);
+            // The list does not always go as far as it is asked to, but at times further.
+            let next = (step * 1.5).min(full_step) * 1.25;
+            let leaving = (gained > 0).then_some(list.bottom() - next);
+            self.keep_strip(list, &mut strip, leaving);
             told = Some(0.0);
             if trace {
                 eprintln!(
@@ -2470,6 +2482,7 @@ impl<'a> Reader<'a> {
             if let (Some(since), Some(day)) = (self.options.since, oldest_day_in_view)
                 && day < since
             {
+                self.keep_strip(list, &mut strip, None);
                 ended = Ended::Since;
                 break;
             }
@@ -2510,7 +2523,7 @@ impl<'a> Reader<'a> {
                 };
                 if let Ok(rows) = self.rows(list) {
                     strip.add(seen(&rows, view, top), 0.0);
-                    self.keep_strip(list, &mut strip);
+                    self.keep_strip(list, &mut strip, None);
                 }
                 break;
             }
@@ -2529,6 +2542,7 @@ impl<'a> Reader<'a> {
                     && self.screen.reads_pictures()
                     && reads_on(dated, started.elapsed(), limit);
                 if !longer {
+                    self.keep_strip(list, &mut strip, None);
                     ended = self.asked_to_end();
                     break;
                 }
@@ -2538,6 +2552,7 @@ impl<'a> Reader<'a> {
                 went_on = true;
             }
             if self.memory_scarce() {
+                self.keep_strip(list, &mut strip, None);
                 ended = Ended::Memory;
                 break;
             }
@@ -2670,8 +2685,9 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// As [`Reader::keep_look`], of the look the strip took in last.
-    fn keep_strip(&mut self, list: Frame, strip: &mut Strip) {
+    /// As [`Reader::keep_look`], of the look the strip took in last. What stands over
+    /// `leaving` will be there in the next look, too.
+    fn keep_strip(&mut self, list: Frame, strip: &mut Strip, leaving: Option<f64>) {
         if self.keeper.is_none() {
             return;
         }
@@ -2690,7 +2706,9 @@ impl<'a> Reader<'a> {
         };
         let mut shots = std::mem::take(&mut strip.shots);
         let offset = strip.offset;
-        self.keep_look(list, &rows, &mut shots, strip.stretch, |at| at + offset);
+        self.keep_look(list, &rows, &mut shots, strip.stretch, leaving, |at| {
+            at + offset
+        });
         strip.shots = shots;
     }
 
