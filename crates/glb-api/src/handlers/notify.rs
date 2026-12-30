@@ -5,6 +5,7 @@
 //! chat and never holds a word of one, nor what a failed run said: the topic may be kept by
 //! someone else's server.
 
+use super::line_version::Outcome;
 use crate::AppState;
 use crate::error::ApiError;
 use axum::Json;
@@ -29,6 +30,8 @@ pub(crate) enum Trouble {
     Failing,
     /// LINE keeps every message it has loaded in memory, and there is hardly any left.
     LineFull,
+    /// LINE was updated, and a chat that was read to try it out is not what the backup has.
+    LineChanged,
 }
 
 /// One notice.
@@ -59,6 +62,13 @@ impl Notice {
                     .into(),
                 urgent: false,
                 tag: "arrows_counterclockwise",
+            },
+            Trouble::LineChanged => Self {
+                title: "Glacier Line Backuper：LINE 更新後讀到的內容不對".into(),
+                text: "LINE 更新了版本，試讀一個聊天的結果與備份不符，因此先停止從 LINE 備份，原有的備份沒有改動。請開啟 Glacier Line Backuper 查看。"
+                    .into(),
+                urgent: true,
+                tag: "warning",
             },
             Trouble::Failing => Self {
                 title: "Glacier Line Backuper：備份連續失敗".into(),
@@ -195,6 +205,7 @@ impl Week {
             Some(Trouble::SignedOut) => "LINE 已登出，需要重新登入",
             Some(Trouble::Failing) => "備份連續失敗，需要查看",
             Some(Trouble::LineFull) => "LINE 需要重新啟動",
+            Some(Trouble::LineChanged) => "LINE 更新後讀到的內容不對，需要查看",
         };
         Notice {
             title: "Glacier Line Backuper：每週備份報告".into(),
@@ -278,8 +289,15 @@ pub(crate) async fn watch(state: AppState) {
                 changed = true;
             }
             if !status.running {
+                let changed_line = status
+                    .run
+                    .as_ref()
+                    .and_then(|run| run.version_check.as_ref())
+                    .is_some_and(|check| check.outcome == Outcome::Failed);
                 trouble = seen
                     .trouble_of(status.run.as_ref().and_then(|run| run.error.as_deref()))
+                    .filter(|_| !changed_line)
+                    .or(changed_line.then_some(Trouble::LineChanged))
                     .or_else(|| {
                         let run = status.run.as_ref()?;
                         run.line_was_full.then_some(Trouble::LineFull)

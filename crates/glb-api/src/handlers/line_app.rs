@@ -4,6 +4,7 @@
 //! over one file per chat. What it hands over goes the same way as a file the user imports, so
 //! the same messages are recognised whichever way they came.
 
+use super::line_version::{self, Outcome, VersionCheck};
 use super::transcripts::{Folders, KEPT_FOLDER, take_in};
 use crate::AppState;
 use crate::error::ApiError;
@@ -45,6 +46,9 @@ pub(crate) struct Run {
     pub chats_unread: usize,
     /// The run ended early because LINE's memory was nearly used up.
     pub line_was_full: bool,
+    /// What came of trying out a version of LINE that is new here, where there was one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_check: Option<VersionCheck>,
     pub error: Option<String>,
     /// The way of reading the reader ended up using (`files`, `export`, `screen`, `ocr`).
     pub method: Option<String>,
@@ -155,6 +159,8 @@ struct Limits {
     days: Option<u32>,
     /// Stop after so many chats: a trial run.
     max_chats: Option<usize>,
+    /// Do not try a new version of LINE out first: the user wants the backup as it is.
+    unchecked: bool,
 }
 
 /// The ways the reader is to read in on the device of this configuration, each once. Those only
@@ -186,7 +192,9 @@ fn reader_arguments(
     known: Option<&Path>,
     kept: Option<&Path>,
 ) -> Vec<String> {
-    let Limits { days, max_chats } = limits;
+    let Limits {
+        days, max_chats, ..
+    } = limits;
     let mut arguments = Vec::new();
     if config.line_app_device == LineAppDevice::Android {
         arguments.push("--android".to_string());
@@ -320,6 +328,38 @@ async fn run_device(
         "The reader for the LINE app (glb-line-reader) is not installed next to this program",
     )?;
     let device = config.line_app_device;
+    let version = line_version::ask(&reader, config).await;
+    let before = line_version::before(state, device).await;
+    if let (Some(version), Some(before)) = (&version, &before)
+        && version != before
+        && !limits.unchecked
+    {
+        let outcome = line_version::check(state, &reader, config).await?;
+        tracing::info!("LINE is now {version}, was {before}: {outcome:?}");
+        let run_check = VersionCheck {
+            version: version.clone(),
+            before: before.clone(),
+            outcome,
+        };
+        line_app
+            .lock()
+            .run
+            .get_or_insert_with(Run::default)
+            .version_check = Some(run_check);
+        match outcome {
+            Outcome::Passed => line_version::remember(state, device, version).await,
+            Outcome::Failed => bail!(
+                "LINE was updated from {before} to {version}, and what is read of a chat is not \
+                 what the backup has of it. Nothing was backed up"
+            ),
+            Outcome::NotCompared => {}
+        }
+    }
+    let (chats_then, failed_then) = line_app
+        .lock()
+        .run
+        .as_ref()
+        .map_or((0, 0), |run| (run.chats, run.chats_not_read));
     let failed_before = line_app
         .lock()
         .run
@@ -510,6 +550,17 @@ async fn run_device(
     if failed || !heard_out {
         let _ = tokio::fs::remove_file(known_path(state, device)).await;
     }
+    // Chats were read to the end of the run and all taken in: this LINE can be read.
+    let went_well = outcome.is_ok()
+        && !failed
+        && line_app
+            .lock()
+            .run
+            .as_ref()
+            .is_some_and(|run| run.chats > chats_then && run.chats_not_read == failed_then);
+    if let Some(version) = version.filter(|_| went_well) {
+        line_version::remember(state, device, &version).await;
+    }
     outcome
 }
 
@@ -603,6 +654,7 @@ pub(crate) async fn schedule(state: AppState) {
                 Limits {
                     days: days_since(last_success, now),
                     max_chats: None,
+                    unchecked: false,
                 },
             );
         }
@@ -624,6 +676,9 @@ pub(crate) struct SyncRequest {
     /// Stop after so many chats: to try the backup out.
     #[serde(default)]
     max_chats: Option<usize>,
+    /// Back up although a new version of LINE was not read well when it was tried out.
+    #[serde(default)]
+    unchecked: bool,
 }
 
 pub(crate) async fn sync(
@@ -646,6 +701,7 @@ pub(crate) async fn sync(
         Limits {
             days: req.days,
             max_chats: req.max_chats,
+            unchecked: req.unchecked,
         },
     );
     Ok(Json(state.line_app.snapshot()))
@@ -687,6 +743,7 @@ pub(crate) async fn restart(State(state): State<AppState>) -> Result<Json<Status
             Limits {
                 days: days_since(last_success, Local::now().fixed_offset()),
                 max_chats: None,
+                unchecked: false,
             },
         );
     }
@@ -723,6 +780,7 @@ mod tests {
             Limits {
                 days: Some(3),
                 max_chats: Some(7),
+                unchecked: false,
             },
             Some(Path::new("/k")),
             Some(Path::new("/m")),

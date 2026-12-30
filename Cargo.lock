@@ -1671,6 +1671,7 @@ dependencies = [
  "glb-collector-bot",
  "glb-collector-chrome",
  "glb-collector-txt",
+ "glb-dedup",
  "glb-mcp",
  "glb-model",
  "glb-store",

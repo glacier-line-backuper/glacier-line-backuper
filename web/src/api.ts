@@ -393,6 +393,12 @@ export interface LineAppRun {
   chats_unread?: number;
   /** The run ended early because LINE's memory was nearly used up. */
   line_was_full?: boolean;
+  /** What came of trying out a version of LINE that is new here. */
+  version_check?: {
+    version: string;
+    before: string;
+    outcome: 'passed' | 'failed' | 'not_compared';
+  };
   error: string | null;
   /** The way of reading that was used in the end. */
   method?: string | null;
@@ -890,10 +896,11 @@ export const api = {
     }),
   getCollectorStatus: () => apiFetch<CollectorStatus>('/api/collector/status'),
   getLineAppStatus: () => apiFetch<LineAppStatus>('/api/line-app/status'),
-  syncLineApp: () =>
+  /** `unchecked`: also with a version of LINE that was not read well when it was tried out. */
+  syncLineApp: (unchecked = false) =>
     apiFetch<LineAppStatus>('/api/line-app/sync', {
       method: 'POST',
-      body: JSON.stringify({}),
+      body: JSON.stringify({ unchecked }),
     }),
   /** Hold the run back (`pause`), let it go on (`resume`) or end it (`stop`). */
   steerLineApp: (what: 'pause' | 'resume' | 'stop') =>

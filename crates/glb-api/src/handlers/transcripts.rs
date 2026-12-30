@@ -147,6 +147,17 @@ impl Transcript {
         }
     }
 
+    /// The messages as they would be stored in this chat.
+    pub(super) fn messages(
+        &self,
+        chat_id: &str,
+        own_name: Option<&str>,
+        clock: Option<FixedOffset>,
+    ) -> Vec<MessageRecord> {
+        let read_at = Local::now().fixed_offset();
+        self.records(chat_id, own_name, clock, read_at, &HashMap::new())
+    }
+
     /// Every line as a message, in the order of the chat.
     fn records(
         &self,

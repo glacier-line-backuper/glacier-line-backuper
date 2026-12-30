@@ -20,6 +20,7 @@ mod pieces;
 pub mod plain;
 pub mod sight;
 pub mod ui;
+pub mod version;
 pub mod vlm;
 
 #[cfg(windows)]

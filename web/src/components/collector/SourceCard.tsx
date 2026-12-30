@@ -5,6 +5,7 @@ import {
   CollectorStatus,
   LineAppDevice,
   LineAppMethod,
+  LineAppRun,
   LineAppStatus,
 } from '../../api';
 import { useApp } from '../../AppContext';
@@ -76,14 +77,22 @@ export function SourceCard({
     return () => window.clearInterval(timer);
   }, [fromApp, running, refresh]);
 
-  const backUpNow = async () => {
+  const backUpNow = async (unchecked = false) => {
     setError(null);
     try {
-      setStatus(await api.syncLineApp());
+      setStatus(await api.syncLineApp(unchecked));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
   };
+
+  const versionNote = ({ version, before, outcome }: NonNullable<LineAppRun['version_check']>) =>
+    t.lineVersionChanged.replace('{before}', before).replace('{version}', version) +
+    {
+      passed: t.lineVersionPassed,
+      failed: t.lineVersionFailed,
+      not_compared: t.lineVersionNotCompared,
+    }[outcome];
 
   const steer = async (what: 'pause' | 'resume' | 'stop') => {
     setError(null);
@@ -361,6 +370,16 @@ export function SourceCard({
               </span>
             )}
           </div>
+          {run?.version_check && (
+            <p style={{ color: 'var(--text-muted)', fontSize: 13, margin: '8px 0 0' }}>
+              {versionNote(run.version_check)}{' '}
+              {run.version_check.outcome === 'failed' && !running && (
+                <button type="button" className="link-btn" onClick={() => void backUpNow(true)}>
+                  {t.lineVersionAnyway}
+                </button>
+              )}
+            </p>
+          )}
           {run?.note && (
             <p style={{ color: 'var(--text-muted)', fontSize: 13, margin: '8px 0 0' }}>
               {t.sourceReaderNote.replace('{text}', run.note)}

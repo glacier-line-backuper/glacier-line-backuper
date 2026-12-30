@@ -1003,7 +1003,9 @@ async fn a_run_of_the_reader_is_taken_in_and_one_that_broke_off_is_gone_on_with(
     let folder = app._dir.path();
     let reader = folder.join("reader.sh");
     let script = r#"#!/bin/sh
+case "$*" in *version) echo "{\"event\":\"version\",\"version\":\"$(cat HERE/line)\"}"; exit;; esac
 echo "$@" >> "HERE/asked"
+all="$*"
 while [ $# -gt 0 ]; do
   case "$1" in --out) out=$2;; --state) state=$2;; esac
   shift
@@ -1014,6 +1016,10 @@ chat() {
     "$1" "$(line '"time":"21:04","sender":"Alice","text":"see you"')" "$(line '"text":"Alice left","kind":"notice"')" > "$out/$1.json"
   printf '{"event":"chat","kind":"transcript","file":"%s.json","title":"T1","method":"%s"}\n' "$1" "$1"
 }
+case "$all" in *"--chat T3"*)
+  cp HERE/t3.json "$out/t3.json"
+  echo '{"event":"chat","kind":"transcript","file":"t3.json","title":"T3","method":"screen"}'
+  exit;; esac
 echo '{"event":"started","method":"screen+picture"}'
 if [ -f "$state" ]; then
   echo '{"event":"finished","chats":0,"left_unread":2,"line_is_full":true}'
@@ -1027,6 +1033,7 @@ echo 'Error: the device is gone' >&2
 exit 1
 "#
     .replace("HERE", &folder.to_string_lossy());
+    std::fs::write(folder.join("line"), "26.7.0").unwrap();
     std::fs::write(&reader, script).unwrap();
     std::fs::set_permissions(&reader, std::fs::Permissions::from_mode(0o700)).unwrap();
     // SAFETY: no other test of this program starts a reader or reads this name.
@@ -1038,8 +1045,8 @@ exit 1
     let saved = app.post("/api/collector/config", config).await;
     assert_eq!(saved.status(), StatusCode::OK);
 
-    let run = async || {
-        let resp = app.post("/api/line-app/sync", json!({})).await;
+    let run_with = async |request: Value| {
+        let resp = app.post("/api/line-app/sync", request).await;
         assert!(resp.status().is_success());
         for _ in 0..200 {
             let status: Value = parse(app.get("/api/line-app/status").await).await;
@@ -1050,6 +1057,7 @@ exit 1
         }
         panic!("the run does not end");
     };
+    let run = async || run_with(json!({})).await;
     let first = run().await;
     assert_eq!(first["error"], "the device is gone");
     assert_eq!(
@@ -1068,4 +1076,56 @@ exit 1
     let asked = std::fs::read_to_string(folder.join("asked")).unwrap();
     assert_eq!(asked.lines().count(), 2);
     assert!(asked.contains("--method screen,picture --ocr http://127.0.0.1:8097"));
+    assert_eq!(second["version_check"], Value::Null);
+
+    // LINE is updated. A short chat that is there already is read first and compared.
+    let said = ["到了嗎", "再五分鐘", "我在出口等", "看到你了", "好", "走吧"];
+    let mut export = "[LINE] T3的聊天記錄\n\n2026/12/20\n".to_string();
+    let mut lines = Vec::new();
+    for (at, text) in said.iter().enumerate() {
+        let sender = ["小安", "阿哲"][at % 2];
+        export += &format!("10:0{at}\t{sender}\t{text}\n");
+        lines.push(json!({ "date": "2026-12-20", "time": format!("10:0{at}"), "sender": sender, "text": text }));
+    }
+    let imported = app
+        .post("/api/import/txt", json!({ "content": export }))
+        .await;
+    assert_eq!(imported.status(), StatusCode::OK);
+    let try_out = |version: &str, lines: &[Value]| {
+        let transcript = json!({
+            "format": "glb-line-transcript/2", "source": "line-mac", "title": "T3", "lines": lines,
+        });
+        std::fs::write(folder.join("t3.json"), transcript.to_string()).unwrap();
+        std::fs::write(folder.join("line"), version).unwrap();
+        std::fs::write(folder.join("asked"), "").unwrap();
+    };
+    let runs = || {
+        let asked = std::fs::read_to_string(folder.join("asked")).unwrap();
+        asked.lines().count()
+    };
+    let versions = folder.join("line-app-versions.json");
+    std::fs::write(&versions, r#"{"computer":"26.7.0"}"#).unwrap();
+    try_out("26.8.0", &lines);
+    let updated = run().await;
+    assert_eq!(updated["version_check"]["outcome"], "passed");
+    assert_eq!(updated["error"], Value::Null);
+    assert_eq!(runs(), 2);
+
+    // The next one shows senders one row too low, and every second message not at all.
+    let mut wrong: Vec<Value> = lines.iter().step_by(2).cloned().collect();
+    wrong[1]["sender"] = json!("阿哲");
+    wrong[1]["text"] = json!("走吧");
+    try_out("26.9.0", &wrong);
+    let updated = run().await;
+    assert_eq!(updated["version_check"]["outcome"], "failed");
+    assert_eq!(updated["version_check"]["before"], "26.8.0");
+    assert!(updated["error"].as_str().unwrap().contains("26.9.0"));
+    assert_eq!((runs(), &updated["messages_added"]), (1, &json!(0)));
+    let messages: Vec<Value> = parse(app.get("/api/chats").await).await;
+    assert!(messages.iter().any(|chat| chat["message_count"] == 6));
+
+    // The user wants it anyway.
+    let anyway = run_with(json!({ "unchecked": true })).await;
+    assert_eq!(anyway["error"], Value::Null);
+    assert_eq!(anyway["version_check"], Value::Null);
 }

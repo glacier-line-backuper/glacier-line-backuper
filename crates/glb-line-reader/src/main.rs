@@ -182,6 +182,9 @@ enum Command {
         #[arg(long)]
         unmasked: bool,
     },
+    /// Say which version of LINE is there to be read
+    #[command(name = "version")]
+    LineVersion,
     /// Compare what LINE tells of its window with what can be read from a picture of it
     /// (Windows): shows only how far the two agree, nothing of what the chats say
     Compare,
@@ -303,6 +306,11 @@ fn main() -> Result<()> {
     let _ = DEVICE.set(device);
     match cli.command {
         Command::Probe { unmasked } => probe(unmasked),
+        Command::LineVersion => {
+            let version = DEVICE.get().and_then(glb_line_reader::version::of);
+            report("version", serde_json::json!({ "version": version }));
+            Ok(())
+        }
         Command::Compare => compare(),
         Command::Recognize { languages, apart } => recognize(&languages, apart),
         Command::Sync(args) => sync(args),

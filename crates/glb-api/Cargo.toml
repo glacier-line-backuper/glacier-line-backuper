@@ -14,6 +14,7 @@ glb-collector-chrome.workspace = true
 glb-collector-txt.workspace = true
 glb-mcp.workspace = true
 glb-model.workspace = true
+glb-dedup.workspace = true
 glb-store.workspace = true
 reqwest.workspace = true
 ring.workspace = true

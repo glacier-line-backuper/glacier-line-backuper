@@ -590,7 +590,7 @@ pub fn parse_dump(xml: &str, frames: &mut Vec<Frame>) -> Node {
     root
 }
 
-const LINE_PACKAGE: &str = "jp.naver.line.android";
+pub(crate) const LINE_PACKAGE: &str = "jp.naver.line.android";
 
 /// Where LINE writes the text file of a chat before it offers to share it.
 const EXPORTS: &str = "/data/data/jp.naver.line.android/cache/external_share/chat_export";
