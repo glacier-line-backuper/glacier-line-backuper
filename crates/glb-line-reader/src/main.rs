@@ -998,6 +998,10 @@ fn sync(args: SyncArgs) -> Result<()> {
             "left_out": reader.left_out(),
             "failed": reader.left_out(),
             "left_unread": reader.left_unread(),
+            "not_reached": reader.not_reached(),
+            "not_told_apart": reader.not_told_apart(),
+            "whole_list": reader.whole_list(),
+            "ended": reader.why_over(),
             "line_is_full": reader.line_is_full(),
         }),
     );
