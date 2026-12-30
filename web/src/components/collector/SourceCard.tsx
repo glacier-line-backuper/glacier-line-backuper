@@ -46,6 +46,7 @@ export function SourceCard({
   const [status, setStatus] = useState<LineAppStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [serial, setSerial] = useState(cfg.line_app_android_serial ?? '');
+  const [recognizer, setRecognizer] = useState(cfg.line_app_recognizer ?? '');
   const fromApp = sources.includes('line_app');
   const fromChrome = sources.includes('chrome_extension');
   // Sources are ticked on and off; the last one stays.
@@ -95,22 +96,60 @@ export function SourceCard({
   const paused = running && (status?.paused ?? false);
 
   // What the device cannot do is not offered.
-  const methods: LineAppMethod[] =
-    device === 'android'
-      ? ['auto', 'files', 'export', 'screen', 'ocr']
-      : ['auto', 'export', 'screen'];
   const methodNames: Record<LineAppMethod, string> = {
     auto: t.sourceMethodAuto,
     export: t.sourceMethodExport,
     screen: t.sourceMethodScreen,
+    picture: t.sourceMethodPicture,
     files: t.sourceMethodFiles,
     ocr: t.sourceMethodOcr,
   };
+  const offered: Record<LineAppDevice, LineAppMethod[]> = {
+    computer: ['export', 'screen', 'picture'],
+    android: ['files', 'export', 'screen', 'picture', 'ocr'],
+  };
+  /** The ways in use on a device; none is the choice of the best one. */
+  const chosen = (which: LineAppDevice): LineAppMethod[] => {
+    const own =
+      which === 'android' && cfg.line_app_android_methods?.length
+        ? cfg.line_app_android_methods
+        : cfg.line_app_methods?.length
+          ? cfg.line_app_methods
+          : [method];
+    return own.filter((m) => offered[which].includes(m));
+  };
+  const choose = (which: LineAppDevice, next: LineAppMethod[]) => {
+    const methods = next.length > 0 ? next : (['auto'] as LineAppMethod[]);
+    void updateConfig(
+      which === 'computer'
+        ? {
+            line_app_methods: methods,
+            // The other device keeps what it had, now that this one goes its own way.
+            line_app_android_methods: cfg.line_app_android_methods?.length
+              ? cfg.line_app_android_methods
+              : cfg.line_app_methods?.length
+                ? cfg.line_app_methods
+                : [method],
+          }
+        : { line_app_android_methods: methods }
+    );
+  };
+  const usesPictures = devices.some((which) =>
+    chosen(which).some((m) => m === 'picture' || m === 'ocr')
+  );
+  const usedMethods = (words: string) =>
+    words
+      .split('+')
+      .map((word) => methodNames[word as LineAppMethod] ?? '')
+      .map((name) => name.replace(/\s*[（(].*$/, ''))
+      .filter(Boolean)
+      .join(' + ');
   const run = status?.run ?? null;
 
   return (
     <div className="card" style={{ marginBottom: 16 }}>
       <h3 style={{ marginTop: 0, marginBottom: 4 }}>{t.sourceTitle}</h3>
+      <p style={{ fontSize: 13, color: 'var(--text-muted)', margin: 0 }}>{t.importAdvice}</p>
       <div style={row}>
         <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
           <input
@@ -144,11 +183,6 @@ export function SourceCard({
                 void updateConfig({
                   line_app_device: next === 'both' ? 'computer' : next,
                   line_app_devices: next === 'both' ? ['computer', 'android'] : [],
-                  // A way of reading the other device does not have falls back to the best.
-                  line_app_method:
-                    next === 'computer' && (method === 'files' || method === 'ocr')
-                      ? 'auto'
-                      : method,
                 });
               }}
             >
@@ -172,18 +206,87 @@ export function SourceCard({
               />
             )}
           </div>
+          {devices.map((which) => (
+            <fieldset key={which} className="method-set">
+              <legend>
+                {t.sourceMethod}
+                {both &&
+                  ` · ${which === 'android' ? t.sourceDeviceAndroid : t.sourceDeviceComputer}`}
+              </legend>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={chosen(which).length === 0}
+                  onChange={() => choose(which, [])}
+                />
+                <span>{t.sourceMethodAuto}</span>
+              </label>
+              {offered[which].map((m) => (
+                <label key={m}>
+                  <input
+                    type="checkbox"
+                    checked={chosen(which).includes(m)}
+                    onChange={() =>
+                      choose(
+                        which,
+                        chosen(which).includes(m)
+                          ? chosen(which).filter((other) => other !== m)
+                          : [...chosen(which), m]
+                      )
+                    }
+                  />
+                  <span>{methodNames[m]}</span>
+                  {(m === 'picture' || m === 'ocr') && (
+                    <span className="msg-badge">{t.experimentalBadge}</span>
+                  )}
+                </label>
+              ))}
+            </fieldset>
+          ))}
+          <p style={{ fontSize: 13, color: 'var(--text-muted)', margin: '6px 0 0' }}>
+            {t.sourceMethodsHint}
+          </p>
+          {usesPictures && (
+            <div style={row}>
+              <span>{t.recognizerLabel}</span>
+              <input
+                className="input"
+                style={{ width: 260 }}
+                placeholder="http://127.0.0.1:8000"
+                value={recognizer}
+                onChange={(e) => setRecognizer(e.target.value)}
+                onBlur={() => {
+                  const next = recognizer.trim() || null;
+                  if (next !== (cfg.line_app_recognizer ?? null)) {
+                    void updateConfig({ line_app_recognizer: next });
+                  }
+                }}
+              />
+            </div>
+          )}
           <div style={row}>
-            <span>{t.sourceMethod}</span>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={cfg.line_app_keep_screens ?? false}
+                onChange={(e) => void updateConfig({ line_app_keep_screens: e.target.checked })}
+              />
+              <span>{t.keepScreensLabel}</span>
+            </label>
+          </div>
+          <div style={row}>
+            <span>{t.chatMinutesLabel}</span>
             <select
               className="select"
-              value={methods.includes(method) ? method : 'auto'}
+              value={cfg.line_app_chat_minutes ?? ''}
               onChange={(e) =>
-                void updateConfig({ line_app_method: e.target.value as LineAppMethod })
+                void updateConfig({ line_app_chat_minutes: Number(e.target.value) || null })
               }
             >
-              {methods.map((m) => (
-                <option key={m} value={m}>
-                  {methodNames[m]}
+              <option value="">{t.chatMinutesNone}</option>
+              {[5, 10, 20, 40, 90].map((n) => (
+                <option key={n} value={n}>
+                  {t.chatMinutesOption.replace('{n}', String(n))}
                 </option>
               ))}
             </select>
@@ -242,9 +345,16 @@ export function SourceCard({
                 {run.files_added
                   ? ` ${t.sourceFilesAdded.replace('{n}', String(run.files_added))}`
                   : ''}
-                {run.method && methodNames[run.method]
-                  ? ` ${t.sourceUsedMethod.replace('{method}', methodNames[run.method].replace(/\s*[（(].*$/, ''))}`
+                {run.method && usedMethods(run.method)
+                  ? ` ${t.sourceUsedMethod.replace('{method}', usedMethods(run.method))}`
                   : ''}
+                {run.chats_not_read
+                  ? ` ${t.sourceNotRead.replace('{n}', String(run.chats_not_read))}`
+                  : ''}
+                {run.chats_unread
+                  ? ` ${t.sourceUnreadLeft.replace('{n}', String(run.chats_unread))}`
+                  : ''}
+                {run.line_was_full ? ` ${t.sourceLineFull}` : ''}
                 {run.failed_chats > 0
                   ? ` ${t.sourceFailedChats.replace('{n}', String(run.failed_chats))}`
                   : ''}

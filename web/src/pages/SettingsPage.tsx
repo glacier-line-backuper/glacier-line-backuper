@@ -4,6 +4,7 @@ import { FormEvent, useState } from 'react';
 import { api, Capabilities, EncryptionStatus, SystemStatus } from '../api';
 import { useApp } from '../AppContext';
 import { BackupDirEditor } from '../components/BackupDirEditor';
+import { ReadingsCard } from '../components/settings/ReadingsCard';
 import {
   AutostartCard,
   DiagnosticsCard,
@@ -13,6 +14,7 @@ import {
   RulePackCard,
   UpdaterCard,
 } from '../components/settings/MaintenanceCards';
+import { CollectorController } from '../hooks/useCollector';
 import { SelfNames } from '../hooks/useSelfNames';
 import { Locale } from '../i18n';
 
@@ -31,6 +33,7 @@ interface SettingsPageProps {
   onBackupDirChanged: (status: SystemStatus) => Promise<void>;
   onIndexRebuilt: () => Promise<void>;
   onOpenWizard: () => void;
+  collectorCtl: CollectorController;
 }
 
 export function SettingsPage({
@@ -46,6 +49,7 @@ export function SettingsPage({
   onBackupDirChanged,
   onIndexRebuilt,
   onOpenWizard,
+  collectorCtl,
 }: SettingsPageProps) {
   const { t, run, showInfo } = useApp();
   const [showEncForm, setShowEncForm] = useState(false);
@@ -187,6 +191,8 @@ export function SettingsPage({
           </form>
         )}
       </div>
+
+      <ReadingsCard collectorCtl={collectorCtl} />
 
       <McpCard backupDir={status?.backup_dir} />
 

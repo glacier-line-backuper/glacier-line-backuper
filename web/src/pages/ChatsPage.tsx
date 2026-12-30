@@ -1,5 +1,15 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { api, BackupGap, ChatInfo, ChatSummary, HistoryGap, MessageRecord } from '../api';
+import {
+  api,
+  BackupGap,
+  ChatInfo,
+  ChatSummary,
+  HistoryGap,
+  MessageRecord,
+  ReadingMethod,
+  ReadingRun,
+  ReadingsMode,
+} from '../api';
 import { Trash2 } from 'lucide-react';
 import { useApp } from '../AppContext';
 import { Cabinet } from '../components/Cabinet';
@@ -9,6 +19,7 @@ import { MessageList, ReplyJumpTarget } from '../components/MessageList';
 import { SelfNames } from '../hooks/useSelfNames';
 import { useStoredState } from '../hooks/useStoredState';
 import { errorMessage, formatTimestamp } from '../lib/format';
+import { endedReason, methodsOf, ReadingView } from '../lib/readings';
 
 const INITIAL_MESSAGES = 300;
 const PAGE_MESSAGES = 200;
@@ -20,6 +31,8 @@ const NEAR_BOTTOM_PX = 80;
 export interface ChatTarget {
   chatId: string;
   seq?: number;
+  /** The user went for this chat from another page: a narrow window shows it, not the list. */
+  asked?: boolean;
 }
 
 interface Conversation {
@@ -53,6 +66,7 @@ interface ChatsPageProps {
   onChatDeleted: () => Promise<void>;
   /** A message went to the trash: the chat list shows counts and previews. */
   onMessageDeleted: () => Promise<void>;
+  readingsMode: ReadingsMode;
 }
 
 export function ChatsPage({
@@ -69,16 +83,35 @@ export function ChatsPage({
   selfNames,
   onChatDeleted,
   onMessageDeleted,
+  readingsMode,
 }: ChatsPageProps) {
   const { t, run, load, openChat } = useApp();
   const [conversation, setConversation] = useState<Conversation | null>(null);
   const [localHighlightSeq, setLocalHighlightSeq] = useState<number | undefined>(undefined);
-  const [mobilePane, setMobilePane] = useState<'list' | 'chat'>('list');
+  const [mobilePane, setMobilePane] = useState<'list' | 'chat'>(target?.asked ? 'chat' : 'list');
   const [showCabinet, setShowCabinet] = useStoredState('glb.showCabinet', false, sessionStorage);
   /** The messages ticked for deletion; `null` when messages are not being picked. */
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string> | null>(null);
   const openChatId = conversation?.info.chat_id;
   useEffect(() => setSelectedIds(null), [openChatId]);
+  /** Another way to show this chat than the settings say, until another chat is opened. */
+  const [chosenView, setChosenView] = useState<ReadingView | null>(null);
+  const [runs, setRuns] = useState<ReadingRun[]>([]);
+  useEffect(() => setChosenView(null), [openChatId]);
+  useEffect(() => {
+    setRuns([]);
+    if (!openChatId) return;
+    let stale = false;
+    api
+      .getReadingRuns(openChatId)
+      .then((known) => !stale && setRuns(known.runs))
+      .catch(() => {
+        // Without it the chat shows as always; only the choice of sources is shorter.
+      });
+    return () => {
+      stale = true;
+    };
+  }, [openChatId, refreshKey]);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pendingScroll = useRef<PendingScroll | null>(null);
   const attachInputRef = useRef<HTMLInputElement | null>(null);
@@ -330,6 +363,15 @@ export function ChatsPage({
   const chatHistoryGaps = conversation
     ? historyGaps.filter((g) => g.chat_id === conversation.info.chat_id)
     : [];
+  const summary = chats.find((c) => c.chat_id === openChatId);
+  const coverage = summary?.coverage;
+  const methods = useMemo(() => {
+    const found = new Set<ReadingMethod>(runs.map((run) => run.source.method));
+    conversation?.messages.forEach((m) => methodsOf(m).forEach((method) => found.add(method)));
+    return Array.from(found);
+  }, [runs, conversation]);
+  const view = chosenView ?? readingsMode;
+  const readingGaps = useMemo(() => coverage?.gaps ?? [], [coverage]);
   const mediaCount = conversation?.messages.filter((m) => m.media).length ?? 0;
   return (
     <div className={`chats-shell mobile-show-${mobilePane}`}>
@@ -355,6 +397,10 @@ export function ChatsPage({
               selecting={selectedIds !== null}
               onToggleSelecting={() => setSelectedIds((prev) => (prev ? null : new Set()))}
               onMobileBack={() => setMobilePane('list')}
+              view={view}
+              onView={setChosenView}
+              methods={methods}
+              differing={summary?.differing_count ?? 0}
               onJumpToSeq={(seq) => {
                 setLocalHighlightSeq(seq);
                 scrollToMessage(seq, 'start');
@@ -364,6 +410,19 @@ export function ChatsPage({
               <div className="gap-strip">
                 {t.gapWarningTitle} {formatTimestamp(latestGap.detected_at)} →{' '}
                 {latestGap.resumed_at ? formatTimestamp(latestGap.resumed_at) : t.gapOngoing}
+              </div>
+            )}
+            {coverage && (!coverage.whole || coverage.gaps_elsewhere > 0) && (
+              <div className="gap-strip">
+                {!coverage.whole &&
+                  t.coverageBackTo
+                    .replace('{date}', coverage.read_back_to?.slice(0, 10) ?? '—')
+                    .replace('{why}', endedReason(coverage.ended, t))}
+                {coverage.gaps_elsewhere > 0 &&
+                  ` ${t.coverageGapsElsewhere.replace('{n}', String(coverage.gaps_elsewhere))}`}{' '}
+                <button type="button" className="link-btn" onClick={onOpenImport}>
+                  {t.coverageAdvice}
+                </button>
               </div>
             )}
             {chatHistoryGaps.map((g) => (
@@ -466,6 +525,8 @@ export function ChatsPage({
                   onJumpToReply={handleJumpToReply}
                   selectedIds={selectedIds}
                   onToggleSelect={toggleSelected}
+                  view={view}
+                  gaps={readingGaps}
                 />
                 {conversation.hasNewer && (
                   <div className="load-more">
