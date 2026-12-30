@@ -4,8 +4,8 @@
 //! Kept in a file the program that starts the reader names. Titles and messages are not in it:
 //! only numbers worked out from them, and the day and time the chat list showed.
 
-use crate::line::ChatRow;
 use crate::line::parse::{self, Item};
+use crate::line::{ChatRow, Line};
 use anyhow::Result;
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,74 @@ pub struct Mark {
     /// How many chats whose rows say all this were read: some have the same title.
     #[serde(default = "one")]
     times: usize,
+    /// Up to where the chat was read from its beginning on with nothing left out, for each way
+    /// it is read in.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    places: BTreeMap<String, Place>,
+}
+
+/// A place in a chat: its newest messages when it was read, as numbers worked out from them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    /// The day of the newest of them.
+    pub day: NaiveDate,
+    lines: Vec<String>,
+}
+
+/// So many messages make up a place, and so many of them have to be found again: one may have
+/// been unsent since, or be told in other words.
+const OF_A_PLACE: usize = 8;
+const FOUND_AGAIN: usize = 3;
+
+impl Place {
+    /// The newest messages of a reading; none where they have no time to be told by.
+    pub fn after(lines: &[Line]) -> Option<Self> {
+        let mut told: Vec<(NaiveDate, String)> = lines
+            .iter()
+            .rev()
+            .filter_map(|line| Some((line.date, told_by(line)?)))
+            .take(OF_A_PLACE)
+            .collect();
+        told.reverse();
+        Some(Self {
+            day: told.last()?.0,
+            lines: told.into_iter().map(|line| line.1).collect(),
+        })
+    }
+
+    /// Whether these lines have the place in them, its messages in their order.
+    pub fn is_in(&self, lines: &[Line]) -> bool {
+        let from = lines.partition_point(|line| line.date < self.day);
+        // Those of earlier days may not have been read again: the ones of the day itself count.
+        let own: Vec<String> = lines[from..].iter().filter_map(told_by).collect();
+        let all: Vec<String> = lines.iter().filter_map(told_by).collect();
+        let found = |among: &[String]| {
+            let mut next = 0;
+            let mut found = 0;
+            for line in &self.lines {
+                if let Some(at) = among[next..].iter().position(|other| other == line) {
+                    next += at + 1;
+                    found += 1;
+                }
+            }
+            found
+        };
+        let on_the_day = self
+            .lines
+            .iter()
+            .filter(|line| line.starts_with(&self.day.to_string()))
+            .count();
+        let enough = |of: usize| of.clamp(1, FOUND_AGAIN);
+        found(&own) >= enough(on_the_day) || found(&all) >= enough(self.lines.len())
+    }
+}
+
+/// The day of a message, and a number worked out from its time and words. Who wrote it is not
+/// told alike in every look.
+fn told_by(line: &Line) -> Option<String> {
+    let time = line.time.as_deref()?;
+    let number = number_of(&format!("{time}\u{1f}{}", line.text));
+    Some(format!("{} {number}", line.date))
 }
 
 fn one() -> usize {
@@ -49,7 +117,7 @@ pub struct Known {
 
 /// A number that stays the same for the same text, whichever version of this program works it
 /// out (FNV-1a).
-fn number_of(text: &str) -> String {
+pub(crate) fn number_of(text: &str) -> String {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in text.bytes() {
         hash ^= u64::from(byte);
@@ -91,6 +159,7 @@ pub fn mark_of(row: &ChatRow, today: NaiveDate) -> Option<(String, Mark)> {
             when,
             day,
             times: 1,
+            places: BTreeMap::new(),
         },
     ))
 }
@@ -144,9 +213,23 @@ impl Known {
             })
     }
 
+    /// Up to where the chat of this row was read. Another chat may have its title: whether the
+    /// place is one of this chat is told by [`Place::is_in`].
+    pub fn place(&self, row: &ChatRow, today: NaiveDate, way: &str) -> Option<Place> {
+        let (key, _) = mark_of(row, today)?;
+        self.chats.get(&key)?.places.get(way).cloned()
+    }
+
     /// Note that the chat of this row, and so many `times` chats in all that look like it, are
     /// read as far as the row tells, and keep that.
-    pub fn note(&mut self, row: &ChatRow, today: NaiveDate, times: usize) -> Result<()> {
+    /// `places` are those this reading came to; where it came to none, the one before holds.
+    pub fn note(
+        &mut self,
+        row: &ChatRow,
+        today: NaiveDate,
+        times: usize,
+        places: Vec<(&'static str, Place)>,
+    ) -> Result<()> {
         let Some(path) = self.path.clone() else {
             return Ok(());
         };
@@ -154,6 +237,12 @@ impl Known {
             return Ok(());
         };
         mark.times = times;
+        if let Some(before) = self.chats.remove(&key) {
+            mark.places = before.places;
+        }
+        for (way, place) in places {
+            mark.places.insert(way.to_string(), place);
+        }
         self.chats.insert(key, mark);
         let stored = Stored {
             version: 1,
@@ -183,7 +272,7 @@ mod tests {
         let mut known = Known::load(Some(path.clone()), "");
         let row = ChatRow::of_label(0, "讀書會, 12, 明天見, 下午 9:41");
         assert!(!known.unchanged(&row, day(27), 1));
-        known.note(&row, day(27), 1).unwrap();
+        known.note(&row, day(27), 1, Vec::new()).unwrap();
 
         let known = Known::load(Some(path.clone()), "");
         assert!(known.unchanged(&row, day(27), 1));
@@ -211,9 +300,38 @@ mod tests {
     fn without_a_file_every_chat_is_read() {
         let mut known = Known::load(None, "");
         let row = ChatRow::of_label(0, "A, hello, 2026/12/20");
-        known.note(&row, day(27), 1).unwrap();
+        known.note(&row, day(27), 1, Vec::new()).unwrap();
         assert!(!known.unchanged(&row, day(27), 1));
         // A row that does not show its latest message is never taken as read.
         assert!(mark_of(&ChatRow::of_label(0, "A"), day(27)).is_none());
+    }
+
+    #[test]
+    fn a_place_is_found_again_by_some_of_its_messages() {
+        let line = |d: u32, time: &str, text: &str| Line {
+            date: day(d),
+            time: Some(time.to_string()),
+            text: text.to_string(),
+            ..Line::default()
+        };
+        let read: Vec<Line> = (0..20)
+            .map(|n| line(20 + n / 10, &format!("10:{n:02}"), &format!("n{n}")))
+            .collect();
+        let place = Place::after(&read).unwrap();
+        assert_eq!(place.day, day(21));
+        assert!(place.is_in(&read) && place.is_in(&read[10..]));
+        // Two of its messages were unsent, others came.
+        let mut now = read[10..].to_vec();
+        now.remove(9);
+        now.remove(4);
+        now.push(line(22, "09:00", "new"));
+        assert!(place.is_in(&now));
+        // Another chat, or what came after it alone, does not have it.
+        assert!(!place.is_in(&now[8..]) && !place.is_in(&read[..10]));
+        // Of a day with one message that one is enough; one without a time is no place.
+        let alone = [read[9].clone(), line(24, "11:00", "alone")];
+        assert!(Place::after(&alone).unwrap().is_in(&alone[1..]));
+        assert!(Place::after(&[Line::default()]).is_none());
+        assert!(!format!("{place:?}").contains("n19"));
     }
 }

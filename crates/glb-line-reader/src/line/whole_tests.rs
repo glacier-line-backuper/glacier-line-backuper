@@ -62,6 +62,8 @@ struct App {
     has_calendar: bool,
     /// How many rows are there when a chat is opened.
     fetched_at_first: usize,
+    /// How often an open chat was looked at.
+    looks: usize,
 }
 
 const CHATS: Frame = Frame {
@@ -153,6 +155,7 @@ impl App {
             broken: None,
             has_calendar: false,
             fetched_at_first: 40,
+            looks: 0,
         }
     }
 
@@ -223,6 +226,7 @@ impl Screen for App {
                 })
                 .collect());
         }
+        self.looks += 1;
         self.memory.set(self.memory.get() + self.each_look);
         if self.manners.grows && self.dice.roll(4) == 0 {
             // A row in view grows: what is older goes up, what is newer stays.
@@ -889,4 +893,243 @@ fn a_computer_is_not_said_to_have_the_beginning_of_a_chat() {
         assert!(chat.ended == Ended::ThisComputer && !chat.reached_start);
         assert_eq!(chat.read_back_to, Some(chat.lines[0].date));
     }
+}
+
+/// Something is written in a chat, on a day of December or on the last day there is.
+fn write_in(chat: &mut MadeUpChat, day: Option<u32>, messages: u32) {
+    if let Some(day) = day {
+        let day = NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+        let divider = day.format("%Y年%-m月%-d日").to_string();
+        chat.rows.push((divider, 24.0));
+        chat.said.push((day, None, None, String::new()));
+    }
+    let day = chat.said.last().unwrap().0;
+    chat.said
+        .retain(|said| !(said.1.is_none() && said.3.is_empty()));
+    let before = chat.said.len();
+    for n in 0..messages {
+        let (text, minute) = (format!("新的第{}則", before + n as usize), before % 60);
+        chat.rows
+            .push((format!("Alice, {text}, 下午 11:{minute:02}"), 50.0));
+        chat.said.push((
+            day,
+            Some(format!("23:{minute:02}")),
+            Some("Alice".to_string()),
+            text,
+        ));
+    }
+    chat.last = format!("新的{}, {}", chat.said.len(), day.format("%Y/%-m/%-d"));
+}
+
+#[test]
+fn a_chat_that_was_read_is_read_back_to_there_while_another_stays_unread() {
+    let folder = tempfile::tempdir().unwrap();
+    let options = |known: bool| ChatsOptions {
+        known: known.then(|| folder.path().join("known.json")),
+        skip_unread: true,
+        ..by_the_tree()
+    };
+    let mut chats: Vec<MadeUpChat> = ["一", "二", "三"]
+        .map(|title| made_up_chat(title, 400, &mut Dice(title.len() as u64 + 90)))
+        .into();
+    for chat in &mut chats {
+        write_in(chat, Some(1), 6);
+    }
+    chats[2].last = "2, 好, 2026/12/1".to_string();
+    let mut app = App::new(chats, Manners::default(), 9);
+    // What a backup has of each chat after every run, each reading taken in by the days it has.
+    let mut stored: Vec<Vec<Said>> = vec![Vec::new(); 3];
+    let mut looks = Vec::new();
+    for turn in 0..5u32 {
+        // On a new day, on the same day, in both chats, in none.
+        match turn {
+            1 => write_in(&mut app.chats[0], Some(5), 9),
+            2 => write_in(&mut app.chats[0], None, 4),
+            3 => {
+                write_in(&mut app.chats[0], Some(9), 30);
+                write_in(&mut app.chats[1], Some(8), 2);
+            }
+            _ => {}
+        }
+        (app.looks, app.open) = (0, None);
+        app.opened.clear();
+        let mut reader = Chats::new(&mut app, "line-test", options(true), Arc::default());
+        let mut read = Vec::new();
+        reader
+            .read_all(|chat| {
+                read.push(chat);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!((reader.left_unread(), reader.not_joined()), (1, 0));
+        drop(reader);
+        for chat in read {
+            let Chat::Read(chat) = chat else {
+                panic!("{chat:?}")
+            };
+            assert_eq!(chat.gaps, 0);
+            let at = app
+                .chats
+                .iter()
+                .position(|c| c.title == chat.title)
+                .unwrap();
+            let first = chat.lines[0].date;
+            stored[at].retain(|said| said.0 < first);
+            stored[at].extend(said(&chat));
+        }
+        looks.push((app.looks, app.opened.clone()));
+        for (at, had) in stored.iter().take(2).enumerate() {
+            assert_eq!(had, &app.chats[at].said, "{turn}");
+        }
+        assert!(stored[2].is_empty());
+    }
+    let opened: Vec<&[usize]> = looks.iter().map(|look| look.1.as_slice()).collect();
+    assert_eq!(opened, [&[0, 1][..], &[0], &[0], &[0, 1], &[]]);
+    // A look goes about a third of a screen, and a whole chat takes many.
+    let looks: Vec<usize> = looks.iter().map(|look| look.0).collect();
+    for later in &looks[1..] {
+        assert!(later * 5 < looks[0], "{looks:?}");
+    }
+}
+
+#[test]
+fn a_chat_that_no_longer_has_what_was_read_is_read_whole() {
+    let folder = tempfile::tempdir().unwrap();
+    let options = || ChatsOptions {
+        known: Some(folder.path().join("known.json")),
+        ..by_the_tree()
+    };
+    let mut chat = made_up_chat("一", 200, &mut Dice(5));
+    write_in(&mut chat, Some(1), 9);
+    let mut app = App::new(vec![chat], Manners::default(), 9);
+    run(&mut app, options()).1.unwrap();
+    // What it was read up to is gone, and something else stands on that day.
+    for at in 0..9 {
+        let row = app.chats[0].rows.len() - 1 - at;
+        app.chats[0].rows[row].0 = format!("Bob, 別的{at}, 下午 {}:00", 10 - at);
+    }
+    app.chats[0].last = "別的, 2026/12/1".to_string();
+    let mut read = Vec::new();
+    let mut reader = Chats::new(&mut app, "line-test", options(), Arc::default());
+    reader
+        .read_all(|chat| {
+            read.push(chat);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(reader.not_joined(), 1);
+    let [Chat::Read(read)] = read.as_slice() else {
+        panic!("one reading, not two")
+    };
+    assert!(read.reached_start && read.gaps == 0 && read.lines.len() > 200);
+}
+
+#[test]
+fn a_chat_not_read_to_its_beginning_is_not_taken_for_read_back_to_there() {
+    let folder = tempfile::tempdir().unwrap();
+    let options = |since, time| ChatsOptions {
+        known: Some(folder.path().join("known.json")),
+        since,
+        per_chat: time,
+        ..by_the_tree()
+    };
+    let mut chat = made_up_chat("一", 200, &mut Dice(5));
+    write_in(&mut chat, Some(1), 3);
+    write_in(&mut chat, Some(3), 3);
+    let mut app = App::new(vec![chat], Manners::default(), 9);
+    // Some days only, as they were asked for.
+    let day = NaiveDate::from_ymd_opt(2026, 12, 2);
+    run(&mut app, options(day, None)).1.unwrap();
+    write_in(&mut app.chats[0], Some(5), 2);
+    let read = run(&mut app, options(None, None)).0;
+    assert!(matches!(&read[0], Chat::Read(t) if t.reached_start));
+    // From then on what is new is enough, and it says how far it goes back.
+    write_in(&mut app.chats[0], Some(7), 2);
+    let read = run(&mut app, options(None, None)).0;
+    let Chat::Read(new) = &read[0] else { panic!() };
+    assert!(new.ended == Ended::Since && !new.reached_start && new.lines.len() == 4);
+}
+
+#[test]
+fn a_row_cut_off_by_the_edge_of_the_list_is_no_other_chat() {
+    let mut app = App::new(three_chats(), Manners::default(), 9);
+    let mut reader = Chats::new(&mut app, "line-test", by_the_tree(), Arc::default());
+    // As a phone tells them: the title for itself, and what the row shows of the last message.
+    let row = |title: &str, said: &[&str]| {
+        let mut row = ChatRow::of_label(1, title);
+        row.title = Some(title.to_string());
+        row.fields = said.iter().map(|field| (*field).to_string()).collect();
+        row
+    };
+    let whole = row("一", &["一", "好", "2026/12/20"]);
+    let mut cut = whole.clone();
+    cut.cut = true;
+    // Whether it has unread messages may be what is cut off: it is not opened, whoever asks.
+    assert!(reader.open(&cut).is_err());
+    let mut unread = whole.clone();
+    unread.unread = Some(true);
+    reader.options.skip_unread = true;
+    assert!(reader.open(&unread).is_err());
+    reader.options.skip_unread = false;
+    assert!(reader.left(std::slice::from_ref(&cut)).is_empty());
+    assert_eq!(reader.not_reached(), 1);
+    assert_eq!(reader.left(std::slice::from_ref(&whole)).len(), 1);
+    assert_eq!(reader.not_reached(), 0);
+    // A row without a last message is a chat like any other, and the same chat with one.
+    let bare = row("一", &[]);
+    reader.options.skip_unread = true;
+    assert!(reader.left(std::slice::from_ref(&bare)).is_empty() && reader.open(&bare).is_err());
+    assert_eq!(reader.nothing_shown(), 1);
+    // It is read as soon as its row tells more.
+    assert_eq!(reader.left(std::slice::from_ref(&whole)).len(), 1);
+    assert_eq!(reader.nothing_shown(), 0);
+    reader.options.skip_unread = false;
+    for (first, then) in [(&whole, &bare), (&bare, &whole)] {
+        reader.opened.clear();
+        assert_eq!(reader.left(std::slice::from_ref(first)).len(), 1);
+        reader.opened.insert(key_of(first), 1);
+        assert!(reader.left(std::slice::from_ref(then)).is_empty());
+        // Two rows with the title are two chats.
+        assert_eq!(reader.left(&[whole.clone(), bare.clone()]).len(), 1);
+    }
+    reader.opened.clear();
+    reader.opened.insert(key_of(&whole), 1);
+    // Another chat with the title is one to read.
+    let other = row("一", &["一", "嗯", "2026/12/2"]);
+    assert_eq!(reader.left(&[whole, other]).len(), 1);
+}
+
+#[test]
+fn a_row_lower_than_the_others_at_the_edge_is_cut_off_whatever_it_shows() {
+    let today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+    let row = |y: f64, height: f64| {
+        let place = |y| Frame {
+            y,
+            height: 10.0,
+            ..CHATS
+        };
+        let part = |id: &str, text: &str, y| Node {
+            native_role: format!("View#{id}"),
+            value: text.to_string(),
+            ..node(Role::Text, "", place(y), 0, vec![])
+        };
+        let parts = vec![
+            part("name", "一", y),
+            part("last_message", "好", y + 5.0),
+            part("date", "2026/12/20", y),
+        ];
+        node(Role::Row, "", Frame { y, height, ..CHATS }, 0, parts)
+    };
+    // The list goes from 50 to 650.
+    let rows = [
+        row(50.0, 72.0),
+        row(122.0, 60.0),
+        row(182.0, 72.0),
+        row(590.0, 60.0),
+    ];
+    let cut: Vec<bool> = super::chats::rows_of(&rows, CHATS, today)
+        .iter()
+        .map(ChatRow::is_cut_off)
+        .collect();
+    assert_eq!(cut, [false, false, false, true]);
 }

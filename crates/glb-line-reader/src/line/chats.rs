@@ -6,7 +6,7 @@ use super::parse;
 use super::{Beside, Ended, FORMAT, Line, Media, Reader, SETTLE, Transcript, Window, phone};
 use crate::control::Control;
 use crate::keep::Keeper;
-use crate::known::Known;
+use crate::known::{Known, Place};
 use crate::ui::{Frame, Node, Role, Screen};
 use anyhow::{Context, Result};
 use chrono::{NaiveDate, NaiveTime, Timelike};
@@ -43,6 +43,8 @@ pub struct ChatRow {
     /// Whether the row shows unread messages, where the app tells.
     pub(crate) unread: Option<bool>,
     pub(crate) last: Option<NaiveDate>,
+    /// The edge of the list lies over a part of the row.
+    pub(crate) cut: bool,
 }
 
 impl ChatRow {
@@ -60,6 +62,7 @@ impl ChatRow {
             label: label.to_string(),
             title: None,
             unread: None,
+            cut: false,
         }
     }
 
@@ -87,6 +90,18 @@ impl ChatRow {
     /// The day of the latest message, when the row tells it.
     pub fn last_date(&self) -> Option<NaiveDate> {
         self.last
+    }
+
+    /// Whether the row is not seen whole, where the app tells the parts of a row: that the chat
+    /// has unread messages may be what is hidden.
+    pub fn is_cut_off(&self) -> bool {
+        self.cut
+    }
+
+    /// Whether the row, seen whole, shows neither a last message nor when it was written, where
+    /// the app tells the parts of a row. That it shows no unread messages then says nothing.
+    pub fn tells_nothing(&self) -> bool {
+        self.title.is_some() && self.fields.is_empty()
     }
 
     /// Whether the row may carry unread messages; opening the chat would mark them as read.
@@ -154,6 +169,23 @@ fn chat_row(row: &Node, today: NaiveDate) -> Option<ChatRow> {
             .find(|n| n.role == Role::Button && !n.text().is_empty())
             .map(ChatRow::described)
     })
+}
+
+/// The chats of the rows in view. One that is lower than the others and touches the edge of the
+/// list is cut off: its badge of unread messages may be what is hidden, whatever else it shows.
+pub(super) fn rows_of(rows: &[Node], list: Frame, today: NaiveDate) -> Vec<ChatRow> {
+    let whole = rows.iter().map(|row| row.frame.height).fold(0.0, f64::max);
+    rows.iter()
+        .filter_map(|row| {
+            let mut chat = chat_row(row, today)?;
+            let at_the_edge =
+                row.frame.y <= list.y + 2.0 || row.frame.bottom() >= list.bottom() - 2.0;
+            if chat.title.is_some() && at_the_edge && row.frame.height < whole - 2.0 {
+                chat.cut = true;
+            }
+            Some(chat)
+        })
+        .collect()
 }
 
 /// What a row says, but for the counts in it: chats that differ in it are not the same, or
@@ -430,7 +462,7 @@ pub enum Saving {
 pub struct Chats<'a> {
     screen: &'a mut dyn Screen,
     source: String,
-    options: ChatsOptions,
+    pub(super) options: ChatsOptions,
     /// Lets the run be paused and tells how far it is.
     control: Arc<Control>,
     known: Known,
@@ -452,6 +484,12 @@ pub struct Chats<'a> {
     /// same last message.
     pub(super) opened: BTreeMap<String, usize>,
     noted: BTreeMap<String, usize>,
+    /// The day the chat being read was read up to before.
+    look_back: Option<NaiveDate>,
+    /// Up to where the chat being read is read now, for each way.
+    places: Vec<(&'static str, Place)>,
+    /// How many chats did not have the place they were read up to before, and were read whole.
+    not_joined: usize,
     /// Which of the chats that look alike is being read, counted from 0 down the list.
     twin: usize,
     /// The titles that several chats have.
@@ -459,6 +497,11 @@ pub struct Chats<'a> {
     /// Rows of a chat's title that say something was written since the run began: that chat
     /// again, or another of the name, which nothing tells.
     not_told_apart: BTreeSet<String>,
+    /// Titles of rows that were only seen cut off, and of those seen whole.
+    only_cut: BTreeSet<String>,
+    /// Titles of rows that show no last message, and were not opened for it.
+    nothing_shown: BTreeSet<String>,
+    seen_whole: BTreeSet<String>,
     /// When the run began, by the clock of the device.
     pub(super) begun: NaiveTime,
     /// How many chats that were to be read were in view when the run ended.
@@ -510,9 +553,15 @@ impl<'a> Chats<'a> {
             unread: Default::default(),
             opened: Default::default(),
             noted: Default::default(),
+            look_back: None,
+            places: Vec::new(),
+            not_joined: 0,
             twin: 0,
             shared: Default::default(),
             not_told_apart: Default::default(),
+            only_cut: Default::default(),
+            nothing_shown: Default::default(),
+            seen_whole: Default::default(),
             begun: NaiveTime::MIN,
             not_reached: 0,
             whole_list: false,
@@ -540,10 +589,11 @@ impl<'a> Chats<'a> {
     }
 
     /// How many chats that were to be read were not: those in view when the run was ended, and
-    /// those asked for by a title that no row had. Further down the list there may be more,
+    /// those asked for by a title that no row had, and
+    /// those whose rows were never seen whole. Further down the list there may be more,
     /// where [`Self::whole_list`] is not so.
     pub fn not_reached(&self) -> usize {
-        self.not_reached
+        self.not_reached + self.only_cut.len()
     }
 
     /// Whether every chat the list has was looked at.
@@ -554,6 +604,18 @@ impl<'a> Chats<'a> {
     /// Rows that may be a chat of their own or one that was read, and were not opened.
     pub fn not_told_apart(&self) -> usize {
         self.not_told_apart.len()
+    }
+
+    /// How many chats were read further back than what is new in them, for what was read
+    /// before was not found again.
+    pub fn not_joined(&self) -> usize {
+        self.not_joined
+    }
+
+    /// How many titles have a row that shows no last message, so that nothing tells whether the
+    /// chat has unread ones. They are not opened where those are to be left alone.
+    pub fn nothing_shown(&self) -> usize {
+        self.nothing_shown.len()
     }
 
     /// What ended the run.
@@ -571,21 +633,73 @@ impl<'a> Chats<'a> {
     pub(super) fn left(&mut self, rows: &[ChatRow]) -> Vec<(ChatRow, usize)> {
         let keys: Vec<String> = rows.iter().map(key_of).collect();
         let mut left = Vec::new();
+        if std::env::var_os("GLB_READER_TRACE").is_some() {
+            let told = |row: &ChatRow| {
+                let title = crate::known::number_of(row.title_hint());
+                let key = crate::known::number_of(&key_of(row));
+                format!("{}/{} {}", &title[..6], &key[..6], row.fields().len())
+            };
+            eprintln!(
+                "chats in view: {:?}",
+                rows.iter().map(told).collect::<Vec<_>>()
+            );
+        }
         for (at, row) in rows.iter().enumerate() {
             let twin = keys[..at].iter().filter(|key| **key == keys[at]).count();
             let alike = keys.iter().filter(|key| **key == keys[at]).count();
             let title = row.title_hint();
+            // It is seen whole further on.
+            if row.is_cut_off() {
+                if !self.seen_whole.contains(title) {
+                    self.only_cut.insert(title.to_string());
+                }
+                continue;
+            }
+            self.only_cut.remove(title);
+            self.seen_whole.insert(title.to_string());
+            if row.tells_nothing() && self.options.skip_unread {
+                let asked_for = self.options.only.is_empty()
+                    || self.options.only.iter().any(|title| row.is_titled(title));
+                let read = self
+                    .opened
+                    .keys()
+                    .any(|key| key.split('\u{1f}').next() == Some(title));
+                if asked_for && !read && !self.options.except.iter().any(|t| row.is_titled(t)) {
+                    self.nothing_shown.insert(title.to_string());
+                }
+                continue;
+            }
+            if !row.tells_nothing() && !self.shared.contains(title) {
+                self.nothing_shown.remove(title);
+            }
             if rows.iter().filter(|r| r.title_hint() == title).count() > 1 {
                 self.shared.insert(title.to_string());
             }
             if self.opened.get(&keys[at]).is_some_and(|n| *n > twin) || !self.wanted(row, alike) {
                 continue;
             }
+            let read = |key: &&String| key.split('\u{1f}').next() == Some(title);
+            // LINE shows some rows without the last message for a while, before or after the
+            // chat was opened: by its title alone such a row is the chat that was read, unless
+            // more rows have the title than chats were read.
+            if !self.opened.contains_key(&keys[at])
+                && (keys[at] == title || self.opened.contains_key(title))
+            {
+                let in_view = rows.iter().filter(|r| r.title_hint() == title).count();
+                let opened: usize = self
+                    .opened
+                    .iter()
+                    .filter(|(key, _)| read(key))
+                    .map(|(_, times)| times)
+                    .sum();
+                if opened >= in_view {
+                    continue;
+                }
+            }
             // A chat that was read and got a message since says something else now. To read it
             // again each time would never end where people write.
-            let read = |key: &String| key.split('\u{1f}').next() == Some(title);
             if !self.opened.contains_key(&keys[at])
-                && self.opened.keys().any(read)
+                && self.opened.keys().any(|key| read(&key))
                 && self.written_since(row)
             {
                 if self.shared.contains(title) {
@@ -609,6 +723,7 @@ impl<'a> Chats<'a> {
     /// Open one of the chats that are left and read it.
     fn read_row(&mut self, row: &ChatRow, twin: usize, number: usize) -> Result<Vec<Chat>> {
         self.twin = twin;
+        self.places.clear();
         let opened = self.opened.entry(key_of(row)).or_default();
         *opened = (*opened).max(twin + 1);
         self.try_chat(row, number)
@@ -635,9 +750,10 @@ impl<'a> Chats<'a> {
             let key = key_of(row);
             let of_it = |known: &String| known.split('\u{1f}').next() == Some(row.title_hint());
             // One that is written in while the run goes on is still one chat.
+            let bare = key == row.title_hint() || self.unread.contains_key(row.title_hint());
             let same = !self.unread.contains_key(&key)
                 && self.unread.keys().any(of_it)
-                && self.written_since(row);
+                && (bare || self.written_since(row));
             if !same {
                 let most = self.unread.entry(key).or_default();
                 *most = (*most).max(alike);
@@ -765,7 +881,8 @@ impl<'a> Chats<'a> {
         let noted = self.noted.entry(key_of(row)).or_default();
         if read && *noted == self.twin {
             *noted += 1;
-            self.known.note(row, self.today, *noted)?;
+            let places = std::mem::take(&mut self.places);
+            self.known.note(row, self.today, *noted, places)?;
         }
         self.control.set_progress(done, total.max(done));
         Ok(())
@@ -954,13 +1071,7 @@ impl<'a> Chats<'a> {
     }
 
     fn chat_rows(&mut self, list: Frame) -> Result<Vec<ChatRow>> {
-        let today = self.today;
-        Ok(self
-            .screen
-            .rows_in_view(list)?
-            .iter()
-            .filter_map(|row| chat_row(row, today))
-            .collect())
+        Ok(rows_of(&self.screen.rows_in_view(list)?, list, self.today))
     }
 
     /// Get to the chat list and tell where it is. Where a chat fills the whole screen, that
@@ -1521,10 +1632,25 @@ impl<'a> Chats<'a> {
         }))
     }
 
+    /// Press a row of the list. Every chat is opened here: one that may have unread messages
+    /// is not where they are to be left alone, and so is none whose row does not tell.
+    pub(super) fn open(&mut self, row: &ChatRow) -> Result<()> {
+        if row.is_cut_off() {
+            anyhow::bail!("a chat whose row is not seen whole is not opened");
+        }
+        if self.options.skip_unread && row.tells_nothing() {
+            anyhow::bail!("a chat whose row does not tell of unread messages is not opened");
+        }
+        if self.options.skip_unread && row.may_have_unread() {
+            return Err(Refused("this chat has unread messages by now".to_string()).into());
+        }
+        self.screen.press(row.handle)
+    }
+
     /// Open one chat and read it from the newest message back.
     fn read_chat(&mut self, row: &ChatRow, number: usize) -> Result<Vec<Chat>> {
         self.anew = false;
-        self.screen.press(row.handle)?;
+        self.open(row)?;
         let (title, list) = self.wait_for_chat(row)?;
         self.screen.reading_chat(&title);
         let mut readings = Vec::new();
@@ -1540,15 +1666,11 @@ impl<'a> Chats<'a> {
         // What LINE wrote itself is all of the chat, in its own words. The screen is read
         // beside it only where that was asked for.
         if self.options.tree && (readings.is_empty() || self.options.saving == Saving::Beside) {
-            readings.push(Chat::Read(self.read_whole(
-                row,
-                &title,
-                number,
-                Way::Tree,
-            )?));
+            let read = self.read_what_is_new(row, &title, number, Way::Tree)?;
+            readings.push(Chat::Read(read));
         }
         if self.pictures.is_some() && !self.control.stopping() && !self.line_is_full {
-            match self.read_whole(row, &title, number, Way::Pictures) {
+            match self.read_what_is_new(row, &title, number, Way::Pictures) {
                 Ok(transcript) => readings.push(Chat::Read(transcript)),
                 // A second reading that did not come about takes nothing from the first.
                 Err(error) if !readings.is_empty() => readings.push(Chat::Failed {
@@ -1566,6 +1688,52 @@ impl<'a> Chats<'a> {
         Ok(readings)
     }
 
+    /// Read a chat back to where it was read before, and all of it where that place is not
+    /// found again, or where it was never read from its beginning on without a gap.
+    fn read_what_is_new(
+        &mut self,
+        row: &ChatRow,
+        title: &str,
+        number: usize,
+        way: Way,
+    ) -> Result<Transcript> {
+        let name = match way {
+            Way::Tree => "tree",
+            Way::Pictures => "picture",
+        };
+        let place = self.known.place(row, self.today, name);
+        self.look_back = place.as_ref().map(|place| place.day);
+        let read = self.read_whole(row, title, number, way, name);
+        self.look_back = None;
+        let mut read = read?;
+        let mut joined = place.as_ref().is_some_and(|p| p.is_in(&read.lines));
+        if let Some(place) = &place
+            && !joined
+            && read.ended == Ended::Since
+            && self.options.since.is_none_or(|since| since < place.day)
+            && !self.control.stopping()
+        {
+            eprintln!(
+                "what was read of a chat before was not found again in it: it is read further back"
+            );
+            self.not_joined += 1;
+            // Never less than what was just read.
+            match self.read_whole(row, title, number, way, &format!("{name}-further")) {
+                Ok(further) if further.lines.len() >= read.lines.len() => read = further,
+                Ok(_) => {}
+                Err(error) => eprintln!("a chat was not read further back: {error:#}"),
+            }
+            joined = place.is_in(&read.lines);
+        }
+        if read.gaps == 0
+            && (joined || read.ended == Ended::Beginning)
+            && let Some(place) = Place::after(&read.lines)
+        {
+            self.places.push((name, place));
+        }
+        Ok(read)
+    }
+
     /// Read the chat on screen, as far back as it goes. LINE keeps what it has loaded, and its
     /// memory ends: then LINE is started again, taken to the day that was reached, and the chat
     /// read on from there. Where LINE cannot be taken to a day and the chats before this one
@@ -1576,6 +1744,7 @@ impl<'a> Chats<'a> {
         title: &str,
         number: usize,
         way: Way,
+        name: &str,
     ) -> Result<Transcript> {
         if self.anew {
             // The reading before this one ended LINE.
@@ -1583,13 +1752,7 @@ impl<'a> Chats<'a> {
             self.open_again(row)?;
         }
         let began = Instant::now();
-        let name = format!(
-            "chat-{number:04}-{}",
-            match way {
-                Way::Tree => "tree",
-                Way::Pictures => "picture",
-            }
-        );
+        let name = format!("chat-{number:04}-{name}");
         let options = super::Options {
             newest_day: crate::known::day_of(row, self.today),
             ..self.reading_options()
@@ -1718,12 +1881,13 @@ impl<'a> Chats<'a> {
                 .nth(self.twin)
                 .or_else(|| {
                     rows.iter().find(|now| {
-                        now.title_hint() == row.title_hint()
+                        !now.is_cut_off()
+                            && now.title_hint() == row.title_hint()
                             && !self.shared.contains(row.title_hint())
                     })
                 })
             {
-                self.screen.press(now.handle)?;
+                self.open(now)?;
                 self.wait_for_chat(row)?;
                 return Ok(());
             }
@@ -1771,7 +1935,7 @@ impl<'a> Chats<'a> {
 
     fn reading_options(&self) -> super::Options {
         super::Options {
-            since: self.options.since,
+            since: self.options.since.max(self.look_back),
             limit: self.options.per_chat,
             from_here: false,
             newest_day: None,

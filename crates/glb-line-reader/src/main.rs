@@ -95,10 +95,8 @@ fn recognizer(how: &str, languages: &str) -> Result<Box<dyn glb_line_reader::ocr
         #[cfg(not(target_os = "macos"))]
         anyhow::bail!("`--ocr macos` is the text recognition of macOS, and this is not a Mac");
     }
-    if how.trim().starts_with("http://") {
-        return Ok(Box::new(glb_line_reader::vlm::VisionModel::new(
-            how.trim(),
-        )?));
+    if is_address(how) {
+        return service(how);
     }
     Ok(Box::new(glb_line_reader::ocr::Tesseract::new(
         how, languages,
@@ -147,11 +145,12 @@ struct SyncArgs {
     #[arg(long, value_enum, value_delimiter = ',', default_value = "auto")]
     method: Vec<Method>,
     /// Keep the pictures of the screen each chat was read from, beside its transcript. They
-    /// are readable chats
+    /// are readable chats, and on an Android device each takes about a second more
     #[arg(long)]
     keep_screens: bool,
     /// For `--method ocr` and `hybrid`: `macos` for the text recognition macOS brings
-    /// along, or how Tesseract is run. For `picture` the address of a recognition service
+    /// along, how Tesseract is run, or the address of a recognition service
+    /// (http://host:port), which `picture` needs
     #[arg(long, default_value = "tesseract", env = "GLB_OCR")]
     ocr: String,
     /// For `--method ocr`: the languages of the chats, as Tesseract names them
@@ -622,15 +621,27 @@ fn replay(
         glb_line_reader::line::Options::default(),
         std::sync::Arc::default(),
     );
-    let transcript = reader.read_open_chat()?;
+    let transcript = reader.read_open_chat()?.told_for_its_line();
     std::fs::create_dir_all(out)?;
     hand_over(out, "chat-0001.json", &transcript, None)
+}
+
+/// Whether a recognition service is named, not a program that is run here.
+fn is_address(how: &str) -> bool {
+    let how = how.trim();
+    how.starts_with("http://") || how.starts_with("https://")
 }
 
 /// The service that reads pictures of chats, by its address.
 fn service(address: &str) -> Result<Box<dyn glb_line_reader::ocr::Recognizer>> {
     let address = address.trim();
-    if !address.starts_with("http://") && !address.starts_with("https://") {
+    if address.starts_with("https://") {
+        anyhow::bail!(
+            "The recognition service is asked over http only, on this computer or in your own \
+             network: --ocr http://host:port"
+        );
+    }
+    if !is_address(address) {
         anyhow::bail!(
             "`--method picture` reads chats from pictures of the screen and needs a recognition \
              service to read them: --ocr http://host:port"
@@ -779,6 +790,10 @@ fn sync(args: SyncArgs) -> Result<()> {
         None => None,
     };
     let ways = Ways::of(&method, android, keep_screens)?;
+    if ways.pictures {
+        // Before LINE is touched: without it nothing of this way comes about.
+        service(&ocr)?;
+    }
     let has = |way| method.contains(&way);
     let options = ChatsOptions {
         since: days.map(|days| {
@@ -975,10 +990,6 @@ fn sync(args: SyncArgs) -> Result<()> {
         }),
     );
     clock.set(screen.utc_offset_minutes());
-    if ways.pictures {
-        // Before any chat is opened: without it nothing of this way comes about.
-        service(&ocr)?;
-    }
     let mut reader = Chats::new(screen.as_mut(), source, options, control());
     if ways.pictures {
         reader = reader.from_pictures(Box::new(|| chat_in_pictures(&ocr)));
@@ -1000,6 +1011,8 @@ fn sync(args: SyncArgs) -> Result<()> {
             "left_unread": reader.left_unread(),
             "not_reached": reader.not_reached(),
             "not_told_apart": reader.not_told_apart(),
+            "not_joined": reader.not_joined(),
+            "nothing_shown": reader.nothing_shown(),
             "whole_list": reader.whole_list(),
             "ended": reader.why_over(),
             "line_is_full": reader.line_is_full(),
@@ -1386,4 +1399,21 @@ fn windows(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recognition_service_is_known_by_its_address() {
+        assert!(is_address(" http://127.0.0.1:8080") && !is_address("tesseract"));
+        // For `ocr` and `hybrid` as for `picture`.
+        assert!(recognizer("http://127.0.0.1:8080", "eng").is_ok());
+        for how in ["https://127.0.0.1", "http://"] {
+            assert!(recognizer(how, "eng").is_err() && service(how).is_err());
+        }
+        let missing = service("tesseract").err().unwrap().to_string();
+        assert!(missing.contains("recognition service"), "{missing}");
+    }
 }
