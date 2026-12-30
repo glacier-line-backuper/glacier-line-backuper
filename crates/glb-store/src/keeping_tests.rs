@@ -702,3 +702,44 @@ fn damaged_notes_beside_a_chat_are_kept_and_not_written_over() {
     ingest(&store, CHAT, "Amy", ten("2026", "甲"));
     assert!(lines(&store, CHAT).len() <= 8);
 }
+
+#[test]
+fn a_reading_with_the_clock_of_another_zone_joins_and_brings_nothing_removed_back() {
+    let (_dir, store) = new_store();
+    let talk = |hours: i64, source: fn() -> glb_model::ReadingSource| -> Vec<MessageRecord> {
+        (0..60)
+            .map(|i| {
+                let mut m = read(
+                    i + 1,
+                    "2026-03-13T21:00",
+                    "小安",
+                    &format!("第{i}句話在這裡"),
+                    source(),
+                );
+                m.timestamp += chrono::Duration::minutes(i as i64 * 20 + hours * 60);
+                m
+            })
+            .collect()
+    };
+    ingest(&store, CHAT, "小安", talk(0, txt));
+    let gone = vec![
+        store.read_messages_jsonl_on_disk(CHAT).unwrap()[40]
+            .id
+            .clone(),
+    ];
+    store.delete_messages(CHAT, &gone).unwrap();
+    store.purge_messages(CHAT, &gone).unwrap();
+    // A phone set to another time zone: eight hours less on every message.
+    let out = store
+        .ingest_history_backfill(chat(CHAT, "小安"), talk(-8, window)[30..].to_vec())
+        .unwrap();
+    assert_eq!(out.result.clock_off_minutes, -480);
+    assert_eq!(
+        (out.result.left_out_count, out.result.appended_count),
+        (0, 0)
+    );
+    assert_eq!(out.result.not_in_source_count, 0);
+    let kept = store.read_messages_jsonl_on_disk(CHAT).unwrap();
+    assert_eq!(kept.len(), 59);
+    assert!(kept.iter().all(|m| !m.readings_differ()));
+}

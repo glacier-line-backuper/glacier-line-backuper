@@ -554,3 +554,88 @@ fn a_notice_without_a_time_is_found_by_its_words_wherever_it_stands() {
         assert_eq!(new, incoming.len() - 4);
     }
 }
+
+/// Twelve messages from ten o'clock on, seven minutes apart, `by` minutes too late.
+fn twelve(by: i64, words: &str) -> Vec<MessageRecord> {
+    (0..12)
+        .map(|i| {
+            let mut m = mk_txt_msg(
+                i + 1,
+                "2026-12-20T10:00:00+08:00",
+                ["Amy", "Bob"][i as usize % 2],
+                &format!("{words}{i}號內容"),
+            );
+            m.timestamp += chrono::Duration::minutes(i as i64 * 7 + by);
+            m
+        })
+        .collect()
+}
+
+#[test]
+fn a_source_whose_clock_is_off_by_hours_is_put_right() {
+    // Two days of talk around the twelve that the source has.
+    let mut existing = twelve(0, "甲");
+    for i in 0..280 {
+        let mut m = mk_txt_msg(0, "2026-12-19T10:03:00+08:00", "Amy", &format!("其他{i}號"));
+        m.timestamp += chrono::Duration::minutes(i * 10);
+        existing.push(m);
+    }
+    existing.sort_by_key(|m| m.timestamp);
+    for (i, m) in existing.iter_mut().enumerate() {
+        m.seq = i as u64 + 1;
+        m.id = format!("msg_{}", m.seq);
+    }
+    for by in [-480, 60, 330] {
+        let mut incoming = twelve(by, "甲");
+        let mut new = mk_txt_msg(99, "2026-12-20T10:16:00+08:00", "Bob", "只有這裡有的一句");
+        new.timestamp += chrono::Duration::minutes(by);
+        incoming.insert(3, new);
+        let out = merge_history_slice(&existing, incoming.clone());
+        assert_eq!((out.duplicate_count, out.left_out), (12, 0), "{by}");
+        assert_eq!(out.clock_off_minutes, by);
+        assert!(out.to_append.is_empty());
+        assert_eq!(out.to_backfill.len(), 1);
+        let (at, placed) = &out.to_backfill[0];
+        assert_eq!(placed.timestamp.to_rfc3339(), "2026-12-20T10:16:00+08:00");
+        assert!(existing[at - 1].timestamp <= placed.timestamp);
+        assert!(existing[*at].timestamp >= placed.timestamp);
+        assert_eq!(fit(&existing, &incoming), Fit::Same);
+    }
+    // Another chat is no clock that is off, nor is what is said again a day later.
+    for other in [twelve(0, "乙丙"), twelve(1440, "甲")] {
+        assert_eq!(merge_history_slice(&existing, other).clock_off_minutes, 0);
+    }
+    // What a bot says every twelve hours is said again, not told with a wrong clock.
+    let morning = twelve(0, "提醒");
+    let out = merge_history_slice(&morning, twelve(720, "提醒"));
+    assert_eq!((out.to_append.len(), out.clock_off_minutes), (12, 0));
+}
+
+#[test]
+fn of_a_source_with_wrong_times_only_what_is_there_is_left_out() {
+    let existing = twelve(0, "甲");
+    // Every time is wrong by something else.
+    let mut incoming = twelve(0, "甲");
+    for (i, m) in incoming.iter_mut().enumerate() {
+        m.timestamp += chrono::Duration::minutes([1, 3, -2, 5][i % 4]);
+    }
+    let new = mk_txt_msg(99, "2026-12-20T10:24:00+08:00", "Bob", "只有這裡有的一句");
+    // Said once more than the chat has it.
+    let mut again = incoming[5].clone();
+    again.timestamp += chrono::Duration::minutes(9);
+    incoming.extend([new, again]);
+    incoming.sort_by_key(|m| m.timestamp);
+    let read = incoming.len();
+    let out = merge_history_slice(&existing, incoming);
+    let stored: Vec<_> = out
+        .to_backfill
+        .iter()
+        .map(|(_, m)| m)
+        .chain(&out.to_append)
+        .filter_map(|m| m.text.as_deref())
+        .collect();
+    assert!(stored.contains(&"只有這裡有的一句"), "{stored:?}");
+    assert!(stored.contains(&"甲5號內容"), "{stored:?}");
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    assert_eq!(out.duplicate_count + out.left_out + stored.len(), read);
+}

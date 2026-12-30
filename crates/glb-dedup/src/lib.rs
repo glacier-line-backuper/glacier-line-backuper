@@ -60,6 +60,9 @@ pub struct DedupOutcome {
     /// Incoming messages that were neither stored nor recognised, because the two sides do not
     /// fit together at all. The user has to be told.
     pub left_out: usize,
+    /// How many minutes the clock of the source was ahead of the one the chat is kept by. The
+    /// messages in here have the right time already.
+    pub clock_off_minutes: i64,
 }
 
 impl DedupOutcome {

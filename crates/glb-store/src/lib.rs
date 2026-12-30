@@ -706,7 +706,7 @@ impl BackupStore {
                 .filter(|(idx, m)| {
                     m.deleted_at.is_none()
                         && m.msg_type != MessageType::System
-                        && incoming_range.contains(&minute(m))
+                        && incoming_range.contains(&(minute(m) + outcome.clock_off_minutes))
                         && !in_source.contains(idx)
                 })
                 .count()
@@ -863,6 +863,7 @@ impl BackupStore {
                 differing_count,
                 not_in_source_count,
                 left_out_count: outcome.left_out,
+                clock_off_minutes: outcome.clock_off_minutes,
                 coverage: None,
             },
             appended: stored_mapping,

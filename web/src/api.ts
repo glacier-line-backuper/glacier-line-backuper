@@ -321,6 +321,8 @@ export interface ImportResult {
   not_in_source_count?: number;
   /** Messages that were not taken in, because the file does not fit the chat. */
   left_out_count?: number;
+  /** How many minutes the clock of the file was ahead; the messages have the right time. */
+  clock_off_minutes?: number;
   coverage?: ChatCoverage | null;
 }
 
