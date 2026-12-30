@@ -8,7 +8,7 @@
 
 use crate::message_fingerprint_hex;
 use glb_model::{
-    MessageRecord, MessageType, Reading, Said, UNKNOWN_SENDER_ID, Untold, comparable_content,
+    MessageRecord, Reading, Said, UNKNOWN_SENDER_ID, Untold, comparable_content,
     is_own_placeholder, with_one_sign_each,
 };
 use sha2::{Digest, Sha256};
@@ -38,8 +38,8 @@ struct Seen {
     /// The same with one sign for every small picture in the text.
     unnamed: [String; 2],
     beginning: Option<[String; 2]>,
-    /// That it is something other than text.
-    thing: Option<[String; 2]>,
+    /// That there was a message: a source that does not know the kind of one says no more.
+    any: [String; 2],
     /// The day before, that day and the next, for a time that was not told.
     days: [String; 3],
     minute: i64,
@@ -78,13 +78,12 @@ impl Seen {
         };
         let content = comparable_content(said.msg_type, said.text.as_deref());
         let (unnamed, nameless_picture) = with_one_sign_each(&content);
-        let is_thing = content.starts_with('\u{1}') && said.msg_type != MessageType::System;
         let beginning: String = content.chars().take(BEGINNING).collect();
         Self {
             exact: both('c', &content),
             unnamed: both('p', &unnamed),
             beginning: (beginning.chars().count() == BEGINNING).then(|| both('b', &beginning)),
-            thing: is_thing.then(|| both('k', "")),
+            any: both('k', ""),
             days: [-1, 0, 1].map(|by| mark('d', minute.div_euclid(24 * 60) + by, sender, &content)),
             minute,
             own: is_own_placeholder(sender),
@@ -110,18 +109,21 @@ impl Entry {
     fn of(message: &MessageRecord) -> Self {
         let mut flags = BTreeSet::new();
         let mut marks = HashSet::new();
-        for seen in Seen::all_of(message) {
+        let all = Seen::all_of(message);
+        // Where another source told the kind, only its words count.
+        let nobody_knew_the_kind = all.iter().all(|seen| seen.untold_kind);
+        for seen in all {
             marks.extend(seen.exact);
             marks.extend(seen.unnamed);
             marks.extend(seen.beginning.into_iter().flatten());
-            marks.extend(seen.thing.into_iter().flatten());
+            marks.extend(seen.any);
             marks.insert(seen.days[1].clone());
             for (flag, is_set) in [
                 ('o', seen.own),
                 ('s', seen.nobody),
                 ('n', seen.nameless_picture),
                 ('c', seen.cut),
-                ('u', seen.untold_kind),
+                ('u', nobody_knew_the_kind),
                 ('t', seen.untold_time),
             ] {
                 if is_set {
@@ -163,8 +165,7 @@ impl Entry {
                 || ((s.nameless_picture || flag('n')) && has(&s.unnamed, either))
                 || ((s.cut || flag('c'))
                     && s.beginning.as_ref().is_some_and(|marks| has(marks, either)))
-                || ((s.untold_kind || flag('u'))
-                    && s.thing.as_ref().is_some_and(|marks| has(marks, either)))
+                || ((s.untold_kind || flag('u')) && has(&s.any, either))
         })
     }
 }
@@ -280,7 +281,7 @@ impl Purged {
                             .iter()
                             .chain(&s.unnamed)
                             .chain(s.beginning.iter().flatten())
-                            .chain(s.thing.iter().flatten())
+                            .chain(&s.any)
                             .chain(&s.days)
                     }))
                     .filter_map(|mark| by_mark.get(mark.as_str()))

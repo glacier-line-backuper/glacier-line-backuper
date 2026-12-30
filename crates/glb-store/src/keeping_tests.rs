@@ -389,6 +389,11 @@ fn what_was_removed_for_good_stays_away_whoever_reads_it() {
             cut(say("小安", &beginning, window())),
         ),
         (
+            "text of no kind",
+            say("小安", "明天七點見", txt()),
+            untold(say("小安", "[media]", window())),
+        ),
+        (
             "no kind",
             say("小安", "[照片]", txt()),
             untold(say("小安", "[media]", window())),
