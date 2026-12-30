@@ -678,3 +678,31 @@ fn a_clock_that_is_off_shows_even_where_other_messages_have_those_very_minutes()
         assert_eq!(out.clock_off_minutes, 0);
     }
 }
+
+#[test]
+fn a_removed_message_that_a_source_gives_to_somebody_else_stays_away() {
+    let at = "2026-12-20T09:00:00+08:00";
+    let words = "明天早上九點在車站前面集合";
+    let others = HashSet::from(["Amy", "Ben"]);
+    let removed = || {
+        let mut purged = Purged::default();
+        purged.add(&mk_txt_msg(1, at, "Amy", words));
+        purged
+    };
+    let (amy, ben) = (
+        mk_txt_msg(2, at, "Amy", words),
+        mk_txt_msg(3, at, "Ben", words),
+    );
+    assert_eq!(removed().take(&[&ben], &others), [true]);
+    // Who really said the same is known by the other one being there as well.
+    assert_eq!(removed().take(&[&ben, &amy], &others), [false, true]);
+    // Short words are said by many in one minute, and another minute is another message.
+    let mut short = Purged::default();
+    short.add(&mk_txt_msg(1, at, "Amy", "早安"));
+    assert_eq!(
+        short.take(&[&mk_txt_msg(2, at, "Ben", "早安")], &others),
+        [false]
+    );
+    let later = mk_txt_msg(4, "2026-12-20T09:01:00+08:00", "Ben", words);
+    assert_eq!(removed().take(&[&later], &others), [false]);
+}

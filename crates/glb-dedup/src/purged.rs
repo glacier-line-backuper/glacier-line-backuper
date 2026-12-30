@@ -17,6 +17,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// A source that shows only the beginning of a message shows at least so much of it.
 const BEGINNING: usize = 30;
 
+/// So many signs are not said by two people in the same minute by chance.
+const NOT_BY_CHANCE: usize = 8;
+
 #[derive(Debug, Clone, Default)]
 struct Entry {
     fingerprint: String,
@@ -142,6 +145,12 @@ impl Entry {
         self.fingerprint == fingerprint || seen.iter().any(|s| self.marks.contains(&s.exact[0]))
     }
 
+    /// Whether this is the message given to somebody else: a source may be wrong about who wrote it.
+    fn is_of_somebody_else(&self, seen: &[Seen]) -> bool {
+        seen.iter()
+            .any(|s| s.content.chars().count() >= NOT_BY_CHANCE && self.marks.contains(&s.exact[1]))
+    }
+
     /// Whether this is the message in other words, as far as sources are known to differ.
     /// `others` are the names of the people in the chat beside the user, `name` who wrote it.
     fn is_likely(&self, seen: &[Seen], name: &str, others: &HashSet<&str>) -> bool {
@@ -254,7 +263,8 @@ impl Purged {
             return vec![false; messages.len()];
         }
         // The other words of one message must not use up the entry of another that is the very
-        // same: those are looked for first.
+        // same: those are looked for first. Last come those given to somebody else, when the
+        // entries of all who are named rightly are taken.
         let mut found = vec![false; messages.len()];
         let mut left: Vec<Option<Entry>> = self.entries.drain(..).map(Some).collect();
         let seen: Vec<(String, Vec<Seen>)> = messages
@@ -269,7 +279,7 @@ impl Purged {
                 by_mark.entry(mark).or_default().push(index);
             }
         }
-        for exactly in [true, false] {
+        for pass in 0..3 {
             for (index, (fingerprint, seen)) in seen.iter().enumerate() {
                 if found[index] {
                     continue;
@@ -291,12 +301,10 @@ impl Purged {
                 candidates.sort_unstable();
                 candidates.dedup();
                 let entry = candidates.into_iter().find(|&at| {
-                    left[at].as_ref().is_some_and(|entry| {
-                        if exactly {
-                            entry.is_exactly(fingerprint, seen)
-                        } else {
-                            entry.is_likely(seen, name, others)
-                        }
+                    left[at].as_ref().is_some_and(|entry| match pass {
+                        0 => entry.is_exactly(fingerprint, seen),
+                        1 => entry.is_likely(seen, name, others),
+                        _ => entry.is_of_somebody_else(seen),
                     })
                 });
                 if let Some(at) = entry {
