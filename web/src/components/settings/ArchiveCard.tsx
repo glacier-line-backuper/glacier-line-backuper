@@ -87,7 +87,10 @@ export function ArchiveCard({ canBrowse, onChanged }: ArchiveCardProps) {
     return act(async () => {
       const result = await api.importArchive(file, withPassword);
       await onChanged();
-      return t.archiveImported.replace('{count}', String(result.messages_added));
+      return (
+        t.archiveImported.replace('{count}', String(result.messages_added)) +
+        (result.beside ? ` ${t.archiveBeside.replace('{n}', String(result.beside))}` : '')
+      );
     });
   };
 

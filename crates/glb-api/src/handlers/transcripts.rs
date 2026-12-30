@@ -11,11 +11,11 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveTime, TimeZone};
 use glb_collector_txt::{classify_txt_body, derive_txt_sender_id};
 use glb_model::{
-    ChatInfo, FORMAT_VERSION, ImportResult, MessageRecord, MessageSource, MessageType, Reading,
-    ReadingGap, ReadingMethod, ReadingPlatform, ReadingRun, ReadingSource, Sender,
-    TimestampPrecision, UNKNOWN_SENDER_ID, Untold,
+    ChatInfo, FORMAT_VERSION, ImportResult, LineAppDevice, MessageRecord, MessageSource,
+    MessageType, Reading, ReadingGap, ReadingMethod, ReadingPlatform, ReadingRun, ReadingSource,
+    Sender, TimestampPrecision, UNKNOWN_SENDER_ID, Untold,
 };
-use glb_store::{BackupStore, MediaUpload};
+use glb_store::{BackupStore, ChatMatch, MediaUpload};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -339,6 +339,7 @@ impl Transcript {
             reached_start: Some(whole),
             ended: self.ended.clone(),
             gaps_elsewhere: self.gaps.saturating_sub(gaps.len()),
+            by_name_only: false,
             gaps,
         })
     }
@@ -394,7 +395,11 @@ pub(super) fn store_transcript(
         .unwrap_or(&transcript.title);
     let own_name = origin.own_name.as_deref();
     let probe = transcript.records("", own_name, origin.clock, read_at, &HashMap::new());
-    let (chat_id, title) = store.chat_for_reading(title, &probe)?;
+    let ChatMatch {
+        chat_id,
+        title,
+        by_name_only,
+    } = store.match_chat(title, &probe)?;
     if origin.excluded.contains(&title) {
         return Ok(None);
     }
@@ -429,10 +434,11 @@ pub(super) fn store_transcript(
     };
     let existing = store.read_messages_jsonl_on_disk(&chat_id)?;
     let mut result = store.ingest_history_backfill(chat, records.clone())?.result;
-    if let Some(run) = transcript
+    if let Some(mut run) = transcript
         .run(&records, read_at, origin.clock, origin.just_read)
         .filter(|_| result.left_out_count == 0)
     {
+        run.by_name_only = by_name_only;
         result.coverage = store.record_reading_run(&chat_id, run)?;
     }
     Ok(Some(Stored {
@@ -445,9 +451,6 @@ pub(super) fn store_transcript(
 /// What files that are only the small picture of a photo are called in the backup, so that the
 /// photo itself can take their place when a later backup brings it.
 const PREVIEW_PREFIX: &str = "preview-";
-/// The folder of a backup where the files LINE for Windows saved itself stay under the names
-/// LINE knows them by.
-pub(super) const KEPT_FOLDER: &str = "line-saved";
 
 fn kind_of(media: &TranscriptMedia) -> Option<MessageType> {
     Some(match media.kind.as_str() {
@@ -673,6 +676,8 @@ async fn attach_media(
 /// The folders of one run of the reader.
 #[derive(Clone, Copy)]
 pub(super) struct Folders<'a> {
+    /// Which LINE is read.
+    pub(super) device: LineAppDevice,
     /// Where the transcripts go, and whatever is only there for the run.
     pub(super) out: &'a Path,
     /// Where the files LINE saves itself stay, if anywhere.
@@ -694,6 +699,21 @@ fn same_file(stored: &Path, kept: &Path) {
 pub(super) struct Taken {
     pub(super) messages: usize,
     pub(super) files: usize,
+    /// Messages that fit nowhere into the chat and were not stored.
+    pub(super) left_out: usize,
+    /// The reading broke off, and what is between it and what was read before is not known.
+    pub(super) cut_short: bool,
+}
+
+/// Whether a reading that ended so has to be done again before anything counts as read. Where
+/// it came to a limit, reading again would end there again: that matters only where it did not
+/// come to what the backup has already.
+fn cut_short(ended: Option<&str>, had_messages: bool, met_known_ones: bool) -> bool {
+    match ended {
+        Some("stopped" | "memory" | "left" | "failed" | "lost_app" | "unreadable") => true,
+        Some("time" | "limit" | "lines" | "stuck" | "words") => had_messages && !met_known_ones,
+        _ => false,
+    }
 }
 
 /// The pictures of the screen that the lines of a transcript name, from its folder.
@@ -736,6 +756,10 @@ pub(super) async fn take_in(
                     filename: None,
                     chat_title: event.title.clone(),
                     utc_offset_minutes: event.utc_offset,
+                    read_on: match folders.device {
+                        LineAppDevice::Android => Some(ReadingPlatform::Android),
+                        LineAppDevice::Computer => ReadingPlatform::this_computer(),
+                    },
                 },
                 excluded,
             )
@@ -747,7 +771,8 @@ pub(super) async fn take_in(
             *latest = Some((title_of(&result.chat_title), result.chat_id));
             Ok(Taken {
                 messages: result.appended_count,
-                files: 0,
+                left_out: result.left_out_count,
+                ..Taken::default()
             })
         }
         "transcript" => {
@@ -778,7 +803,10 @@ pub(super) async fn take_in(
                 })
                 .await
                 .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-            let Some(Stored { result, .. }) = stored else {
+            let Some(Stored {
+                result, existing, ..
+            }) = stored
+            else {
                 return Ok(Taken::default());
             };
             *latest = Some((title_of(&transcript.title), result.chat_id.clone()));
@@ -793,6 +821,12 @@ pub(super) async fn take_in(
             Ok(Taken {
                 messages: result.appended_count,
                 files,
+                left_out: result.left_out_count,
+                cut_short: cut_short(
+                    transcript.ended.as_deref(),
+                    !existing.is_empty(),
+                    result.duplicate_count > 0,
+                ),
             })
         }
         // Pictures of the photos of the chat that was handed over just before: nothing to
@@ -805,7 +839,10 @@ pub(super) async fn take_in(
                 .map(|(_, chat_id)| chat_id.clone())
                 .context("pictures came without the chat they belong to")?;
             let files = attach_media(state, folders, &chat_id, &transcript).await?;
-            Ok(Taken { messages: 0, files })
+            Ok(Taken {
+                files,
+                ..Taken::default()
+            })
         }
         other => bail!("the reader handed over something unknown: {other}"),
     }
@@ -814,6 +851,19 @@ pub(super) async fn take_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reading_that_broke_off_is_done_again() {
+        assert!(cut_short(Some("memory"), false, false));
+        assert!(cut_short(Some("stopped"), true, true));
+        // The time for a chat was up: only where it leaves something out in between.
+        assert!(cut_short(Some("time"), true, false));
+        assert!(!cut_short(Some("time"), true, true));
+        assert!(!cut_short(Some("time"), false, false));
+        assert!(!cut_short(Some("beginning"), true, false));
+        assert!(!cut_short(Some("since"), true, false));
+        assert!(!cut_short(None, true, false));
+    }
 
     #[test]
     fn a_kept_file_becomes_a_second_name_of_the_stored_one() {

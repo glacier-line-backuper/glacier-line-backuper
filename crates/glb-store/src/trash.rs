@@ -6,15 +6,16 @@
 //! recognises it. Once it is removed for good only its fingerprint is kept (`purged.json`), which
 //! is enough to keep the next sync from storing the message again.
 
-use crate::canonical::{MessageLog, read_chat_info, sanitize_path_segment};
+use crate::bring_back::Returning;
+use crate::canonical::{MessageLog, read_chat_info, read_note, sanitize_path_segment, write_note};
 use crate::crypto::VaultCipher;
 use crate::index::{clear_chat_messages, delete_message_row, insert_message_row};
-use crate::readings::{SCREENS_DIR, add_run, read_runs, screens_of, write_runs};
-use crate::{BackupStore, index_chat_dir, recover_chat_info, refresh_chat_aggregates};
+use crate::readings::{read_runs, screens_of};
+use crate::{BackupStore, index_chat_dir, recover_chat_info, refresh_chat_aggregates, sha256_hex};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, FixedOffset, Local};
-use glb_dedup::{DedupOutcome, message_fingerprint_hex};
-use glb_model::MessageRecord;
+use glb_dedup::{DedupOutcome, People, Purged};
+use glb_model::{MessageRecord, OWN_PLACEHOLDERS, Sender, UNKNOWN_SENDER_ID};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -24,7 +25,9 @@ use tracing::{info, warn};
 /// How long something stays in the trash before it is removed for good.
 pub const TRASH_RETENTION_DAYS: i64 = 30;
 
-const TRASH_DIR: &str = "trash";
+pub(crate) const TRASH_DIR: &str = "trash";
+/// What LINE for Windows saved itself and the backup kept under LINE's name for it.
+pub const LINE_SAVED_DIR: &str = "line-saved";
 /// Written into a chat folder when it is moved to the trash.
 const TRASH_META_FILE: &str = "trashed.json";
 /// Fingerprints of the messages of a chat that were removed for good.
@@ -68,86 +71,106 @@ fn purge_time(deleted_at: DateTime<FixedOffset>) -> DateTime<FixedOffset> {
 
 /// Forget that these messages were removed for good, so that they can be stored again: an
 /// archive that is imported brings back what was removed after archiving.
-pub(crate) fn forget_purged(
+pub(crate) fn take_from_purged(
     chat_dir: &Path,
     cipher: &VaultCipher,
     messages: &[MessageRecord],
 ) -> Result<()> {
-    let mut purged = read_purged(chat_dir, cipher);
-    if purged.is_empty() {
-        return Ok(());
-    }
-    let before = purged.len();
-    for msg in messages {
-        let fingerprint = message_fingerprint_hex(msg);
-        if let Some(index) = purged.iter().position(|p| *p == fingerprint) {
-            purged.swap_remove(index);
-        }
-    }
-    if purged.len() != before {
-        cipher.write_file(
-            &chat_dir.join(PURGED_FILE),
-            serde_json::to_string(&purged)?.as_bytes(),
-        )?;
+    let mut purged = read_purged(chat_dir, cipher)?;
+    let messages: Vec<&MessageRecord> = messages.iter().collect();
+    let others = names_of_others(messages.iter().copied(), &[], &People::default());
+    if purged.take(&messages, &others).contains(&true) {
+        write_purged(chat_dir, cipher, &purged)?;
     }
     Ok(())
 }
 
-fn read_purged(chat_dir: &Path, cipher: &VaultCipher) -> Vec<String> {
-    let path = chat_dir.join(PURGED_FILE);
-    if !path.is_file() {
-        return Vec::new();
+/// Add the messages that were removed for good from another copy of the chat.
+pub(crate) fn merge_purged(chat_dir: &Path, cipher: &VaultCipher, other: Purged) -> Result<()> {
+    if other.is_empty() {
+        return Ok(());
     }
-    cipher
-        .read_file(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    let mut purged = read_purged(chat_dir, cipher)?;
+    purged.merge(other);
+    write_purged(chat_dir, cipher, &purged)
+}
+
+fn read_purged(chat_dir: &Path, cipher: &VaultCipher) -> Result<Purged> {
+    let read: std::result::Result<Vec<String>, String> =
+        read_note(&chat_dir.join(PURGED_FILE), cipher)?;
+    let entries = read.unwrap_or_else(|damaged| {
+        // The entries are plain words in quotation marks: those that are whole still count.
+        let is_entry = |word: &&str| {
+            let (fingerprint, _) = word.split_once(':').unwrap_or((word, ""));
+            fingerprint.len() >= 16 && fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
+        };
+        let parts: Vec<&str> = damaged.split('"').collect();
+        let whole = &parts[..parts.len() - 1];
+        whole
+            .iter()
+            .copied()
+            .filter(is_entry)
+            .map(str::to_string)
+            .collect()
+    });
+    Ok(Purged::from_strings(entries))
+}
+
+fn write_purged(chat_dir: &Path, cipher: &VaultCipher, purged: &Purged) -> Result<()> {
+    write_note(&chat_dir.join(PURGED_FILE), &purged.to_strings(), cipher)
+}
+
+/// The names of the people of a chat beside the user, as far as they are known.
+fn names_of_others<'a>(
+    messages: impl Iterator<Item = &'a MessageRecord>,
+    members: &'a [Sender],
+    people: &People,
+) -> HashSet<&'a str> {
+    let user = Sender {
+        id: String::new(),
+        display_name: OWN_PLACEHOLDERS[0].to_string(),
+    };
+    messages
+        .map(|m| &m.sender)
+        .chain(members)
+        .filter(|sender| sender.id != UNKNOWN_SENDER_ID && !people.is_same(sender, &user))
+        .map(|sender| sender.display_name.trim())
+        .collect()
 }
 
 /// Leave out of an ingest the messages that the user removed for good: LINE may still have them,
 /// and the next sync or import would otherwise store them again.
-pub(crate) fn drop_purged(chat_dir: &Path, cipher: &VaultCipher, outcome: &mut DedupOutcome) {
-    let purged = read_purged(chat_dir, cipher);
+pub(crate) fn drop_purged(
+    chat_dir: &Path,
+    cipher: &VaultCipher,
+    outcome: &mut DedupOutcome,
+    stored: &[MessageRecord],
+    members: &[Sender],
+) -> Result<()> {
+    let mut purged = read_purged(chat_dir, cipher)?;
     if purged.is_empty() {
-        return;
+        return Ok(());
     }
-    // One fingerprint stands for one message: of two identical messages sent in the same minute
-    // the user may have removed only one.
-    let mut left: HashMap<String, usize> = HashMap::new();
-    for fingerprint in purged {
-        *left.entry(fingerprint).or_default() += 1;
-    }
-    let mut is_purged = |msg: &MessageRecord| match left.get_mut(&message_fingerprint_hex(msg)) {
-        Some(count) if *count > 0 => {
-            *count -= 1;
-            true
-        }
-        _ => false,
-    };
-    let mut dropped = 0usize;
+    let others = names_of_others(stored.iter(), members, &outcome.people);
+    let new: Vec<&MessageRecord> = outcome
+        .to_backfill
+        .iter()
+        .map(|(_, msg)| msg)
+        .chain(&outcome.to_append)
+        .collect();
+    let gone = purged.take(&new, &others);
+    let (backfill_gone, append_gone) = gone.split_at(outcome.to_backfill.len());
+    retain_others(&mut outcome.to_backfill, backfill_gone);
+    retain_others(&mut outcome.backfilled_from, backfill_gone);
+    retain_others(&mut outcome.to_append, append_gone);
+    retain_others(&mut outcome.appended_from, append_gone);
+    outcome.duplicate_count += gone.iter().filter(|gone| **gone).count();
+    Ok(())
+}
 
-    let backfill = std::mem::take(&mut outcome.to_backfill);
-    let backfilled_from = std::mem::take(&mut outcome.backfilled_from);
-    for (entry, from) in backfill.into_iter().zip(backfilled_from) {
-        if is_purged(&entry.1) {
-            dropped += 1;
-        } else {
-            outcome.to_backfill.push(entry);
-            outcome.backfilled_from.push(from);
-        }
-    }
-    let append = std::mem::take(&mut outcome.to_append);
-    let appended_from = std::mem::take(&mut outcome.appended_from);
-    for (msg, from) in append.into_iter().zip(appended_from) {
-        if is_purged(&msg) {
-            dropped += 1;
-        } else {
-            outcome.to_append.push(msg);
-            outcome.appended_from.push(from);
-        }
-    }
-    outcome.duplicate_count += dropped;
+fn retain_others<T>(items: &mut Vec<T>, gone: &[bool]) {
+    let mut gone = gone.iter();
+    items.retain(|_| !gone.next().copied().unwrap_or(false));
 }
 
 impl BackupStore {
@@ -282,8 +305,10 @@ impl BackupStore {
     }
 
     /// Bring a chat back from the trash. If the chat was backed up again in the meantime, the
-    /// trashed messages are merged into it.
+    /// trashed messages are merged into it; where they do not fit, the chat is put beside it
+    /// under a name of its own. Returns the identifier it has now.
     pub fn restore_chat(&self, trash_id: &str) -> Result<String> {
+        let _write = self.write_guard();
         self.ensure_unlocked()?;
         let src = self.trashed_chat_dir(trash_id)?;
         let trashed = self
@@ -291,35 +316,33 @@ impl BackupStore {
             .context("垃圾桶中的聊天室資料不完整，無法還原")?;
         let chat_dir = self.chat_dir(&trashed.chat_id);
 
-        if chat_dir.join("chat.json").is_file() || chat_dir.join("messages.jsonl").is_file() {
+        if self.holds_a_chat(&trashed.chat_id) {
             let log = MessageLog::load(&src, &self.cipher)?;
             let info = read_chat_info(&src, &self.cipher)?
                 .unwrap_or_else(|| recover_chat_info(&src, &log.records));
-            copy_missing_files(&src.join("media"), &chat_dir.join("media"))?;
-            copy_missing_files(&src.join(SCREENS_DIR), &chat_dir.join(SCREENS_DIR))?;
-            let runs = read_runs(&src, &self.cipher);
-            if !runs.is_empty() {
-                let mut all = read_runs(&chat_dir, &self.cipher);
-                runs.into_iter().for_each(|run| add_run(&mut all, run));
-                write_runs(&chat_dir, all, &self.cipher)?;
-            }
-            let mut purged = read_purged(&chat_dir, &self.cipher);
-            let before = purged.len();
-            purged.extend(read_purged(&src, &self.cipher));
-            if purged.len() != before {
-                self.cipher.write_file(
-                    &chat_dir.join(PURGED_FILE),
-                    serde_json::to_string(&purged)?.as_bytes(),
-                )?;
-            }
-            self.ingest_history_backfill(info, log.records)?;
-            let _write = self.write_guard();
+            let back = Returning {
+                info,
+                records: log.records,
+                runs: read_runs(&src, &self.cipher)?,
+                purged: read_purged(&src, &self.cipher)?,
+                wanted_again: false,
+            };
+            let restored = self.bring_back(back, |rel| {
+                let path = src.join(rel);
+                path.is_file()
+                    .then(|| self.cipher.read_file(&path))
+                    .transpose()
+            })?;
+            let dest = self.chat_dir(&restored.chat_id);
+            copy_missing_files(&src.join("media"), &dest.join("media"))?;
             fs::remove_dir_all(&src)?;
-            info!("Merged trashed chat {trash_id} into the chat that was backed up again");
-            return Ok(trashed.chat_id);
+            info!(
+                "Restored trashed chat {trash_id} into {}, beside or into the one backed up again",
+                restored.chat_id
+            );
+            return Ok(restored.chat_id);
         }
 
-        let _write = self.write_guard();
         let backup_dir = self.backup_dir();
         let cipher = self.cipher.clone();
         let chat_id = trashed.chat_id.clone();
@@ -348,6 +371,9 @@ impl BackupStore {
         let _write = self.write_guard();
         self.ensure_unlocked()?;
         let dir = self.trashed_chat_dir(trash_id)?;
+        let mut files = Vec::new();
+        crate::walk_files(&dir.join("media"), &mut files)?;
+        self.remove_saved_copies(&files);
         fs::remove_dir_all(&dir).with_context(|| format!("無法刪除 {}", dir.display()))?;
         info!("Removed trashed chat {trash_id} for good");
         Ok(())
@@ -440,8 +466,8 @@ impl BackupStore {
             return Ok(0);
         }
 
-        let mut purged = read_purged(&chat_dir, &self.cipher);
-        purged.extend(gone.iter().map(message_fingerprint_hex));
+        let mut purged = read_purged(&chat_dir, &self.cipher)?;
+        gone.iter().for_each(|m| purged.add(m));
         // A picture of the screen shows the message as well, so it goes with it.
         let shown: HashSet<String> = screens_of(&gone).into_iter().map(str::to_string).collect();
         let mut without_screens: Vec<(String, String)> = Vec::new();
@@ -475,11 +501,9 @@ impl BackupStore {
         let cipher = self.cipher.clone();
         self.commit_canonical(
             || {
-                cipher.write_file(
-                    &chat_dir.join(PURGED_FILE),
-                    serde_json::to_string(&purged)?.as_bytes(),
-                )?;
+                write_purged(&chat_dir, &cipher, &purged)?;
                 log.rewrite(&cipher)?;
+                self.remove_saved_copies(&orphaned);
                 for file in &orphaned {
                     if let Err(err) = fs::remove_file(file)
                         && err.kind() != std::io::ErrorKind::NotFound
@@ -503,6 +527,43 @@ impl BackupStore {
             },
         )?;
         Ok(gone.len())
+    }
+
+    /// What LINE saved itself stays in a folder of the backup under LINE's own name. What is
+    /// removed for good goes from there as well: these files are about to be removed.
+    fn remove_saved_copies(&self, files: &[PathBuf]) {
+        let mut saved = Vec::new();
+        if crate::walk_files(&self.backup_dir().join(LINE_SAVED_DIR), &mut saved).is_err()
+            || saved.is_empty()
+        {
+            return;
+        }
+        let digest = |path: &Path| Some(sha256_hex(&self.cipher.read_file(path).ok()?));
+        let mut by_size: HashMap<u64, Vec<(PathBuf, Option<String>)>> = HashMap::new();
+        for path in saved {
+            let size = VaultCipher::plain_len(&path);
+            by_size.entry(size).or_default().push((path, None));
+        }
+        for file in files {
+            let Some(same_size) = by_size.get_mut(&VaultCipher::plain_len(file)) else {
+                continue;
+            };
+            let Some(gone) = digest(file) else {
+                continue;
+            };
+            same_size.retain_mut(|(path, known)| {
+                if known.is_none() {
+                    *known = digest(path);
+                }
+                if known.as_deref() != Some(gone.as_str()) {
+                    return true;
+                }
+                if let Err(err) = fs::remove_file(&*path) {
+                    warn!("Could not remove {}: {err}", path.display());
+                }
+                false
+            });
+        }
     }
 
     fn chats_with_trashed_messages(&self, before_epoch_ms: Option<i64>) -> Result<Vec<String>> {

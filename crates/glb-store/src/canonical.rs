@@ -4,6 +4,7 @@ use crate::crypto::VaultCipher;
 use anyhow::{Context, Result};
 use chrono::Local;
 use glb_model::{ChatInfo, MessageRecord};
+use serde::{Serialize, de::DeserializeOwned};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Cursor, Write};
@@ -75,6 +76,43 @@ fn preserve_damaged_copy(path: &Path) -> Result<()> {
         copy.display()
     );
     Ok(())
+}
+
+/// Read one of the notes beside the messages of a chat. The outer error is a file that is there
+/// and cannot be reached, the inner one a damaged file, with what can be read of it.
+pub(crate) fn read_note<T: DeserializeOwned + Default>(
+    path: &Path,
+    cipher: &VaultCipher,
+) -> Result<std::result::Result<T, String>> {
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Ok(T::default())),
+        Err(err) => return Err(err).with_context(|| format!("無法讀取 {}", path.display())),
+    };
+    let bytes = match cipher.decrypt_bytes(&raw) {
+        Ok(bytes) => bytes,
+        Err(err) if cipher.is_locked() => return Err(err),
+        Err(err) => {
+            warn!("Ignoring damaged {}: {err}", path.display());
+            return Ok(Err(String::new()));
+        }
+    };
+    Ok(serde_json::from_slice(&bytes).map_err(|err| {
+        warn!("Ignoring damaged {}: {err}", path.display());
+        String::from_utf8_lossy(&bytes).into_owned()
+    }))
+}
+
+/// Write such a note. A damaged one is kept beside it.
+pub(crate) fn write_note<T: Serialize + DeserializeOwned + Default>(
+    path: &Path,
+    note: &T,
+    cipher: &VaultCipher,
+) -> Result<()> {
+    if read_note::<T>(path, cipher)?.is_err() {
+        preserve_damaged_copy(path)?;
+    }
+    cipher.write_file(path, serde_json::to_string_pretty(note)?.as_bytes())
 }
 
 /// Read `chat.json` (decrypting transparently when vault encryption is enabled).

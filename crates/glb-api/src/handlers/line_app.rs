@@ -5,7 +5,7 @@
 //! the same messages are recognised whichever way they came.
 
 use super::line_version::{self, Outcome, VersionCheck};
-use super::transcripts::{Folders, KEPT_FOLDER, take_in};
+use super::transcripts::{Folders, take_in};
 use crate::AppState;
 use crate::error::ApiError;
 use anyhow::{Context, Result, bail};
@@ -46,6 +46,12 @@ pub(crate) struct Run {
     pub chats_unread: usize,
     /// The run ended early because LINE's memory was nearly used up.
     pub line_was_full: bool,
+    /// Chats whose reading broke off before it met what was read of them earlier.
+    pub chats_cut_short: usize,
+    /// The user ended the run.
+    pub stopped: bool,
+    /// Messages that were read and not stored, because they fit nowhere into the chat.
+    pub messages_left_out: usize,
     /// What came of trying out a version of LINE that is new here, where there was one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version_check: Option<VersionCheck>,
@@ -67,6 +73,61 @@ pub(crate) struct Status {
     pub run: Option<Run>,
     /// When the last run that ended without an error ended.
     pub last_success: Option<DateTime<FixedOffset>>,
+    /// The last run after which nothing was left unread.
+    #[serde(skip)]
+    whole: Option<WholeRun>,
+}
+
+/// A run that read all there was since the one before it. The next one has to look back no
+/// further than to when it began.
+#[derive(Debug, Clone)]
+struct WholeRun {
+    began: DateTime<FixedOffset>,
+    /// What was asked for: of other chats, or read another way, nothing is known.
+    asked: String,
+}
+
+impl Run {
+    /// Whether every chat that was asked for was read and taken in.
+    fn read_everything(&self) -> bool {
+        self.error.is_none()
+            && !self.stopped
+            && !self.line_was_full
+            && self.failed_chats + self.chats_not_read + self.chats_unread + self.chats_cut_short
+                == 0
+    }
+}
+
+/// Whether a run of these limits, begun then, leaves nothing unread that `before` did not
+/// read either.
+fn covers(limits: Limits, began: DateTime<FixedOffset>, before: Option<&WholeRun>) -> bool {
+    limits.max_chats.is_none()
+        && limits.days.is_none_or(|days| {
+            let back_to = began - chrono::Duration::days(i64::from(days.min(100_000)));
+            before.is_some_and(|before| back_to <= before.began)
+        })
+}
+
+/// What a backup by this configuration is asked to read.
+fn asked_for(config: &CollectorConfig) -> String {
+    let arguments = config
+        .line_app_devices_in_use()
+        .into_iter()
+        .flat_map(|device| {
+            let config = config_of(config, device);
+            reader_arguments(&config, Path::new(""), Limits::default(), None, None)
+        });
+    arguments.collect::<Vec<_>>().join("\n")
+}
+
+/// The configuration for one of the devices that are read.
+fn config_of(config: &CollectorConfig, device: LineAppDevice) -> CollectorConfig {
+    let mut config = config.clone();
+    config.line_app_device = device;
+    if device == LineAppDevice::Android && !config.line_app_android_methods.is_empty() {
+        config.line_app_methods = config.line_app_android_methods.clone();
+    }
+    config
 }
 
 /// The state of backups from the LINE app, shared by the API and the schedule.
@@ -178,6 +239,10 @@ fn ways_to_read(config: &CollectorConfig) -> Vec<LineAppMethod> {
             ways.push(*way);
         }
     }
+    // Reading everything from pictures is only there alone: the reader refuses it beside others.
+    if ways.len() > 1 {
+        ways.retain(|way| *way != LineAppMethod::Ocr);
+    }
     if ways.is_empty() {
         ways.push(LineAppMethod::Auto);
     }
@@ -279,7 +344,7 @@ fn kept_folder(state: &AppState, device: LineAppDevice) -> Option<PathBuf> {
         state
             .store()
             .backup_dir()
-            .join(KEPT_FOLDER)
+            .join(glb_store::LINE_SAVED_DIR)
             .join(Local::now().format("%Y%m%d-%H%M%S").to_string()),
     )
 }
@@ -297,11 +362,7 @@ async fn run_reader(state: &AppState, line_app: &LineApp, limits: Limits) -> Res
     let config = state.collector().status().config;
     let mut failure = None;
     for device in config.line_app_devices_in_use() {
-        let mut config = config.clone();
-        config.line_app_device = device;
-        if device == LineAppDevice::Android && !config.line_app_android_methods.is_empty() {
-            config.line_app_methods = config.line_app_android_methods.clone();
-        }
+        let config = config_of(&config, device);
         if let Err(error) = run_device(state, line_app, limits, &config).await {
             tracing::warn!("Backup from the LINE app ({device:?}) failed: {error:#}");
             failure.get_or_insert(error);
@@ -310,6 +371,7 @@ async fn run_reader(state: &AppState, line_app: &LineApp, limits: Limits) -> Res
             .stopped
             .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
+            line_app.lock().run.get_or_insert_default().stopped = true;
             break;
         }
     }
@@ -491,6 +553,7 @@ async fn run_device(
             let taken = take_in(
                 state,
                 Folders {
+                    device,
                     out: &folder,
                     kept: kept.as_deref(),
                 },
@@ -510,6 +573,8 @@ async fn run_device(
                     run.chats = chats_before + by_way.values().max().copied().unwrap_or(0);
                     run.messages_added += taken.messages;
                     run.files_added += taken.files;
+                    run.messages_left_out += taken.left_out;
+                    run.chats_cut_short += usize::from(taken.cut_short);
                 }
                 Err(error) => {
                     run.failed_chats += 1;
@@ -567,6 +632,8 @@ async fn run_device(
 /// Start a run in the background, unless one is running.
 fn start(state: &AppState, limits: Limits) -> bool {
     let line_app = Arc::clone(&state.line_app);
+    let began = Local::now().fixed_offset();
+    let asked = asked_for(&state.collector().status().config);
     {
         let mut status = line_app.lock();
         if status.running {
@@ -574,7 +641,7 @@ fn start(state: &AppState, limits: Limits) -> bool {
         }
         status.running = true;
         status.run = Some(Run {
-            started_at: Some(Local::now().fixed_offset()),
+            started_at: Some(began),
             ..Run::default()
         });
     }
@@ -582,7 +649,8 @@ fn start(state: &AppState, limits: Limits) -> bool {
     tokio::spawn(async move {
         let outcome = run_reader(&state, &line_app, limits).await;
         let now = Local::now().fixed_offset();
-        let mut status = line_app.lock();
+        let mut guard = line_app.lock();
+        let status = &mut *guard;
         status.running = false;
         status.paused = false;
         let run = status.run.get_or_insert_with(Run::default);
@@ -602,7 +670,19 @@ fn start(state: &AppState, limits: Limits) -> bool {
                 run.error = Some(format!("{error:#}"));
             }
         }
-        drop(status);
+        if run.messages_left_out > 0 {
+            tracing::warn!(
+                "{} message(s) were read and not stored: they fit nowhere into their chats",
+                run.messages_left_out
+            );
+        }
+        let before = status.whole.take_if(|whole| whole.asked == asked);
+        status.whole = if run.read_everything() && covers(limits, began, before.as_ref()) {
+            Some(WholeRun { began, asked })
+        } else {
+            before
+        };
+        drop(guard);
         if line_app
             .again
             .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -613,13 +693,19 @@ fn start(state: &AppState, limits: Limits) -> bool {
     true
 }
 
-/// How many days back a scheduled run looks: since the last one that worked, with a day to
-/// spare; everything the first time.
+/// How many days back a run looks that the user gave no days for: to the last one that left
+/// nothing unread, with a day to spare; everything where there was none.
+fn look_back(status: &Status, config: &CollectorConfig, now: DateTime<FixedOffset>) -> Option<u32> {
+    let whole = status.whole.as_ref()?;
+    (whole.asked == asked_for(config)).then_some(())?;
+    days_since(Some(whole.began), now)
+}
+
 fn days_since(
-    last_success: Option<DateTime<FixedOffset>>,
+    last_whole_run: Option<DateTime<FixedOffset>>,
     now: DateTime<FixedOffset>,
 ) -> Option<u32> {
-    let last = last_success?;
+    let last = last_whole_run?;
     let days = (now - last).num_days().max(0) + 1;
     Some(u32::try_from(days).unwrap_or(u32::MAX))
 }
@@ -636,7 +722,7 @@ pub(crate) async fn schedule(state: AppState) {
         {
             continue;
         }
-        let (due, last_success) = {
+        let (due, days) = {
             let status = state.line_app.lock();
             let last_try = status
                 .run
@@ -645,14 +731,14 @@ pub(crate) async fn schedule(state: AppState) {
             let interval = chrono::Duration::minutes(i64::from(config.interval_minutes.max(5)));
             (
                 !status.running && last_try.is_none_or(|at| now - at >= interval),
-                status.last_success,
+                look_back(&status, &config, now),
             )
         };
         if due && reader_path().is_some() {
             start(
                 &state,
                 Limits {
-                    days: days_since(last_success, now),
+                    days,
                     max_chats: None,
                     unchecked: false,
                 },
@@ -727,9 +813,11 @@ pub(crate) async fn restart(State(state): State<AppState>) -> Result<Json<Status
         ))
         .into_bad_request());
     }
-    let (running, last_success) = {
+    let config = state.collector().status().config;
+    let (running, days) = {
         let status = state.line_app.lock();
-        (status.running, status.last_success)
+        let days = look_back(&status, &config, Local::now().fixed_offset());
+        (status.running, days)
     };
     if running {
         state
@@ -741,7 +829,7 @@ pub(crate) async fn restart(State(state): State<AppState>) -> Result<Json<Status
         start(
             &state,
             Limits {
-                days: days_since(last_success, Local::now().fixed_offset()),
+                days,
                 max_chats: None,
                 unchecked: false,
             },
@@ -852,6 +940,13 @@ mod tests {
         );
         config.line_app_device = LineAppDevice::Android;
         assert!(told(&config).contains("--method export,files,picture "));
+        // `ocr` is only there alone.
+        let mut both = config.clone();
+        both.line_app_device = LineAppDevice::Android;
+        both.line_app_methods = vec![LineAppMethod::Ocr, LineAppMethod::Screen];
+        assert!(told(&both).contains("--method screen"));
+        both.line_app_methods = vec![LineAppMethod::Ocr];
+        assert!(told(&both).contains("--method ocr"));
         // What only a phone has is the best that works on a computer.
         config.line_app_device = LineAppDevice::Computer;
         config.line_app_methods = vec![LineAppMethod::Files];

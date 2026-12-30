@@ -29,6 +29,7 @@ export function CoverageCard({ chats }: { chats: ChatSummary[] }) {
     if (back) notes.push(back);
     const gaps = coverage ? coverage.gaps.length + coverage.gaps_elsewhere : 0;
     if (gaps > 0) notes.push(t.coverageGaps.replace('{n}', String(gaps)));
+    if (coverage?.by_name_only) notes.push(t.coverageByName);
     if (differing_count > 0) {
       notes.push(t.coverageDiffering.replace('{n}', String(differing_count)));
     }

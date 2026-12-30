@@ -26,6 +26,8 @@ export function TrashPage({ refreshKey, onChanged }: TrashPageProps) {
   const { t, run, load } = useApp();
   const [listing, setListing] = useState<TrashListing | null>(null);
   const [pending, setPending] = useState<Pending | null>(null);
+  /** The title of a chat that did not fit the one there and was put beside it. */
+  const [beside, setBeside] = useState<string | null>(null);
 
   const reload = useCallback(async () => setListing(await api.listTrash()), []);
   useEffect(() => {
@@ -70,6 +72,12 @@ export function TrashPage({ refreshKey, onChanged }: TrashPageProps) {
       </div>
       <p className="trash-hint">{t.trashHint.replace('{days}', String(days))}</p>
 
+      {beside && (
+        <p role="status" className="trash-hint">
+          {t.trashBeside.replace('{title}', beside)}
+        </p>
+      )}
+
       {listing && isEmpty && <div className="card trash-empty">{t.trashNothing}</div>}
 
       {chats.length > 0 && (
@@ -91,7 +99,12 @@ export function TrashPage({ refreshKey, onChanged }: TrashPageProps) {
                 <button
                   type="button"
                   className="btn btn-sm"
-                  onClick={() => void act(() => api.restoreTrashedChat(chat.trash_id))}
+                  onClick={() =>
+                    void act(async () => {
+                      const restored = await api.restoreTrashedChat(chat.trash_id);
+                      setBeside(restored.chat_id === chat.chat_id ? null : chat.title);
+                    })
+                  }
                 >
                   <RotateCcw size={13} />
                   {t.trashRestore}

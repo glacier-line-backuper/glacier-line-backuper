@@ -38,10 +38,11 @@ LINE 擴充功能的畫面結構可能隨版本改變。讀取畫面用的選擇
 │   ├── readings.json             哪個來源在何時讀過、讀到哪裡、哪裡可能缺漏
 │   ├── screens/…                 保留下來的讀取畫面（選用）
 │   ├── media/YYYY/MM/…           原始媒體檔
-│   └── purged.json               已永久刪除訊息的指紋（避免再次備份回來）
+│   └── purged.json               已永久刪除訊息的指紋，每個來源的說法各一（避免再次備份回來）
 ├── stickers/…                    去重後共用的貼圖
 ├── avatars/…                     成員大頭貼
 ├── trash/<chat_id>__<時間>/       已刪除的聊天室（30 天後清除）
+├── line-saved/…                  LINE（Windows）自己另存的照片與影片
 └── archives.json                 冷儲存設定與已封存月份
 ```
 

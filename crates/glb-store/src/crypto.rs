@@ -187,6 +187,23 @@ impl VaultCipher {
         *self.state.write().unwrap_or_else(PoisonError::into_inner) = next;
     }
 
+    /// How long the content of a file is, encrypted or not.
+    pub(crate) fn plain_len(path: &Path) -> u64 {
+        use std::io::Read;
+        let len = fs::metadata(path).map_or(0, |meta| meta.len());
+        let mut head = [0u8; MAGIC.len()];
+        let is_encrypted = fs::File::open(path)
+            .and_then(|mut file| file.read_exact(&mut head))
+            .is_ok()
+            && head == *MAGIC;
+        let added = MAGIC.len() + NONCE_LEN + AES_256_GCM.tag_len();
+        if is_encrypted {
+            len.saturating_sub(added as u64)
+        } else {
+            len
+        }
+    }
+
     pub(crate) fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
         let raw = fs::read(path).with_context(|| format!("無法讀取 {}", path.display()))?;
         self.decrypt_bytes(&raw)

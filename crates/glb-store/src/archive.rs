@@ -23,13 +23,14 @@
 //! open the archive with the backup's password alone: the archive's own key, wrapped with the
 //! key that the password gives.
 
+use crate::bring_back::Returning;
 use crate::canonical::{MessageLog, read_chat_info, sanitize_path_segment};
 use crate::crypto::{ArchiveKeyHeader, VaultCipher, decrypt_strict, encrypt_with_key};
-use crate::readings::{READINGS_FILE, add_run, index_coverage, read_runs, screens_of, write_runs};
-use crate::trash::forget_purged;
+use crate::readings::{READINGS_FILE, read_runs, screens_of};
 use crate::{BackupStore, chat_dirs, recover_chat_info};
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, FixedOffset, Local};
+use chrono::{DateTime, FixedOffset, Local, Months, NaiveDate};
+use glb_dedup::Purged;
 use glb_model::{ChatInfo, MessageRecord, Reading, ReadingRun};
 use ring::aead::LessSafeKey;
 use serde::{Deserialize, Serialize};
@@ -42,7 +43,7 @@ use zip::CompressionMethod;
 use zip::write::SimpleFileOptions;
 
 /// Kept in the backup folder: where archives go and which months have one.
-const STATE_FILE: &str = "archives.json";
+pub(crate) const STATE_FILE: &str = "archives.json";
 const MANIFEST: &str = "archive.json";
 const FORMAT: &str = "glb-archive";
 const KEY_ENTRY: &str = "glb-archive-key.json";
@@ -207,6 +208,9 @@ pub struct ArchiveImport {
     pub chats: usize,
     pub messages_in_archive: usize,
     pub messages_added: usize,
+    /// Chats that did not fit the one here and were put beside it under a name of their own.
+    #[serde(default)]
+    pub beside: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -230,6 +234,39 @@ struct ManifestChat {
 
 fn month_of(msg: &MessageRecord) -> String {
     msg.timestamp.format("%Y-%m").to_string()
+}
+
+/// What of these runs is of one month: an archive knows nothing of the time around it.
+fn runs_of_month(runs: Vec<ReadingRun>, month: &str, messages: usize) -> Vec<ReadingRun> {
+    let bounds = |offset: FixedOffset| {
+        let first = NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d").ok()?;
+        let at = |day: NaiveDate| {
+            let midnight = day.and_hms_opt(0, 0, 0)?;
+            midnight.and_local_timezone(offset).single()
+        };
+        Some((at(first)?, at(first.checked_add_months(Months::new(1))?)?))
+    };
+    runs.into_iter()
+        .filter_map(|mut run| {
+            let (start, end) = bounds(*run.from.offset())?;
+            if run.to < start || run.from >= end {
+                return None;
+            }
+            if run.from < start {
+                run.from = start;
+                run.reached_start = Some(false);
+                run.ended = None;
+            }
+            run.to = run.to.min(end);
+            run.messages = run.messages.min(messages);
+            run.gaps.retain(|gap| gap.before > start && gap.after < end);
+            for gap in &mut run.gaps {
+                gap.after = gap.after.max(start);
+                gap.before = gap.before.min(end);
+            }
+            Some(run)
+        })
+        .collect()
 }
 
 fn is_month(text: &str) -> bool {
@@ -655,7 +692,7 @@ impl BackupStore {
                 jsonl.push(b'\n');
             }
             out.put(format!("{base}/messages.jsonl"), &jsonl, true)?;
-            let runs = read_runs(&dir, &self.cipher);
+            let runs = runs_of_month(read_runs(&dir, &self.cipher)?, month, records.len());
             if !runs.is_empty() {
                 out.put(
                     format!("{base}/{READINGS_FILE}"),
@@ -841,39 +878,27 @@ impl BackupStore {
                     self.cipher.write_file(&dest, &reader.read(name)?)?;
                 }
             }
-            for chat in &archived.chats {
-                let chat_dir = self.chat_dir(&chat.info.chat_id);
-                for name in &chat.media {
-                    let Some(rel) = name.strip_prefix(&chat.base).and_then(plain_relative) else {
-                        continue;
-                    };
-                    let dest = chat_dir.join(rel);
-                    if !dest.exists() {
-                        self.cipher.write_file(&dest, &reader.read(name)?)?;
-                    }
-                }
-                forget_purged(&chat_dir, &self.cipher, &chat.records)?;
-            }
         }
         for chat in archived.chats {
             result.chats += 1;
             result.messages_in_archive += chat.records.len();
-            let chat_id = chat.info.chat_id.clone();
-            let outcome = self.ingest_history_backfill(chat.info, chat.records)?;
-            if !chat.runs.is_empty() {
-                let _write = self.write_guard();
-                let chat_dir = self.chat_dir(&chat_id);
-                let mut runs = read_runs(&chat_dir, &self.cipher);
-                for run in chat.runs {
-                    if !runs.contains(&run) {
-                        add_run(&mut runs, run);
-                    }
-                }
-                write_runs(&chat_dir, runs, &self.cipher)?;
-                let records = MessageLog::load(&chat_dir, &self.cipher)?.records;
-                index_coverage(&self.conn(), &chat_id, &chat_dir, &records, &self.cipher)?;
-            }
-            result.messages_added += outcome.result.appended_count;
+            let here = chat.info.chat_id.clone();
+            let back = Returning {
+                runs: runs_of_month(chat.runs, &archived.month, chat.records.len()),
+                info: chat.info,
+                records: chat.records,
+                purged: Purged::default(),
+                wanted_again: true,
+            };
+            let _write = self.write_guard();
+            let brought = self.bring_back(back, |rel| {
+                chat.files
+                    .contains(rel)
+                    .then(|| reader.read(&format!("{}{rel}", chat.base)))
+                    .transpose()
+            })?;
+            result.messages_added += brought.outcome.result.appended_count;
+            result.beside += usize::from(brought.chat_id != here);
         }
         if let Some(entry) = state.entries.iter_mut().find(|e| e.month == archived.month) {
             entry.removed_local = false;
@@ -898,8 +923,6 @@ struct ArchivedChat {
     base: String,
     /// Chat-relative paths (`media/...`, `screens/...`, `stickers/...`) of the files the archive holds.
     files: HashSet<String>,
-    /// The names of this chat's `media/...` and `screens/...` entries.
-    media: Vec<String>,
 }
 
 /// What an archive holds, without the content of its media files.
@@ -1063,7 +1086,6 @@ impl ArchiveReader {
                 records,
                 base,
                 files,
-                media,
             });
         }
         Ok(Archived {

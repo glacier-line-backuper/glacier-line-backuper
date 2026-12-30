@@ -643,7 +643,8 @@ fn call_tool(store: &BackupStore, name: &str, args: &Value) -> Result<String> {
                 .iter()
                 .map(|m| m.display_name.as_str())
                 .collect();
-            let coverage = ChatCoverage::of(&store.reading_runs(chat_id)?)
+            let coverage = store
+                .coverage_of(chat_id)?
                 .as_ref()
                 .and_then(coverage_note)
                 .map(|note| format!("完整度：{note}\n"))
@@ -765,6 +766,9 @@ fn coverage_note(coverage: &ChatCoverage) -> Option<String> {
             "讀到 {} 上的 LINE 所存的最早一則{day}，手機上可能有更早的",
             platform.as_str()
         ));
+    }
+    if coverage.by_name_only {
+        notes.push("有些內容只依聊天名稱歸到這裡，沒有共同的訊息可以確認是同一個聊天".to_string());
     }
     let gaps = coverage.gaps.len() + coverage.gaps_elsewhere;
     if gaps > 0 {
@@ -1035,6 +1039,7 @@ mod tests {
                 before: at("2026-03-14T07:00:00+08:00"),
             }],
             gaps_elsewhere: 1,
+            by_name_only: false,
         });
         assert_eq!(
             note.unwrap(),

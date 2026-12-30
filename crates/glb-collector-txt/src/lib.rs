@@ -25,6 +25,9 @@ pub struct ParsedTxtChat {
     /// A line in the head says that the chat was not read whole: the file is not LINE's own but
     /// of a program that reads the window and writes the same format.
     pub incomplete: bool,
+    /// Only LINE for a computer puts blanks between time, name and text; that of a phone puts
+    /// tabs there.
+    pub from_a_computer: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -153,6 +156,9 @@ pub fn parse_line_txt(
         .find_map(save_date);
     let incomplete = head.clone().any(is_incomplete_line);
 
+    let mut with_blanks = false;
+    let mut with_tabs = false;
+
     // Pass 2: Build messages sequentially
     let mut current_date: Option<NaiveDate> = None;
     let mut draft_messages: Vec<(NaiveDateTime, String, String, bool)> = Vec::new(); // (dt, sender, body, is_system)
@@ -182,6 +188,7 @@ pub fn parse_line_txt(
         if let Some(date) = current_date {
             if let Some((time, sep, rest)) = parse_time_prefix(line) {
                 if sep == "\t" {
+                    with_tabs = true;
                     let dt = NaiveDateTime::new(date, time);
                     if let Some((sender, body)) = rest.split_once('\t') {
                         draft_messages.push((
@@ -203,6 +210,7 @@ pub fn parse_line_txt(
                 } else if let Some((sender, body)) =
                     split_space_sender(rest, &known_senders, &hints)
                 {
+                    with_blanks = true;
                     let dt = NaiveDateTime::new(date, time);
                     draft_messages.push((dt, sender, body, false));
                     continue;
@@ -322,6 +330,7 @@ pub fn parse_line_txt(
         messages,
         saved_on,
         incomplete,
+        from_a_computer: with_blanks && !with_tabs,
     })
 }
 

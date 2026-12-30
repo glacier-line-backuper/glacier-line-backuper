@@ -51,13 +51,15 @@ pub(crate) fn merge_txt(existing: &[MessageRecord], incoming: Vec<MessageRecord>
     };
     let mut backfills: Vec<(usize, usize, MessageRecord)> = Vec::new();
     let mut seq = next_seq(existing);
-    // Position right after the stored counterpart of the previous incoming message.
+    // Where the previous incoming message stands, for the next to stand behind it, with its time.
     let mut follow: Option<(i64, usize)> = None;
+    let mut follow_time: Option<DateTime<FixedOffset>> = None;
 
     for (idx, mut msg) in incoming.into_iter().enumerate() {
         let minute = minute_key(&msg);
         if let Some(pos) = matches.existing_for(idx) {
             follow = Some((minute, pos + 1));
+            follow_time = Some(existing[pos].timestamp);
             out.duplicate_count += 1;
             out.matched.push((msg, pos));
             out.matched_from.push(idx);
@@ -76,6 +78,28 @@ pub(crate) fn merge_txt(existing: &[MessageRecord], incoming: Vec<MessageRecord>
             _ => next_in_minute[idx]
                 .unwrap_or_else(|| existing.partition_point(|m| minute_key(m) <= minute)),
         };
+        if !msg.time_is_told() {
+            // Its time is a guess: one that fits where it stands, or the next time the chat is
+            // put in order it would go somewhere else.
+            let behind = follow_time
+                .into_iter()
+                .chain(
+                    position
+                        .checked_sub(1)
+                        .map(|before| existing[before].timestamp),
+                )
+                .max();
+            if let Some(before) = behind.filter(|before| msg.timestamp < *before) {
+                msg.timestamp = before;
+            }
+            if let Some(next) = existing.get(position)
+                && next.timestamp < msg.timestamp
+            {
+                msg.timestamp = next.timestamp;
+            }
+        }
+        follow = Some((minute_key(&msg), position));
+        follow_time = Some(msg.timestamp);
         if position >= existing.len() {
             msg.seq = seq;
             seq += 1;

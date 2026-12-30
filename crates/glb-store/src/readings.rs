@@ -3,13 +3,15 @@
 //!
 //! What each source said of a message is in the message itself, see [`glb_model::Reading`].
 
-use crate::canonical::{MessageLog, sanitize_filename, sanitize_path_segment};
+use crate::canonical::{
+    MessageLog, read_note, sanitize_filename, sanitize_path_segment, write_note,
+};
 use crate::crypto::VaultCipher;
 use crate::{BackupStore, SearchFilter, sha256_hex};
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, FixedOffset};
 use glb_model::{
-    ChatCoverage, MessageRecord, MessageType, Reading, ReadingRun, sniff_mime_from_bytes,
+    ChatCoverage, MessageRecord, MessageType, Reading, ReadingGap, ReadingRun,
+    sniff_mime_from_bytes,
 };
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -27,17 +29,11 @@ struct ReadingsFile {
     runs: Vec<ReadingRun>,
 }
 
-pub(crate) fn read_runs(chat_dir: &Path, cipher: &VaultCipher) -> Vec<ReadingRun> {
-    let path = chat_dir.join(READINGS_FILE);
-    if !path.is_file() {
-        return Vec::new();
-    }
-    cipher
-        .read_file(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<ReadingsFile>(&bytes).ok())
-        .map(|file| file.runs)
-        .unwrap_or_default()
+/// The runs noted for a chat. A file that is there but cannot be reached is an error, or the
+/// next run would be written in place of all of them; of a damaged one nothing is known.
+pub(crate) fn read_runs(chat_dir: &Path, cipher: &VaultCipher) -> Result<Vec<ReadingRun>> {
+    let read: Option<ReadingsFile> = read_note(&chat_dir.join(READINGS_FILE), cipher)?.ok();
+    Ok(read.map(|file| file.runs).unwrap_or_default())
 }
 
 pub(crate) fn write_runs(
@@ -45,9 +41,10 @@ pub(crate) fn write_runs(
     runs: Vec<ReadingRun>,
     cipher: &VaultCipher,
 ) -> Result<()> {
-    cipher.write_file(
+    write_note(
         &chat_dir.join(READINGS_FILE),
-        serde_json::to_string_pretty(&ReadingsFile { runs })?.as_bytes(),
+        &ReadingsFile { runs },
+        cipher,
     )
 }
 
@@ -56,8 +53,12 @@ pub(crate) fn write_runs(
 pub(crate) fn add_run(runs: &mut Vec<ReadingRun>, mut new: ReadingRun) {
     let mut kept = Vec::with_capacity(runs.len() + 1);
     for old in runs.drain(..) {
-        let meets = old.source == new.source && old.from <= new.to && new.from <= old.to;
+        let is_over = old.from <= new.to && new.from <= old.to;
+        let meets = old.source == new.source && is_over;
         if !meets {
+            let mut old = old;
+            // This one had messages in common with both.
+            old.by_name_only &= new.by_name_only || !is_over;
             kept.push(old);
             continue;
         }
@@ -97,12 +98,10 @@ pub(crate) fn add_run(runs: &mut Vec<ReadingRun>, mut new: ReadingRun) {
     *runs = kept;
 }
 
-/// What is known of how whole the chat is, given the first message that is kept.
-pub(crate) fn coverage(
-    runs: &[ReadingRun],
-    oldest: Option<DateTime<FixedOffset>>,
-) -> Option<ChatCoverage> {
+/// What is known of how whole the chat is, given the messages that are kept.
+pub(crate) fn coverage(runs: &[ReadingRun], records: &[MessageRecord]) -> Option<ChatCoverage> {
     let mut coverage = ChatCoverage::of(runs)?;
+    let oldest = records.iter().map(|m| m.timestamp).min();
     // The backup had older messages before readings were noted: nothing is known of them, and
     // "read back to" a later day would be wrong.
     if let (Some(back_to), Some(oldest)) = (coverage.read_back_to, oldest)
@@ -111,6 +110,33 @@ pub(crate) fn coverage(
         coverage.read_back_to = None;
         coverage.ended = None;
         coverage.whole = true;
+        // Where the readings have none of the messages that were here before, nobody read what
+        // lies between the two.
+        let run = runs.iter().min_by_key(|run| run.from)?;
+        let to = run.gaps.first().map_or(run.to, |gap| gap.after);
+        let was_here = |m: &&MessageRecord| match m.readings.as_slice() {
+            [] => true,
+            [only] => only.read_at.is_none(),
+            _ => true,
+        };
+        let meets = records
+            .iter()
+            .filter(|m| m.timestamp >= back_to && m.timestamp <= to)
+            .any(|m| was_here(&m));
+        let last_before = records
+            .iter()
+            .map(|m| m.timestamp)
+            .filter(|at| *at < back_to)
+            .max();
+        if let (false, Some(after)) = (meets, last_before) {
+            coverage.gaps.insert(
+                0,
+                ReadingGap {
+                    after,
+                    before: back_to,
+                },
+            );
+        }
     }
     Some(coverage)
 }
@@ -123,9 +149,8 @@ pub(crate) fn index_coverage(
     records: &[MessageRecord],
     cipher: &VaultCipher,
 ) -> Result<()> {
-    let runs = read_runs(chat_dir, cipher);
-    let oldest = records.iter().map(|m| m.timestamp).min();
-    let json = coverage(&runs, oldest)
+    let runs = read_runs(chat_dir, cipher)?;
+    let json = coverage(&runs, records)
         .map(|coverage| serde_json::to_string(&coverage))
         .transpose()?;
     conn.execute(
@@ -168,7 +193,7 @@ const NOBODY: [&str; 7] = [
 ];
 
 /// The identifier a chat gets that is only known by its title.
-fn id_of_title(title: &str) -> String {
+pub(crate) fn id_of_title(title: &str) -> String {
     let digest = Sha256::digest(title.trim().as_bytes());
     format!("chat_txt_{}", crate::to_hex(&digest[..8]))
 }
@@ -190,16 +215,25 @@ fn writers(messages: &[MessageRecord]) -> Option<String> {
     (!names.is_empty()).then(|| names.join("、"))
 }
 
+/// The stored chat a source read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMatch {
+    pub chat_id: String,
+    /// What it is called here.
+    pub title: String,
+    /// Nothing but the name says that it is this chat.
+    pub by_name_only: bool,
+}
+
 impl BackupStore {
     /// Which stored chat a source read that only knows the chat's title, and what that chat is
     /// called here. Several chats can have one title: two friends of the same name, and every
     /// chat whose members have all left. They are told apart by their messages. A second one is
     /// called `title (2)`, and one without members by who wrote in it.
-    pub fn chat_for_reading(
-        &self,
-        title: &str,
-        messages: &[MessageRecord],
-    ) -> Result<(String, String)> {
+    ///
+    /// Where the messages do not tell and only one chat has the title, it is taken to be that
+    /// one, and said so. Which of several is meant is not guessed: that is an error.
+    pub fn match_chat(&self, title: &str, messages: &[MessageRecord]) -> Result<ChatMatch> {
         self.ensure_unlocked()?;
         let title = title.trim();
         let nobody = NOBODY.iter().any(|name| title.eq_ignore_ascii_case(name));
@@ -239,18 +273,43 @@ impl BackupStore {
                 }
             }
         }
-        let mut possible = None;
+        let mut possible: Vec<(bool, ChatMatch)> = Vec::new();
         for (index, (id, name)) in candidates.into_iter().enumerate() {
             let stored = MessageLog::load(&self.chat_dir(&id), &self.cipher)?.records;
             match glb_dedup::fit(&stored, messages) {
-                glb_dedup::Fit::Same => return Ok((id, name)),
-                glb_dedup::Fit::Unknown if index < exact && !nobody && possible.is_none() => {
-                    possible = Some((id, name));
+                glb_dedup::Fit::Same => {
+                    return Ok(ChatMatch {
+                        chat_id: id,
+                        title: name,
+                        by_name_only: false,
+                    });
+                }
+                glb_dedup::Fit::Unknown if !nobody => {
+                    // One that was only once called so stands back behind those that are.
+                    let is_called_so = index >= exact || name.trim() == title;
+                    possible.push((
+                        is_called_so,
+                        ChatMatch {
+                            chat_id: id,
+                            title: name,
+                            by_name_only: !stored.is_empty() && !messages.is_empty(),
+                        },
+                    ));
                 }
                 _ => {}
             }
         }
-        if let Some(found) = possible {
+        if possible.iter().any(|(is_called_so, _)| *is_called_so) {
+            possible.retain(|(is_called_so, _)| *is_called_so);
+        }
+        if possible.len() > 1 {
+            let names: Vec<&str> = possible.iter().map(|(_, m)| m.title.as_str()).collect();
+            bail!(
+                "有幾個聊天都叫「{title}」（{}），從這次讀到的訊息看不出是哪一個。請指定完整的聊天名稱，或讀得更早一些",
+                names.join("、")
+            );
+        }
+        if let Some((_, found)) = possible.pop() {
             return Ok(found);
         }
         let first = match writers(messages) {
@@ -260,9 +319,20 @@ impl BackupStore {
         let mut names =
             std::iter::once(first.clone()).chain((2..).map(|n| format!("{first} ({n})")));
         let free = names
-            .find(|name| !taken.contains(name) && !self.chat_dir(&id_of_title(name)).exists())
+            .find(|name| !taken.contains(name) && !self.holds_a_chat(&id_of_title(name)))
             .context("no name is left for the chat")?;
-        Ok((id_of_title(&free), free))
+        Ok(ChatMatch {
+            chat_id: id_of_title(&free),
+            title: free,
+            by_name_only: false,
+        })
+    }
+
+    /// Whether there is a chat under an identifier: a folder alone is none, pictures are kept
+    /// before the messages they belong to.
+    pub(crate) fn holds_a_chat(&self, chat_id: &str) -> bool {
+        let dir = self.chat_dir(chat_id);
+        dir.join("chat.json").is_file() || dir.join("messages.jsonl").is_file()
     }
 
     /// The stored chats that hold several of the longer texts of these messages.
@@ -313,19 +383,24 @@ impl BackupStore {
         if !chat_dir.is_dir() {
             bail!("找不到聊天室 {chat_id}");
         }
-        let mut runs = read_runs(&chat_dir, &self.cipher);
+        let mut runs = read_runs(&chat_dir, &self.cipher)?;
         add_run(&mut runs, run);
         let records = MessageLog::load(&chat_dir, &self.cipher)?.records;
-        let oldest = records.iter().map(|m| m.timestamp).min();
-        let known = coverage(&runs, oldest);
+        let known = coverage(&runs, &records);
         write_runs(&chat_dir, runs, &self.cipher)?;
         index_coverage(&self.conn(), chat_id, &chat_dir, &records, &self.cipher)?;
         Ok(known)
     }
 
+    /// What is known of how whole a chat is.
+    pub fn coverage_of(&self, chat_id: &str) -> Result<Option<ChatCoverage>> {
+        let records = self.read_messages_jsonl_on_disk(chat_id)?;
+        Ok(coverage(&self.reading_runs(chat_id)?, &records))
+    }
+
     pub fn reading_runs(&self, chat_id: &str) -> Result<Vec<ReadingRun>> {
         self.ensure_unlocked()?;
-        Ok(read_runs(&self.chat_dir(chat_id), &self.cipher))
+        read_runs(&self.chat_dir(chat_id), &self.cipher)
     }
 
     /// Keep pictures of the screen for a chat. `run` names the reading they are from. Returns

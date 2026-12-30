@@ -15,6 +15,7 @@ mod anchor;
 mod fingerprint;
 mod leftovers;
 mod people;
+mod purged;
 mod txt_merge;
 
 use anchor::{detect_unsent_in_anchor, find_anchor_cut, tail_window};
@@ -22,6 +23,7 @@ use chrono::{DateTime, FixedOffset};
 use fingerprint::{Fingerprint, OccurrenceMatch, content_key, fingerprint, minute_key};
 use glb_model::{MessageRecord, MessageSource, MessageType};
 pub use people::People;
+pub use purged::Purged;
 use std::collections::HashSet;
 
 /// What identifies a message whatever collector recorded it (its minute, sender and content),
