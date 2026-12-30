@@ -130,6 +130,7 @@ export function ImportWidget({ onImported }: { onImported: () => Promise<void> }
               <button
                 className="btn btn-sm"
                 type="button"
+                style={{ flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 12 }}
                 onClick={() => openChat(r.chat_id)}
               >
                 {t.navChats} →

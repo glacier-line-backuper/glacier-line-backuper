@@ -14,6 +14,7 @@
   --accent-line: #06c755;
   --border: #e2e8f0;
   --highlight: #fef08a;
+  --danger: #c0392b;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -33,6 +34,7 @@
     --accent-line: #06c755;
     --border: #233047;
     --highlight: #713f12;
+    --danger: #f87171;
   }
 }
 
@@ -52,6 +54,7 @@
   --accent-line: #06c755;
   --border: #233047;
   --highlight: #713f12;
+  --danger: #f87171;
 }
 
 * {
