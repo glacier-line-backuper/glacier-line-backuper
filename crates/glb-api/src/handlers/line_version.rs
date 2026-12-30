@@ -155,13 +155,18 @@ impl Agreement {
             told().min().unwrap_or(i64::MAX)..=told().max().unwrap_or(i64::MIN)
         };
         let (held, seen) = (range(existing), range(&read));
+        let out = glb_dedup::merge_history_slice(existing, read);
+        // A device set to another time zone is not a LINE that is read wrongly.
+        let ahead = out.clock_off_minutes;
         let expected: Vec<usize> = (0..existing.len())
             .filter(|&at| {
                 let m = &existing[at];
-                talk(m) && m.deleted_at.is_none() && !m.unsent && seen.contains(&minute(m))
+                talk(m)
+                    && m.deleted_at.is_none()
+                    && !m.unsent
+                    && seen.contains(&(minute(m) + ahead))
             })
             .collect();
-        let out = glb_dedup::merge_history_slice(existing, read);
         let mut agreement = Self {
             expected: expected.len(),
             unknown: out
@@ -318,4 +323,29 @@ pub(super) async fn check(
         outcome = Outcome::Failed;
     }
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_of_another_time_zone_reads_well() {
+        let export = |hour: i64| {
+            let mut text = "[LINE] T的聊天記錄\n\n2026/12/20\n".to_string();
+            for i in 0..40 {
+                let minutes = hour * 60 + i * 20;
+                let (h, m) = (minutes / 60, minutes % 60);
+                text += &format!("{h:02}:{m:02}\t小安\t第{i}句話在這裡\n");
+            }
+            glb_collector_txt::parse_line_txt(&text, None, &Default::default())
+                .unwrap()
+                .messages
+        };
+        let held = export(9);
+        let read = export(1)[20..].to_vec();
+        let agreement = Agreement::between(&held, read);
+        assert!(agreement.tells() && agreement.is_good(), "{agreement:?}");
+        assert_eq!(agreement.found, 20);
+    }
 }

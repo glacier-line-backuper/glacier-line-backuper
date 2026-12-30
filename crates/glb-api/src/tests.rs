@@ -1166,6 +1166,15 @@ exit 1
     assert_eq!(anyway["error"], Value::Null);
     assert_eq!(anyway["version_check"], Value::Null);
 
+    // A chat that shows no last message is not opened, so that there is nothing to compare: the
+    // backup goes on.
+    let silent = r#"{"event":"finished","chats":0,"nothing_shown":1}"#;
+    std::fs::write(folder.join("finish"), silent).unwrap();
+    std::fs::write(folder.join("line"), "26.9.1").unwrap();
+    let updated = run().await;
+    assert_eq!(updated["version_check"]["outcome"], "not_compared");
+    assert_eq!(updated["error"], Value::Null);
+
     // How far each chat is read back is for the reader to know, by its file.
     let since = |lines: &[Value]| {
         json!({
@@ -1182,7 +1191,7 @@ exit 1
         "{}\n{}\n{}\n",
         chat("t3"),
         chat("t3-again"),
-        r#"{"event":"finished","chats":2,"not_reached":1,"not_told_apart":2,"not_joined":1,"whole_list":false}"#
+        r#"{"event":"finished","chats":2,"not_reached":1,"not_told_apart":2,"not_joined":1,"nothing_shown":2,"whole_list":false}"#
     );
     std::fs::write(folder.join("finish"), finished).unwrap();
     let t3 = async || -> u64 {
@@ -1199,6 +1208,7 @@ exit 1
     assert_eq!(next["error"], Value::Null);
     assert_eq!((&next["messages_added"], t3().await), (&json!(1), 7));
     assert_eq!(next["chats_not_reached"], 3);
+    assert_eq!(next["chats_silent"], 2);
     let asked = std::fs::read_to_string(folder.join("asked")).unwrap();
     assert!(
         asked.contains("--state") && !asked.contains("--days"),

@@ -401,6 +401,8 @@ export interface LineAppRun {
   messages_left_out?: number;
   /** Chats that were not come to, or could not be told from another. */
   chats_not_reached?: number;
+  /** Chats that show no last message in the list, and were not opened for that. */
+  chats_silent?: number;
   /** What came of trying out a version of LINE that is new here. */
   version_check?: {
     version: string;

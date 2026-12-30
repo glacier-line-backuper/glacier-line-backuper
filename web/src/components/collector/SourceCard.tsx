@@ -375,6 +375,9 @@ export function SourceCard({
                 {run.chats_not_reached
                   ? ` ${t.sourceNotReached.replace('{n}', String(run.chats_not_reached))}`
                   : ''}
+                {run.chats_silent
+                  ? ` ${t.sourceSilent.replace('{n}', String(run.chats_silent))}`
+                  : ''}
                 {run.messages_left_out
                   ? ` ${t.sourceLeftOut.replace('{n}', String(run.messages_left_out))}`
                   : ''}

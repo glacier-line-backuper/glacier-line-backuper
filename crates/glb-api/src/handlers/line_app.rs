@@ -48,6 +48,9 @@ pub(crate) struct Run {
     pub line_was_full: bool,
     /// Chats that were to be read and were not come to, or could not be told from another.
     pub chats_not_reached: usize,
+    /// Chats that show no last message in the list: whether they have unread ones is not known,
+    /// so they were not opened.
+    pub chats_silent: usize,
     /// Messages that were read and not stored, because they fit nowhere into the chat.
     pub messages_left_out: usize,
     /// What came of trying out a version of LINE that is new here, where there was one.
@@ -170,6 +173,9 @@ pub(super) struct Event {
     /// With `finished`: how many chats were to be read and were not come to.
     #[serde(default)]
     not_reached: usize,
+    /// With `finished`: how many chats show no last message in the list and were not opened.
+    #[serde(default)]
+    nothing_shown: usize,
     /// With `finished`: how many rows of the list were left alone because they may be a chat
     /// that was read already.
     #[serde(default)]
@@ -537,6 +543,7 @@ async fn run_device(
                         run.line_was_full |=
                             event.line_is_full || event.ended.as_deref() == Some("full");
                         run.chats_not_reached += event.not_reached + event.not_told_apart;
+                        run.chats_silent += event.nothing_shown;
                         // Those that were told of one by one are among them.
                         run.chats_not_read = run.chats_not_read.max(failed_then + event.failed);
                     }
