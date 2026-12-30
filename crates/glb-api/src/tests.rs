@@ -1091,6 +1091,19 @@ exit 1
         .post("/api/import/txt", json!({ "content": export }))
         .await;
     assert_eq!(imported.status(), StatusCode::OK);
+
+    // A kept picture of the screen is shown by the path its message has.
+    let imported: Value = parse(imported).await;
+    let id = imported["chat_id"].as_str().unwrap();
+    let kept = folder.join("backup/chats").join(id).join("screens/run");
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::write(kept.join("look-1.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let shown = app
+        .get(&format!("/api/chats/{id}/media/screens/run/look-1.png"))
+        .await;
+    assert_eq!(shown.status(), StatusCode::OK);
+    assert_eq!(shown.headers()["content-type"], "image/png");
+
     let try_out = |version: &str, lines: &[Value]| {
         let transcript = json!({
             "format": "glb-line-transcript/2", "source": "line-mac", "title": "T3", "lines": lines,

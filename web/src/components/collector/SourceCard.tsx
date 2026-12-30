@@ -385,7 +385,9 @@ export function SourceCard({
               {t.sourceReaderNote.replace('{text}', run.note)}
             </p>
           )}
-          {(error || (run && !running && run.error)) && (
+          {(error ||
+            // The note about the new version has told it.
+            (run && !running && run.error && run.version_check?.outcome !== 'failed')) && (
             <p style={{ color: 'var(--danger, #c0392b)', fontSize: 13, margin: '8px 0 0' }}>
               {error ?? run?.error}
             </p>

@@ -866,9 +866,13 @@ mark.hl {
   margin-bottom: 12px;
   border-radius: 8px;
   background: rgba(245, 158, 11, 0.12);
-  color: #fbbf24;
+  color: #92400e;
   font-size: 12px;
 }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .cloud-warning { color: #fbbf24; }
+}
+:root[data-theme="dark"] .cloud-warning { color: #fbbf24; }
 
 .service-end-notice {
   margin-bottom: 16px;

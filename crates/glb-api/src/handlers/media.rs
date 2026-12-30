@@ -95,7 +95,8 @@ pub(crate) async fn attach(
 
 fn normalize_rel_media_path(media_path: &str) -> String {
     let path = media_path.trim_start_matches('/');
-    if path.starts_with("stickers/") || path.starts_with("media/") {
+    let folders = ["stickers/", "media/", "screens/"];
+    if folders.iter().any(|folder| path.starts_with(folder)) {
         path.to_string()
     } else {
         format!("media/{path}")
