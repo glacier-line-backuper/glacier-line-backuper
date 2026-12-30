@@ -11,8 +11,9 @@ use anyhow::{Context, Result, bail};
 use axum::Json;
 use axum::extract::State;
 use chrono::{DateTime, FixedOffset, Local};
-use glb_model::{BackupSource, CollectorConfig, LineAppDevice};
+use glb_model::{BackupSource, CollectorConfig, LineAppDevice, LineAppMethod};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -156,6 +157,27 @@ struct Limits {
     max_chats: Option<usize>,
 }
 
+/// The ways the reader is to read in on the device of this configuration, each once. Those only
+/// a phone has are left out on a computer; where none is left it is the best that works there.
+fn ways_to_read(config: &CollectorConfig) -> Vec<LineAppMethod> {
+    let asked = match config.line_app_methods.as_slice() {
+        [] => std::slice::from_ref(&config.line_app_method),
+        several => several,
+    };
+    let computer = config.line_app_device == LineAppDevice::Computer;
+    let mut ways = Vec::new();
+    for way in asked {
+        let there = !(computer && matches!(way, LineAppMethod::Files | LineAppMethod::Ocr));
+        if there && !ways.contains(way) {
+            ways.push(*way);
+        }
+    }
+    if ways.is_empty() {
+        ways.push(LineAppMethod::Auto);
+    }
+    ways
+}
+
 /// The arguments the reader is started with for this configuration.
 fn reader_arguments(
     config: &CollectorConfig,
@@ -184,10 +206,27 @@ fn reader_arguments(
     if let Some(days) = days {
         arguments.extend(["--days".to_string(), days.to_string()]);
     }
-    if config.line_app_method != glb_model::LineAppMethod::Auto {
+    let ways = ways_to_read(config);
+    if ways != [LineAppMethod::Auto] {
+        let names: Vec<&str> = ways.iter().map(|way| way.as_argument()).collect();
+        arguments.extend(["--method".to_string(), names.join(",")]);
+    }
+    if ways.contains(&LineAppMethod::Picture)
+        && let Some(address) = config
+            .line_app_recognizer
+            .as_deref()
+            .map(str::trim)
+            .filter(|address| !address.is_empty())
+    {
+        arguments.extend(["--ocr".to_string(), address.to_string()]);
+    }
+    if config.line_app_keep_screens {
+        arguments.push("--keep-screens".to_string());
+    }
+    if let Some(minutes) = config.line_app_chat_minutes.filter(|minutes| *minutes > 0) {
         arguments.extend([
-            "--method".to_string(),
-            config.line_app_method.as_argument().to_string(),
+            "--chat-seconds".to_string(),
+            (u64::from(minutes) * 60).to_string(),
         ]);
     }
     if !config.select_all_chats {
@@ -254,15 +293,6 @@ async fn run_reader(state: &AppState, line_app: &LineApp, limits: Limits) -> Res
         config.line_app_device = device;
         if device == LineAppDevice::Android && !config.line_app_android_methods.is_empty() {
             config.line_app_methods = config.line_app_android_methods.clone();
-        }
-        // A way of reading only a phone has falls back to the best on a computer.
-        if device == LineAppDevice::Computer
-            && matches!(
-                config.line_app_method,
-                glb_model::LineAppMethod::Files | glb_model::LineAppMethod::Ocr
-            )
-        {
-            config.line_app_method = glb_model::LineAppMethod::Auto;
         }
         if let Err(error) = run_device(state, line_app, limits, &config).await {
             tracing::warn!("Backup from the LINE app ({device:?}) failed: {error:#}");
@@ -362,6 +392,10 @@ async fn run_device(
         let mut lines = BufReader::new(stdout).lines();
         // The chat taken in last, by its title, with the name the backup knows it by.
         let mut latest: Option<(String, String)> = None;
+        // How many chats each way of reading handed over: read in several ways, a chat comes
+        // once for each of them and is still one chat.
+        let mut by_way: HashMap<Option<String>, usize> = HashMap::new();
+        let chats_before = line_app.lock().run.as_ref().map_or(0, |run| run.chats);
         loop {
             let line = tokio::select! {
                 line = lines.next_line() => line?,
@@ -430,7 +464,10 @@ async fn run_device(
             match taken {
                 Ok(taken) => {
                     // Pictures belong to a chat that was counted already.
-                    run.chats += usize::from(!pictures);
+                    if !pictures {
+                        *by_way.entry(event.method.clone()).or_default() += 1;
+                    }
+                    run.chats = chats_before + by_way.values().max().copied().unwrap_or(0);
                     run.messages_added += taken.messages;
                     run.files_added += taken.files;
                 }
@@ -730,6 +767,37 @@ mod tests {
                 "/x"
             ]
         );
+    }
+
+    #[test]
+    fn several_ways_are_asked_for_at_once() {
+        let mut config = CollectorConfig {
+            line_app_methods: vec![
+                LineAppMethod::Export,
+                LineAppMethod::Files,
+                LineAppMethod::Picture,
+                LineAppMethod::Export,
+            ],
+            line_app_recognizer: Some(" http://127.0.0.1:8097 ".to_string()),
+            line_app_keep_screens: true,
+            line_app_chat_minutes: Some(10),
+            preserve_unread_badge: true,
+            ..CollectorConfig::default()
+        };
+        let told = |config: &CollectorConfig| {
+            reader_arguments(config, Path::new("/x"), Limits::default(), None, None).join(" ")
+        };
+        assert_eq!(
+            told(&config),
+            "sync --out /x --method export,picture --ocr http://127.0.0.1:8097 --keep-screens \
+             --chat-seconds 600"
+        );
+        config.line_app_device = LineAppDevice::Android;
+        assert!(told(&config).contains("--method export,files,picture "));
+        // What only a phone has is the best that works on a computer.
+        config.line_app_device = LineAppDevice::Computer;
+        config.line_app_methods = vec![LineAppMethod::Files];
+        assert!(!told(&config).contains("--method"));
     }
 
     #[test]
