@@ -23,11 +23,13 @@ fn match_all(existing: &[MessageRecord], incoming: &[MessageRecord]) -> Occurren
 
 /// How many minutes the clock of a source is ahead of the one the chat is kept by, where that
 /// is what keeps the two apart: another time zone. `None` where the times agree, or where no one
-/// difference explains them.
+/// difference explains them. The words tell it: of two clocks, different messages may well have
+/// the same minute.
 fn clock_off(existing: &[MessageRecord], incoming: &[MessageRecord]) -> Option<i64> {
     const FEW: usize = 5;
     const DAY: i64 = 24 * 60;
-    if overlap_is_trusted(existing, incoming, &match_all(existing, incoming)) {
+    // Two that hardly overlap may as well be said again: a bot says the same every day.
+    if in_the_same_time(existing, incoming) < FEW {
         return None;
     }
     let words = |m: &MessageRecord| {
@@ -47,15 +49,16 @@ fn clock_off(existing: &[MessageRecord], incoming: &[MessageRecord]) -> Option<i
         for minute in stored.get(&words).into_iter().flatten() {
             let off = minute_key(m) - minute;
             // Clocks of the world differ by quarters of an hour, and by less than a day here.
-            if off != 0 && off.abs() < DAY && off % 15 == 0 {
+            if off.abs() < DAY && off % 15 == 0 {
                 texts.entry(off).or_default().insert(words.clone());
             }
         }
     }
+    let as_they_are = texts.remove(&0).map_or(0, |texts| texts.len());
     let (off, texts) = texts
         .into_iter()
         .max_by_key(|(off, texts)| (texts.len(), std::cmp::Reverse(off.abs()), *off))?;
-    if texts.len() < FEW {
+    if texts.len() < FEW || texts.len() <= as_they_are * 2 {
         return None;
     }
     let right = with_clock(incoming.to_vec(), off);
@@ -281,6 +284,15 @@ fn overlap_is_trusted(
     matches: &OccurrenceMatch,
 ) -> bool {
     const FEW: usize = 5;
+    let matched = (0..incoming.len())
+        .filter(|&i| matches.existing_for(i).is_some())
+        .count();
+    let common = in_the_same_time(existing, incoming);
+    common < FEW || matched * 2 >= common
+}
+
+/// How many messages both sources should have, by their time.
+fn in_the_same_time(existing: &[MessageRecord], incoming: &[MessageRecord]) -> usize {
     let range = |messages: &[MessageRecord]| {
         let from = messages.iter().map(minute_key).min().unwrap_or(i64::MAX);
         let to = messages.iter().map(minute_key).max().unwrap_or(i64::MIN);
@@ -295,11 +307,7 @@ fn overlap_is_trusted(
         .iter()
         .filter(|m| stored_range.contains(&minute_key(m)))
         .count();
-    let matched = (0..incoming.len())
-        .filter(|&i| matches.existing_for(i).is_some())
-        .count();
-    let common = stored.min(read);
-    common < FEW || matched * 2 >= common
+    stored.min(read)
 }
 
 fn is_recognized(messages: &[MessageRecord]) -> bool {

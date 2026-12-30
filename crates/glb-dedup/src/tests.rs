@@ -639,3 +639,42 @@ fn of_a_source_with_wrong_times_only_what_is_there_is_left_out() {
     assert_eq!(stored.len(), 2, "{stored:?}");
     assert_eq!(out.duplicate_count + out.left_out + stored.len(), read);
 }
+
+#[test]
+fn a_clock_that_is_off_shows_even_where_other_messages_have_those_very_minutes() {
+    // One person, every twenty minutes, or many in each minute.
+    for (apart, said) in [(20, 40), (0, 40), (1, 600)] {
+        let talk = |by: i64| -> Vec<MessageRecord> {
+            (0..said)
+                .map(|i| {
+                    let mut m = mk_txt_msg(
+                        i + 1,
+                        "2026-12-20T09:00:00+08:00",
+                        "Amy",
+                        &format!("第{i}句話在這裡"),
+                    );
+                    let at = if apart == 0 {
+                        i as i64 / 8 * 15
+                    } else {
+                        i as i64 * apart
+                    };
+                    m.timestamp += chrono::Duration::minutes(at + by);
+                    m
+                })
+                .collect()
+        };
+        for by in [-60, 60] {
+            let out = merge_history_slice(&talk(0), talk(by));
+            assert_eq!(out.clock_off_minutes, by, "{apart}");
+            assert_eq!(out.duplicate_count, said as usize, "{apart}");
+            assert!(out.to_append.is_empty() && out.to_backfill.is_empty());
+        }
+        // The same again is the same, and misread it is still told by its time.
+        let mut misread = talk(0);
+        for m in misread.iter_mut().skip(3) {
+            m.text = m.text.take().map(|t| t.replace("句話", "旬話"));
+        }
+        let out = merge_history_slice(&talk(0), misread);
+        assert_eq!(out.clock_off_minutes, 0);
+    }
+}
