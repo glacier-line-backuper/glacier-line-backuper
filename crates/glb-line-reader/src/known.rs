@@ -117,7 +117,7 @@ pub struct Known {
 
 /// A number that stays the same for the same text, whichever version of this program works it
 /// out (FNV-1a).
-fn number_of(text: &str) -> String {
+pub(crate) fn number_of(text: &str) -> String {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in text.bytes() {
         hash ^= u64::from(byte);

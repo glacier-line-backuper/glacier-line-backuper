@@ -1049,3 +1049,69 @@ fn a_chat_not_read_to_its_beginning_is_not_taken_for_read_back_to_there() {
     let Chat::Read(new) = &read[0] else { panic!() };
     assert!(new.ended == Ended::Since && !new.reached_start && new.lines.len() == 4);
 }
+
+#[test]
+fn a_row_cut_off_by_the_edge_of_the_list_is_no_other_chat() {
+    let mut app = App::new(three_chats(), Manners::default(), 9);
+    let mut reader = Chats::new(&mut app, "line-test", by_the_tree(), Arc::default());
+    // As a phone tells them: the title for itself, and what the row shows of the last message.
+    let row = |title: &str, said: &[&str]| {
+        let mut row = ChatRow::of_label(1, title);
+        row.title = Some(title.to_string());
+        row.fields = said.iter().map(|field| (*field).to_string()).collect();
+        row
+    };
+    let whole = row("一", &["一", "好", "2026/12/20"]);
+    let cut = row("一", &[]);
+    // Whether it has unread messages may be what is cut off: it is not opened, whoever asks.
+    assert!(reader.open(&cut).is_err());
+    let mut unread = whole.clone();
+    unread.unread = Some(true);
+    reader.options.skip_unread = true;
+    assert!(reader.open(&unread).is_err());
+    reader.options.skip_unread = false;
+    assert!(reader.left(std::slice::from_ref(&cut)).is_empty());
+    assert_eq!(reader.nothing_shown(), 1);
+    assert_eq!(reader.left(std::slice::from_ref(&whole)).len(), 1);
+    reader.opened.insert(key_of(&whole), 1);
+    assert!(reader.left(&[whole.clone(), cut]).is_empty());
+    assert_eq!(reader.nothing_shown(), 0);
+    // Another chat with the title is one to read.
+    let other = row("一", &["一", "嗯", "2026/12/2"]);
+    assert_eq!(reader.left(&[whole, other]).len(), 1);
+}
+
+#[test]
+fn a_row_lower_than_the_others_at_the_edge_is_cut_off_whatever_it_shows() {
+    let today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+    let row = |y: f64, height: f64| {
+        let place = |y| Frame {
+            y,
+            height: 10.0,
+            ..CHATS
+        };
+        let part = |id: &str, text: &str, y| Node {
+            native_role: format!("View#{id}"),
+            value: text.to_string(),
+            ..node(Role::Text, "", place(y), 0, vec![])
+        };
+        let parts = vec![
+            part("name", "一", y),
+            part("last_message", "好", y + 5.0),
+            part("date", "2026/12/20", y),
+        ];
+        node(Role::Row, "", Frame { y, height, ..CHATS }, 0, parts)
+    };
+    // The list goes from 50 to 650.
+    let rows = [
+        row(50.0, 72.0),
+        row(122.0, 60.0),
+        row(182.0, 72.0),
+        row(590.0, 60.0),
+    ];
+    let cut: Vec<bool> = super::chats::rows_of(&rows, CHATS, today)
+        .iter()
+        .map(ChatRow::is_cut_off)
+        .collect();
+    assert_eq!(cut, [false, false, false, true]);
+}
