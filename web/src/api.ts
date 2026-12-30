@@ -220,6 +220,8 @@ export interface ReadingRun {
 /** How much of a chat has been read; missing where nothing is known. */
 export interface ChatCoverage {
   whole: boolean;
+  /** The beginning was only found on this kind of computer, which may hold a part of the chat. */
+  beginning_of?: string;
   read_back_to?: string;
   ended?: string;
   gaps: ReadingGap[];

@@ -19,7 +19,7 @@ import { MessageList, ReplyJumpTarget } from '../components/MessageList';
 import { SelfNames } from '../hooks/useSelfNames';
 import { useStoredState } from '../hooks/useStoredState';
 import { errorMessage, formatTimestamp } from '../lib/format';
-import { endedReason, methodsOf, ReadingView } from '../lib/readings';
+import { readBackNote, methodsOf, ReadingView } from '../lib/readings';
 
 const INITIAL_MESSAGES = 300;
 const PAGE_MESSAGES = 200;
@@ -412,12 +412,9 @@ export function ChatsPage({
                 {latestGap.resumed_at ? formatTimestamp(latestGap.resumed_at) : t.gapOngoing}
               </div>
             )}
-            {coverage && (!coverage.whole || coverage.gaps_elsewhere > 0) && (
+            {coverage && (readBackNote(coverage, t) || coverage.gaps_elsewhere > 0) && (
               <div className="gap-strip">
-                {!coverage.whole &&
-                  t.coverageBackTo
-                    .replace('{date}', coverage.read_back_to?.slice(0, 10) ?? '—')
-                    .replace('{why}', endedReason(coverage.ended, t))}
+                {readBackNote(coverage, t)}
                 {coverage.gaps_elsewhere > 0 &&
                   ` ${t.coverageGapsElsewhere.replace('{n}', String(coverage.gaps_elsewhere))}`}{' '}
                 <button type="button" className="link-btn" onClick={onOpenImport}>

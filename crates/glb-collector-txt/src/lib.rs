@@ -224,16 +224,28 @@ pub fn parse_line_txt(
     let mut members_map: BTreeMap<String, Sender> = BTreeMap::new();
     let mut messages = Vec::with_capacity(draft_messages.len());
 
+    // Some versions of LINE put every message of several lines in quotation marks, which are not
+    // part of it. In a file where one stands without them, they are the writer's own.
+    let unquoted = |body: &str| {
+        body.strip_prefix('"')
+            .and_then(|bare| bare.strip_suffix('"'))
+            .map(str::to_string)
+    };
+    let quotes = draft_messages.iter().all(|(_, _, body, is_system)| {
+        let body = body.trim_end_matches('\n');
+        *is_system || !body.contains('\n') || unquoted(body).is_some()
+    });
+
     for (i, (ndt, sender_name, mut body, is_system)) in draft_messages.into_iter().enumerate() {
         // Trim trailing blank line that LINE often places before the next date header
         while body.ends_with('\n') {
             body.pop();
         }
-        // LINE puts a message of several lines in quotation marks, which are not part of it.
-        if body.contains('\n')
-            && let Some(bare) = body.strip_prefix('"').and_then(|b| b.strip_suffix('"'))
+        if quotes
+            && body.contains('\n')
+            && let Some(bare) = unquoted(&body)
         {
-            body = bare.to_string();
+            body = bare;
         }
 
         let seq = (i as u64) + 1;
@@ -636,6 +648,28 @@ mod tests {
         assert_eq!(
             parsed.messages[0].timestamp.format("%H:%M").to_string(),
             "00:05"
+        );
+    }
+
+    #[test]
+    fn quotation_marks_are_taken_off_only_where_the_file_has_them_everywhere() {
+        let texts = |lines: &str| -> Vec<String> {
+            let file = format!("[LINE] A的聊天記錄\n\n2026/12/20\n{lines}");
+            parse_line_txt(&file, None, &ParseOptions::default())
+                .unwrap()
+                .messages
+                .into_iter()
+                .map(|m| m.text.unwrap())
+                .collect()
+        };
+        assert_eq!(
+            texts("10:00\t小安\t\"集合：\n捷運站\"\n10:01\t小安\t\"好\"\n"),
+            ["集合：\n捷運站", "\"好\""]
+        );
+        // This LINE writes none, so these are the writer's own.
+        assert_eq!(
+            texts("10:00\t小安\t集合：\n捷運站\n10:01\t小安\t\"他說：\n不行\"\n"),
+            ["集合：\n捷運站", "\"他說：\n不行\""]
         );
     }
 }

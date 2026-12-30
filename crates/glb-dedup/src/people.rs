@@ -13,15 +13,25 @@ pub struct People {
 impl People {
     /// Learn from pairs of names on one message. Two names are one person where most messages
     /// of either are messages of the other: one misread name among many right ones is not.
-    pub(crate) fn learn<'a>(pairs: impl Iterator<Item = (&'a Sender, &'a Sender)>) -> Self {
+    /// `recognized`: the names were read from pictures, which are misread.
+    pub(crate) fn learn<'a>(
+        pairs: impl Iterator<Item = (&'a Sender, &'a Sender)>,
+        recognized: bool,
+    ) -> Self {
         let mut stored_total: HashMap<&str, usize> = HashMap::new();
         let mut incoming_total: HashMap<&str, usize> = HashMap::new();
         let mut together: HashMap<(&str, &str), usize> = HashMap::new();
+        // Messages both sides already call the user's own say nothing about the user's name.
+        let mut own_already = 0;
         for (stored, incoming) in pairs {
             if stored.id == UNKNOWN_SENDER_ID || incoming.id == UNKNOWN_SENDER_ID {
                 continue;
             }
             let (a, b) = (stored.display_name.trim(), incoming.display_name.trim());
+            if is_own_placeholder(a) && is_own_placeholder(b) {
+                own_already += 1;
+                continue;
+            }
             *stored_total.entry(a).or_default() += 1;
             *incoming_total.entry(b).or_default() += 1;
             *together.entry((a, b)).or_default() += 1;
@@ -29,7 +39,9 @@ impl People {
         let same = together
             .into_iter()
             .filter(|((a, b), count)| {
-                a != b && count * 2 >= stored_total[a] && count * 2 >= incoming_total[b]
+                // A single misread name among them proves nothing.
+                let few = recognized && own_already > 0 && *count < 3;
+                a != b && !few && count * 2 >= stored_total[a] && count * 2 >= incoming_total[b]
             })
             .map(|((a, b), _)| (a.to_string(), b.to_string()))
             .collect();

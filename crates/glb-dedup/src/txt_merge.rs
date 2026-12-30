@@ -27,10 +27,11 @@ pub(crate) fn merge_txt(existing: &[MessageRecord], incoming: Vec<MessageRecord>
     let first_minute = existing.iter().map(minute_key).min().unwrap_or(i64::MAX);
     let last_minute = existing.iter().map(minute_key).max().unwrap_or(i64::MIN);
     let trusted = overlap_is_trusted(existing, &incoming, &matches);
-    let people = People::learn((0..incoming.len()).filter_map(|i| {
+    let both = (0..incoming.len()).filter_map(|i| {
         let stored = &existing[matches.existing_for(i)?];
         Some((&stored.sender, &incoming[i].sender))
-    }));
+    });
+    let people = People::learn(both, is_recognized(&incoming));
 
     // For each incoming message, the place of the next one of the same minute that is stored.
     let mut next_in_minute: Vec<Option<usize>> = vec![None; incoming.len()];
@@ -148,15 +149,19 @@ fn overlap_is_trusted(
     common < FEW || matched * 2 >= common
 }
 
+fn is_recognized(messages: &[MessageRecord]) -> bool {
+    messages.iter().any(|m| {
+        m.readings
+            .iter()
+            .any(|r| r.source.method == ReadingMethod::Recognition)
+    })
+}
+
 fn detect_unsent(existing: &[MessageRecord], incoming: &[MessageRecord]) -> Vec<u64> {
     // What is read from the screen can have holes. A message is only taken for unsent there if
     // LINE says that one was, and never from pictures, which are misread.
     let from_screen = incoming.iter().any(|m| !m.readings.is_empty());
-    let recognized = incoming.iter().any(|m| {
-        m.readings
-            .iter()
-            .any(|r| r.source.method == ReadingMethod::Recognition)
-    });
+    let recognized = is_recognized(incoming);
     let notices = incoming
         .iter()
         .filter(|m| is_unsent_system_notice(m))

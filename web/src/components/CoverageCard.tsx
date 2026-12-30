@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { ChatSummary } from '../api';
 import { useApp } from '../AppContext';
-import { endedReason } from '../lib/readings';
+import { readBackNote } from '../lib/readings';
 
 const FIRST = 6;
 
@@ -11,19 +11,22 @@ export function CoverageCard({ chats }: { chats: ChatSummary[] }) {
   const [all, setAll] = useState(false);
   const told = chats
     .map((chat) => ({ chat, notes: notesOf(chat) }))
-    .filter(({ notes }) => notes.length > 0);
+    .filter(({ notes }) => notes.length > 0)
+    // What is known to be missing comes before what a computer may not have had.
+    .sort((a, b) => Number(onlyDevice(a.chat)) - Number(onlyDevice(b.chat)));
   if (told.length === 0) return null;
+
+  function onlyDevice({ coverage, differing_count = 0 }: ChatSummary): boolean {
+    return (
+      !!coverage?.beginning_of &&
+      coverage.gaps.length + coverage.gaps_elsewhere + differing_count === 0
+    );
+  }
 
   function notesOf({ coverage, differing_count = 0 }: ChatSummary): string[] {
     const notes: string[] = [];
-    if (coverage && !coverage.whole) {
-      const date = coverage.read_back_to?.slice(0, 10) ?? '—';
-      notes.push(
-        t.coverageBackTo
-          .replace('{date}', date)
-          .replace('{why}', endedReason(coverage.ended, t))
-      );
-    }
+    const back = coverage && readBackNote(coverage, t);
+    if (back) notes.push(back);
     const gaps = coverage ? coverage.gaps.length + coverage.gaps_elsewhere : 0;
     if (gaps > 0) notes.push(t.coverageGaps.replace('{n}', String(gaps)));
     if (differing_count > 0) {

@@ -825,6 +825,123 @@ async fn a_second_source_adds_what_is_new_and_notes_what_differs() {
 }
 
 #[tokio::test]
+async fn the_order_the_sources_come_in_changes_nothing() {
+    let export = "[LINE] 週末爬山小隊的聊天記錄\n\n2026/12/20（日）\n\
+        10:00\t小安\t明天要不要去爬山(happy)\n10:02\t王小明\t好啊幾點集合\n\
+        10:03\t小安\t[貼圖]\n10:05\t小安\t七點在捷運站\n10:06\t王小明\t我帶早餐\n\
+        10:40\t阿哲加入聊天\n10:41\t阿哲\t大家好(wave)(wave)\n10:41\t王小明\t歡迎\n";
+    let line = |time: &str, sender: &str, text: &str| json!({ "date": "2026-12-20", "time": time, "sender": sender, "text": text });
+    let notice = json!({ "date": "2026-12-20", "text": "阿哲加入聊天" });
+    // LINE on a phone: a sticker without a word for it, and pieces out of order.
+    let phone = json!({
+        "format": "aletsch-transcript/2", "source": "line-android-app", "title": "週末爬山小隊",
+        "lines": [
+            line("10:00", "小安", "明天要不要去爬山(happy)"),
+            line("10:02", "", "好啊幾點集合"),
+            line("10:03", "小安", "[照片、貼圖或檔案]"),
+            notice.clone(),
+            line("10:05", "小安", "七點在捷運站"),
+            line("10:06", "", "我帶早餐"),
+            line("10:41", "阿哲", "大家好(wave)(wave)"),
+            line("10:41", "", "歡迎"),
+            line("11:00", "", "明天見"),
+        ],
+    });
+    // LINE on a Mac: a mark for each small picture, an empty line for a sticker.
+    let mac = json!({
+        "format": "aletsch-transcript/2", "source": "line-mac", "title": "週末爬山小隊",
+        "lines": [
+            line("10:00", "小安", "明天要不要去爬山\u{fffc}"),
+            line("10:02", "", "好啊幾點集合"),
+            line("10:03", "小安", ""),
+            line("10:05", "小安", "七點在捷運站"),
+            line("10:06", "", "我帶早餐"),
+            notice.clone(),
+            line("10:41", "阿哲", "大家好\u{fffc}\u{fffc}"),
+            line("10:41", "", "歡迎"),
+        ],
+    });
+    // The first form of the file: a notice has the time of the line before it.
+    let mut early = notice;
+    early["time"] = json!("10:06");
+    let windows = json!({
+        "format": "glb-line-transcript/1", "source": "line-windows", "title": "週末爬山小隊",
+        "lines": [
+            line("10:05", "小安", "七點在捷運站"),
+            line("10:06", "", "我帶早餐"),
+            early,
+            line("10:41", "阿哲", "大家好(emoji)(emoji)"),
+            line("10:41", "", "歡迎"),
+        ],
+    });
+    let sources = [
+        export.to_string(),
+        phone.to_string(),
+        mac.to_string(),
+        windows.to_string(),
+    ];
+    let mut orders: Vec<Vec<usize>> = vec![vec![]];
+    for next in 0..sources.len() {
+        orders = orders
+            .iter()
+            .flat_map(|order| {
+                (0..=order.len()).map(move |at| {
+                    let mut order = order.clone();
+                    order.insert(at, next);
+                    order
+                })
+            })
+            .collect();
+    }
+    assert_eq!(orders.len(), 24);
+    let mut first: Option<Vec<Value>> = None;
+    for order in orders {
+        let app = TestApp::new(Some(TOKEN), None);
+        let mut chat = String::new();
+        for &source in &order {
+            let body = json!({ "content": sources[source], "chat_title": "週末爬山小隊" });
+            let result: Value = parse(app.post("/api/import/txt", body).await).await;
+            chat = result["chat_id"].as_str().unwrap().to_string();
+        }
+        let messages: Vec<Value> =
+            parse(app.get(&format!("/api/chats/{chat}/messages")).await).await;
+        let shown: Vec<Value> = messages
+            .iter()
+            .map(|m| {
+                let mut readings: Vec<String> = m["readings"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|r| {
+                        assert!(
+                            r["text"].is_null() && r["sender"].is_null(),
+                            "{order:?} {m}"
+                        );
+                        format!("{}{}", r["source"], r["untold"])
+                    })
+                    .collect();
+                readings.sort();
+                json!([
+                    m["timestamp"],
+                    m["sender"]["display_name"],
+                    m["type"],
+                    m["text"],
+                    readings
+                ])
+            })
+            .collect();
+        // The eight of the export, and the one only the phone had.
+        assert_eq!(shown.len(), 9, "{order:?} {shown:#?}");
+        assert_eq!(shown[0][3], "明天要不要去爬山(happy)");
+        assert_eq!(shown[1][1], "本人");
+        match &first {
+            None => first = Some(shown),
+            Some(first) => assert_eq!(&shown, first, "{order:?}"),
+        }
+    }
+}
+
+#[tokio::test]
 async fn chats_that_share_a_name_are_told_apart() {
     let app = TestApp::new(Some(TOKEN), None);
     let import = async |name: &str, words: [&str; 3]| -> Value {

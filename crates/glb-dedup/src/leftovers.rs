@@ -8,6 +8,7 @@
 use crate::fingerprint::{OccurrenceMatch, minute_key};
 use glb_model::{
     MessageRecord, MessageType, ReadingMethod, UNKNOWN_SENDER_ID, Untold, comparable_content,
+    without_picture_names,
 };
 use std::collections::HashMap;
 
@@ -99,6 +100,14 @@ impl Seen {
             (true, true) if self.kindless || other.kindless => 90,
             (true, false) | (false, true) if self.kindless || other.kindless => 40,
             (false, false) => {
+                let text = |chars: &[char]| chars.iter().collect::<String>();
+                if let Some((a, b)) = without_picture_names(&text(a), &text(b)) {
+                    if a == b {
+                        return 100;
+                    }
+                    let (a, b): (Vec<_>, Vec<_>) = (a.chars().collect(), b.chars().collect());
+                    return alike(&a, &b);
+                }
                 let cut = (self.cut && b.starts_with(a)) || (other.cut && a.starts_with(b));
                 let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
                 if cut && !short.is_empty() {
@@ -272,6 +281,46 @@ pub(crate) fn pair_leftovers(
         }
     }
     take_best(found, matches);
+    pair_once_a_day(&stored, &read, existing, incoming, matches);
+}
+
+/// What has no time and stands somewhere else than in the other source (a screen is not always
+/// read in one go) is known by its words, where each side has them once that day.
+fn pair_once_a_day(
+    stored: &HashMap<usize, Seen>,
+    read: &HashMap<usize, Seen>,
+    existing: &[MessageRecord],
+    incoming: &[MessageRecord],
+    matches: &mut OccurrenceMatch,
+) {
+    /// The places of a day's equal words in the backup and in the source.
+    type Sides = (Vec<usize>, Vec<usize>);
+    let mut said: HashMap<(i64, &[char]), Sides> = HashMap::new();
+    let tells = |seen: &Seen| seen.contents[0].len() >= 4 && (seen.system || !seen.kindless);
+    for (&e, seen) in stored {
+        if !matches.is_existing_matched(e) && tells(seen) {
+            let sides = said.entry((seen.day, &seen.contents[0])).or_default();
+            sides.0.push(e);
+        }
+    }
+    for (&i, seen) in read {
+        if matches.existing_for(i).is_none() && tells(seen) {
+            let sides = said.entry((seen.day, &seen.contents[0])).or_default();
+            sides.1.push(i);
+        }
+    }
+    let mut pairs: Vec<(usize, usize)> = said
+        .into_values()
+        .filter_map(|(e, i)| match (&e[..], &i[..]) {
+            (&[e], &[i]) if stored[&e].timeless || read[&i].timeless => Some((i, e)),
+            _ => None,
+        })
+        .filter(|&(i, e)| matches.may_be_same_sender(&existing[e], &incoming[i]))
+        .collect();
+    pairs.sort_unstable();
+    for (i, e) in pairs {
+        matches.pair(i, e);
+    }
 }
 
 fn same_minute_score(

@@ -12,7 +12,7 @@ pub use media::{
 pub use readings::{
     ChatCoverage, OWN_PLACEHOLDERS, Reading, ReadingGap, ReadingMethod, ReadingPlatform,
     ReadingRun, ReadingSource, ReadingsMode, UNKNOWN_SENDER_ID, Untold, comparable_content,
-    comparable_text, is_own_placeholder,
+    comparable_text, is_own_placeholder, without_picture_names,
 };
 
 pub const FORMAT_VERSION: u32 = 1;

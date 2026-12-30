@@ -3,8 +3,8 @@
 use super::*;
 use chrono::{DateTime, FixedOffset};
 use glb_model::{
-    MessageSource, Reading, ReadingGap, ReadingMethod, ReadingPlatform, ReadingRun, ReadingSource,
-    UNKNOWN_SENDER_ID, Untold,
+    ChatCoverage, MessageSource, Reading, ReadingGap, ReadingMethod, ReadingPlatform, ReadingRun,
+    ReadingSource, UNKNOWN_SENDER_ID, Untold,
 };
 
 const CHAT: &str = "chat_txt_5dbcf8c0aaae8477";
@@ -292,6 +292,81 @@ fn how_whole_a_chat_is_follows_its_readings() {
     export.ended = None;
     let known = store.record_reading_run(CHAT, export).unwrap().unwrap();
     assert!(known.is_complete());
+}
+
+#[test]
+fn the_beginning_a_computer_has_is_not_the_beginning_of_the_chat() {
+    let begun = |platform: ReadingPlatform, from: &str| {
+        let mut run = run(from, "2026-03-15T10:00");
+        run.source.platform = Some(platform);
+        run.reached_start = Some(true);
+        run.ended = Some("beginning".into());
+        run
+    };
+    let windows = begun(ReadingPlatform::Windows, "2026-03-13T21:04");
+    let known = ChatCoverage::of(std::slice::from_ref(&windows)).unwrap();
+    assert_eq!(known.beginning_of, Some(ReadingPlatform::Windows));
+    assert!(known.whole);
+    assert_eq!(known.read_back_to, Some(at("2026-03-13T21:04")));
+
+    // Another device went further back, though not to the beginning.
+    let mut mac = run("2026-02-01T09:00", "2026-03-15T10:00");
+    mac.source.platform = Some(ReadingPlatform::Macos);
+    let known = ChatCoverage::of(&[windows.clone(), mac]).unwrap();
+    assert!(!known.whole && known.beginning_of.is_none());
+    assert_eq!(known.read_back_to, Some(at("2026-02-01T09:00")));
+
+    // The phone came to the beginning.
+    let phone = begun(ReadingPlatform::Android, "2026-01-05T08:00");
+    let known = ChatCoverage::of(&[windows.clone(), phone]).unwrap();
+    assert!(known.is_complete() && known.beginning_of.is_none());
+
+    let mut export = run("2026-01-05T08:00", "2026-03-15T10:00");
+    export.source = ReadingMethod::TxtExport.into();
+    export.reached_start = None;
+    let known = ChatCoverage::of(&[windows, export]).unwrap();
+    assert!(known.is_complete() && known.read_back_to.is_none());
+}
+
+#[test]
+fn quotation_marks_version_0_2_0_kept_are_mended_by_the_same_export() {
+    let (_dir, store) = old_backup("plain");
+    store.delete_chat(CHAT).unwrap();
+    let bare = from_the_window()[0].clone();
+    let message = |id: &str, time: &str, text: &str| MessageRecord {
+        id: id.into(),
+        timestamp: at(time),
+        text: Some(text.into()),
+        source: MessageSource::TxtImport,
+        readings: vec![],
+        ..bare.clone()
+    };
+    let old = vec![
+        message("msg_1", "2026-03-13T21:04", "\"集合：\n捷運站\""),
+        message("msg_2", "2026-03-13T21:04", "\"集合：\n捷運站\""),
+        message("msg_3", "2026-03-13T21:05", "好"),
+    ];
+    store.ingest_history_backfill(info(), old).unwrap();
+    let new = vec![
+        message("msg_4", "2026-03-13T21:04", "集合：\n捷運站"),
+        message("msg_5", "2026-03-13T21:04", "集合：\n捷運站"),
+        message("msg_6", "2026-03-13T21:05", "好"),
+        // Somebody's own quotation marks are part of the text.
+        message("msg_7", "2026-03-13T21:06", "\"他說：\n不行\""),
+    ];
+    for _ in 0..2 {
+        store.ingest_history_backfill(info(), new.clone()).unwrap();
+        let texts: Vec<_> = store
+            .read_messages_jsonl_on_disk(CHAT)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.text.unwrap())
+            .collect();
+        assert_eq!(
+            texts,
+            ["集合：\n捷運站", "集合：\n捷運站", "好", "\"他說：\n不行\""]
+        );
+    }
 }
 
 #[test]

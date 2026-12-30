@@ -1,4 +1,4 @@
-import { MessageRecord, Reading, ReadingMethod } from '../api';
+import { ChatCoverage, MessageRecord, Reading, ReadingMethod } from '../api';
 import { MessageDict } from '../i18n';
 
 /** What a chat shows: the settled message, every version of it, or what one source told. */
@@ -78,6 +78,20 @@ export function readingLabel(reading: Reading, t: MessageDict): string {
   const platform = PLATFORMS[reading.source.platform as keyof typeof PLATFORMS];
   const name = methodName(reading.source.method, t);
   return platform ? `${name} · ${platform}` : name;
+}
+
+/** How far back a chat was read, or nothing where its beginning is certain. */
+export function readBackNote(coverage: ChatCoverage, t: MessageDict): string {
+  const date = coverage.read_back_to?.slice(0, 10) ?? '—';
+  if (!coverage.whole) {
+    return t.coverageBackTo
+      .replace('{date}', date)
+      .replace('{why}', endedReason(coverage.ended, t));
+  }
+  if (!coverage.beginning_of) return '';
+  const device =
+    PLATFORMS[coverage.beginning_of as keyof typeof PLATFORMS] ?? coverage.beginning_of;
+  return t.coverageDevice.replace('{date}', date).replace('{device}', device);
 }
 
 /** Why a reading did not go back to the beginning of the chat. */
