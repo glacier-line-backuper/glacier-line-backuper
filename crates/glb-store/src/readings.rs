@@ -5,10 +5,12 @@
 
 use crate::canonical::{MessageLog, sanitize_filename, sanitize_path_segment};
 use crate::crypto::VaultCipher;
-use crate::{BackupStore, sha256_hex};
+use crate::{BackupStore, SearchFilter, sha256_hex};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, FixedOffset};
-use glb_model::{ChatCoverage, MessageRecord, Reading, ReadingRun, sniff_mime_from_bytes};
+use glb_model::{
+    ChatCoverage, MessageRecord, MessageType, Reading, ReadingRun, sniff_mime_from_bytes,
+};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -171,11 +173,28 @@ fn id_of_title(title: &str) -> String {
     format!("chat_txt_{}", crate::to_hex(&digest[..8]))
 }
 
+/// The first people who wrote in a chat, for telling chats without members apart.
+fn writers(messages: &[MessageRecord]) -> Option<String> {
+    let mut names: Vec<&str> = Vec::new();
+    for message in messages {
+        let name = message.sender.display_name.trim();
+        if message.msg_type != MessageType::System
+            && message.sender_is_told()
+            && !matches!(name, "" | "本人" | "我")
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    names.truncate(3);
+    (!names.is_empty()).then(|| names.join("、"))
+}
+
 impl BackupStore {
     /// Which stored chat a source read that only knows the chat's title, and what that chat is
     /// called here. Several chats can have one title: two friends of the same name, and every
-    /// chat whose members have all left. They are told apart by their messages, and the second
-    /// is called `title (2)`.
+    /// chat whose members have all left. They are told apart by their messages. A second one is
+    /// called `title (2)`, and one without members by who wrote in it.
     pub fn chat_for_reading(
         &self,
         title: &str,
@@ -184,30 +203,102 @@ impl BackupStore {
         self.ensure_unlocked()?;
         let title = title.trim();
         let nobody = NOBODY.iter().any(|name| title.eq_ignore_ascii_case(name));
-        let mut free = None;
-        let mut possible = None;
-        for number in 1..=200 {
-            let name = match number {
-                1 => title.to_string(),
-                n => format!("{title} ({n})"),
+        // The names a chat of this title may have here.
+        let is_variant = |name: &str| {
+            name.trim()
+                .strip_prefix(title)
+                .is_some_and(|rest| rest.starts_with(" (") && rest.ends_with(')'))
+        };
+        let mut same_title = Vec::new();
+        let mut variants = Vec::new();
+        let mut taken = HashSet::new();
+        for dir in crate::chat_dirs(&self.backup_dir())? {
+            let Some(info) = crate::read_chat_info(&dir, &self.cipher)? else {
+                continue;
             };
-            let id = id_of_title(&name);
-            let stored = MessageLog::load(&self.chat_dir(&id), &self.cipher)?.records;
-            if stored.is_empty() {
-                free = Some((id, name));
-                break;
+            taken.insert(info.title.trim().to_string());
+            if info.title.trim() == title || info.previous_titles.iter().any(|t| t.trim() == title)
+            {
+                same_title.push((info.chat_id, info.title));
+            } else if is_variant(&info.title) {
+                variants.push((info.chat_id, info.title));
             }
+        }
+        // Those called so now come before those that were once.
+        same_title.sort_by_key(|(_, name)| name.trim() != title);
+        let exact = same_title.len();
+        let mut candidates = same_title;
+        candidates.extend(variants);
+        if nobody {
+            // It had another name while somebody was in it.
+            for id in self.chats_with_the_words_of(messages)? {
+                if !candidates.iter().any(|(known, _)| *known == id)
+                    && let Some(info) = crate::read_chat_info(&self.chat_dir(&id), &self.cipher)?
+                {
+                    candidates.push((id, info.title));
+                }
+            }
+        }
+        let mut possible = None;
+        for (index, (id, name)) in candidates.into_iter().enumerate() {
+            let stored = MessageLog::load(&self.chat_dir(&id), &self.cipher)?.records;
             match glb_dedup::fit(&stored, messages) {
                 glb_dedup::Fit::Same => return Ok((id, name)),
-                glb_dedup::Fit::Unknown if !nobody && possible.is_none() => {
+                glb_dedup::Fit::Unknown if index < exact && !nobody && possible.is_none() => {
                     possible = Some((id, name));
                 }
                 _ => {}
             }
         }
-        possible
-            .or(free)
-            .context("同名的聊天室太多，無法分辨這是哪一個")
+        if let Some(found) = possible {
+            return Ok(found);
+        }
+        let first = match writers(messages) {
+            Some(writers) if nobody => format!("{title} ({writers})"),
+            _ => title.to_string(),
+        };
+        let mut names =
+            std::iter::once(first.clone()).chain((2..).map(|n| format!("{first} ({n})")));
+        let free = names
+            .find(|name| !taken.contains(name) && !self.chat_dir(&id_of_title(name)).exists())
+            .context("no name is left for the chat")?;
+        Ok((id_of_title(&free), free))
+    }
+
+    /// The stored chats that hold several of the longer texts of these messages.
+    fn chats_with_the_words_of(&self, messages: &[MessageRecord]) -> Result<Vec<String>> {
+        let mut texts: Vec<&str> = messages
+            .iter()
+            .filter(|m| m.msg_type == MessageType::Text)
+            .filter_map(|m| m.text.as_deref())
+            .map(str::trim)
+            .filter(|text| (6..=60).contains(&text.chars().count()) && !text.contains('\n'))
+            .collect();
+        texts.sort_by_key(|text| std::cmp::Reverse(text.chars().count()));
+        texts.dedup();
+        let mut hits: HashMap<String, usize> = HashMap::new();
+        for text in texts.into_iter().take(5) {
+            let filter = SearchFilter {
+                query: text,
+                chat_id: None,
+                msg_type: None,
+                date_from: None,
+                date_to: None,
+            };
+            let chats: HashSet<String> = self
+                .search_messages(filter, 20)?
+                .into_iter()
+                .map(|hit| hit.message.chat_id)
+                .collect();
+            for id in chats {
+                *hits.entry(id).or_default() += 1;
+            }
+        }
+        Ok(hits
+            .into_iter()
+            .filter(|(_, count)| *count >= 2)
+            .map(|(id, _)| id)
+            .collect())
     }
 
     /// Note that a source has read a chat, and how far.

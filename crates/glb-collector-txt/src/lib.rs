@@ -150,7 +150,7 @@ pub fn parse_line_txt(
     let saved_on = head
         .clone()
         .filter(|line| is_save_date_line(line))
-        .find_map(|line| save_date(line));
+        .find_map(save_date);
     let incomplete = head.clone().any(is_incomplete_line);
 
     // Pass 2: Build messages sequentially

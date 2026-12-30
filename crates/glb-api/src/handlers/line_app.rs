@@ -13,6 +13,7 @@ use axum::extract::State;
 use chrono::{DateTime, FixedOffset, Local};
 use glb_model::{BackupSource, CollectorConfig, LineAppDevice, LineAppMethod};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -391,6 +392,10 @@ async fn run_device(
         let mut lines = BufReader::new(stdout).lines();
         // The chat taken in last, by its title, with the name the backup knows it by.
         let mut latest: Option<(String, String)> = None;
+        // How many chats each way of reading handed over: read in several ways, a chat comes
+        // once for each of them and is still one chat.
+        let mut by_way: HashMap<Option<String>, usize> = HashMap::new();
+        let chats_before = line_app.lock().run.as_ref().map_or(0, |run| run.chats);
         loop {
             let line = tokio::select! {
                 line = lines.next_line() => line?,
@@ -459,7 +464,10 @@ async fn run_device(
             match taken {
                 Ok(taken) => {
                     // Pictures belong to a chat that was counted already.
-                    run.chats += usize::from(!pictures);
+                    if !pictures {
+                        *by_way.entry(event.method.clone()).or_default() += 1;
+                    }
+                    run.chats = chats_before + by_way.values().max().copied().unwrap_or(0);
                     run.messages_added += taken.messages;
                     run.files_added += taken.files;
                 }
@@ -756,8 +764,7 @@ mod tests {
                 "emulator-5554",
                 "sync",
                 "--out",
-                "/x",
-                "--with-unread"
+                "/x"
             ]
         );
     }

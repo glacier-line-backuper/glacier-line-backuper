@@ -97,6 +97,7 @@ export function endedReason(ended: string | undefined, t: MessageDict): string {
     case 'lost_app':
     case 'unreadable':
     case 'stuck':
+    case 'words':
     case 'failed':
       return t.endedTrouble;
     default:
