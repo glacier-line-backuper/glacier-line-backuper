@@ -2740,7 +2740,9 @@ impl<'a> Reader<'a> {
                 rooms.insert(at, rooms[at]);
             }
         }
-        let within = self.within_one_day(&entries, ended, gaps);
+        // Between the parts of a message that was cut off no day can stand unseen: only where
+        // looks could not be joined may there be one.
+        let within = self.within_one_day(&entries, ended, gaps - loose.len());
         if let Some(day) = within {
             entries.insert(0, Entry::Item(Item::Date(day)));
             rooms.insert(0, (rooms[0].0, rooms[0].0));
