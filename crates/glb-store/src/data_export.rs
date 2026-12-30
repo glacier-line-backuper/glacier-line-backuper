@@ -5,7 +5,7 @@ use crate::BackupStore;
 use crate::canonical::{MessageLog, read_chat_info, sanitize_path_segment};
 use anyhow::Result;
 use chrono::{Local, NaiveDate};
-use glb_model::{ChatInfo, MessageRecord};
+use glb_model::{ChatInfo, MessageRecord, Reading};
 use serde::Serialize;
 use std::fmt::Write;
 
@@ -107,7 +107,34 @@ impl BackupStore {
     }
 }
 
-const CSV_HEADER: &str = "seq,timestamp,date,time,sender,sender_id,type,text,media_path,media_mime,media_size,reply_to,unsent,edited,source,message_id";
+/// `ui-tree@android`.
+pub(crate) fn source_name(reading: &Reading) -> String {
+    let method = reading.source.method.as_str();
+    match reading.source.platform {
+        Some(platform) => format!("{method}@{}", platform.as_str()),
+        None => method.to_string(),
+    }
+}
+
+/// What a source says differently from what is shown, on one line; `None` if nothing.
+fn other_version(reading: &Reading) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(at) = &reading.timestamp {
+        parts.push(at.format("%Y-%m-%d %H:%M").to_string());
+    }
+    if let Some(sender) = &reading.sender {
+        parts.push(sender.display_name.clone());
+    }
+    if let Some(kind) = reading.msg_type {
+        parts.push(format!("[{}]", kind.as_str()));
+    }
+    if let Some(text) = &reading.text {
+        parts.push(text.clone());
+    }
+    (!parts.is_empty()).then(|| format!("{}: {}", source_name(reading), parts.join(" · ")))
+}
+
+const CSV_HEADER: &str = "seq,timestamp,date,time,sender,sender_id,type,text,media_path,media_mime,media_size,reply_to,unsent,edited,source,message_id,read_by,other_readings";
 
 /// RFC 4180 CSV with CRLF line endings and a UTF-8 byte-order mark, which Excel needs to read
 /// Chinese, Japanese and Thai text correctly.
@@ -147,6 +174,14 @@ fn render_csv(messages: &[&MessageRecord]) -> String {
         push_text_field(&mut csv, m.reply_to.as_deref().unwrap_or(""));
         let _ = write!(csv, ",{},{},{},", m.unsent, m.edited, m.source.as_str());
         push_text_field(&mut csv, &m.id);
+        // Which sources had the message, and what they said where it is not what is shown.
+        let readings = m.all_readings();
+        let sources: Vec<String> = readings.iter().map(source_name).collect();
+        let others: Vec<String> = readings.iter().filter_map(other_version).collect();
+        csv.push(',');
+        push_text_field(&mut csv, &sources.join(" "));
+        csv.push(',');
+        push_text_field(&mut csv, &others.join("\n"));
         csv.push_str("\r\n");
     }
     csv

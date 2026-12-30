@@ -42,7 +42,9 @@ impl BackupStore {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT chat_id, title, is_group, members_json, message_count, last_message_at,
-                    last_message_preview
+                    last_message_preview, coverage_json,
+                    (SELECT COUNT(*) FROM messages m
+                     WHERE m.chat_id = chats.chat_id AND m.differs = 1)
              FROM chats
              ORDER BY COALESCE(last_message_epoch_ms, 0) DESC, title ASC",
         )?;
@@ -57,6 +59,10 @@ impl BackupStore {
                 last_message_at: last_message_at
                     .and_then(|s| DateTime::parse_from_rfc3339(&s).ok()),
                 last_message_preview: row.get(6)?,
+                coverage: row
+                    .get::<_, Option<String>>(7)?
+                    .and_then(|s| serde_json::from_str(&s).ok()),
+                differing_count: row.get::<_, i64>(8)? as u64,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -111,6 +117,21 @@ impl BackupStore {
             }
         }
         Ok((images, videos, files, stickers))
+    }
+
+    /// The messages of a chat whose sources disagree, oldest first.
+    pub fn differing_messages(&self, chat_id: &str, limit: usize) -> Result<Vec<MessageRecord>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages m
+             WHERE m.chat_id = ?1 AND m.differs = 1 ORDER BY m.seq LIMIT ?2"
+        ))?;
+        Ok(stmt
+            .query_map(
+                params![chat_id, limit.clamp(1, 2000) as i64],
+                map_message_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Resolve a permanent `message_id` to its current `seq` inside `chat_id` (used when paging

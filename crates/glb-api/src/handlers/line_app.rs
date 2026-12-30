@@ -4,17 +4,15 @@
 //! over one file per chat. What it hands over goes the same way as a file the user imports, so
 //! the same messages are recognised whichever way they came.
 
-use super::chats::{ImportTxtRequest, import_transcript};
+use super::transcripts::{Folders, KEPT_FOLDER, take_in};
 use crate::AppState;
 use crate::error::ApiError;
 use anyhow::{Context, Result, bail};
 use axum::Json;
 use axum::extract::State;
 use chrono::{DateTime, FixedOffset, Local};
-use glb_model::{BackupSource, CollectorConfig, LineAppDevice, MessageType};
-use glb_store::MediaUpload;
+use glb_model::{BackupSource, CollectorConfig, LineAppDevice};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -114,328 +112,27 @@ fn reader_path() -> Option<PathBuf> {
 
 /// One line of what the reader reports while it runs.
 #[derive(Deserialize)]
-struct Event {
-    event: String,
+pub(super) struct Event {
+    pub(super) event: String,
     #[serde(default)]
-    kind: String,
+    pub(super) kind: String,
     #[serde(default)]
-    file: Option<String>,
+    pub(super) file: Option<String>,
     #[serde(default)]
-    title: Option<String>,
+    pub(super) title: Option<String>,
     /// With `started`: the way of reading that is being used.
     #[serde(default)]
-    method: Option<String>,
+    pub(super) method: Option<String>,
     /// With `note`: what the reader has to say, such as why a way of reading did not work.
     #[serde(default)]
-    text: Option<String>,
+    pub(super) text: Option<String>,
     /// With `progress`: how many chats there are to read.
     #[serde(default)]
-    total: usize,
+    pub(super) total: usize,
     /// With `chat`: how many minutes the clock of the device the chat was read on is ahead of
     /// world time, where that is not this computer.
     #[serde(default)]
-    utc_offset: Option<i32>,
-}
-
-/// A chat the reader read off the screen itself.
-#[derive(Deserialize)]
-struct Transcript {
-    title: String,
-    /// The name of the signed-in user, where the reader could tell it.
-    #[serde(default)]
-    own_name: Option<String>,
-    lines: Vec<TranscriptLine>,
-}
-
-#[derive(Deserialize)]
-struct TranscriptLine {
-    date: chrono::NaiveDate,
-    time: String,
-    sender: Option<String>,
-    text: String,
-    /// The photo, video, voice message or file the message is, where the reader got hold of it.
-    #[serde(default)]
-    media: Option<TranscriptMedia>,
-}
-
-#[derive(Deserialize)]
-struct TranscriptMedia {
-    /// The name of the file in the reader's folder.
-    file: String,
-    kind: String,
-    #[serde(default)]
-    name: Option<String>,
-    /// Only the small picture the app shows in the chat: the device did not hold the original.
-    #[serde(default)]
-    preview: bool,
-}
-
-/// What files that are only the small picture of a photo are called in the backup, so that the
-/// photo itself can take their place when a later backup brings it.
-const PREVIEW_PREFIX: &str = "preview-";
-/// The folder of a backup where the files LINE for Windows saved itself stay under the names
-/// LINE knows them by.
-const KEPT_FOLDER: &str = "line-saved";
-
-fn kind_of(media: &TranscriptMedia) -> Option<MessageType> {
-    Some(match media.kind.as_str() {
-        "image" => MessageType::Image,
-        "video" => MessageType::Video,
-        "audio" => MessageType::Audio,
-        "file" => MessageType::File,
-        _ => return None,
-    })
-}
-
-/// A file name of the reader's own folder and nothing else: the reader must not point anywhere
-/// else.
-fn plain_name(name: &str) -> Result<&str> {
-    if Path::new(name)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .as_deref()
-        != Some(name)
-    {
-        bail!("the reader named a file outside its folder");
-    }
-    Ok(name)
-}
-
-/// Which stored message each file of a transcript belongs to. A transcript tells the minute a
-/// message was sent and what kind it is; where several of a kind share a minute they are taken
-/// in order, and only if the backup holds exactly as many, so that no file lands on the wrong
-/// message.
-fn media_targets(
-    transcript: &Transcript,
-    stored: &[glb_model::MessageRecord],
-) -> Vec<(usize, String, u64)> {
-    type Minute = (chrono::NaiveDate, String, &'static str);
-    let mut in_backup: HashMap<Minute, Vec<&glb_model::MessageRecord>> = HashMap::new();
-    for record in stored
-        .iter()
-        .filter(|r| r.deleted_at.is_none() && !r.unsent)
-    {
-        let at = record.timestamp.naive_local();
-        in_backup
-            .entry((
-                at.date(),
-                at.format("%H:%M").to_string(),
-                record.msg_type.as_str(),
-            ))
-            .or_default()
-            .push(record);
-    }
-    for records in in_backup.values_mut() {
-        records.sort_by_key(|r| r.seq);
-    }
-    let mut read: HashMap<Minute, Vec<usize>> = HashMap::new();
-    for (index, line) in transcript.lines.iter().enumerate() {
-        // Lines without a file count too: they hold their place among the others.
-        let kind = line
-            .media
-            .as_ref()
-            .and_then(kind_of)
-            .or_else(|| MessageType::from_placeholder(&line.text))
-            .or_else(|| line.text.starts_with("[檔案]").then_some(MessageType::File));
-        if let Some(kind) = kind {
-            read.entry((line.date, line.time.clone(), kind.as_str()))
-                .or_default()
-                .push(index);
-        }
-    }
-    let mut targets = Vec::new();
-    for (minute, lines) in read {
-        let Some(records) = in_backup.get(&minute).filter(|r| r.len() == lines.len()) else {
-            continue;
-        };
-        for (line, record) in lines.into_iter().zip(records) {
-            let Some(media) = &transcript.lines[line].media else {
-                continue;
-            };
-            // What the backup already holds stays, except a small picture when the photo
-            // itself has come.
-            let replaceable = record.media.as_ref().is_none_or(|held| {
-                !media.preview
-                    && Path::new(&held.path)
-                        .file_name()
-                        .is_some_and(|n| n.to_string_lossy().starts_with(PREVIEW_PREFIX))
-            });
-            if replaceable {
-                targets.push((line, record.id.clone(), record.seq));
-            }
-        }
-    }
-    // A chat saved on a computer has a file as a message that is the file's name, which the
-    // backup holds as text. Such a file belongs to the message of its minute that says its
-    // name; as above, only where as many say it as files were read.
-    let placed: std::collections::HashSet<usize> = targets.iter().map(|target| target.0).collect();
-    let mut named: HashMap<(chrono::NaiveDate, String, String), Vec<usize>> = HashMap::new();
-    for (index, line) in transcript.lines.iter().enumerate() {
-        let name = line
-            .media
-            .as_ref()
-            .filter(|media| media.kind == "file")
-            .and_then(|media| media.name.as_deref())
-            .map(str::trim)
-            .filter(|name| !name.is_empty());
-        if let Some(name) = name.filter(|_| !placed.contains(&index)) {
-            named
-                .entry((line.date, line.time.clone(), name.to_string()))
-                .or_default()
-                .push(index);
-        }
-    }
-    for ((date, time, name), lines) in named {
-        let mut records: Vec<&glb_model::MessageRecord> = stored
-            .iter()
-            .filter(|record| record.deleted_at.is_none() && !record.unsent)
-            .filter(|record| {
-                let at = record.timestamp.naive_local();
-                at.date() == date && at.format("%H:%M").to_string() == time
-            })
-            .filter(|record| {
-                record.text.as_deref().is_some_and(|text| {
-                    let text = text.trim();
-                    text == name
-                        || text
-                            .strip_suffix(name.as_str())
-                            .is_some_and(|before| before.ends_with([' ', '\t']))
-                })
-            })
-            .collect();
-        records.sort_by_key(|record| record.seq);
-        if records.len() != lines.len() {
-            continue;
-        }
-        for (line, record) in lines.into_iter().zip(records) {
-            if record.media.is_none() {
-                targets.push((line, record.id.clone(), record.seq));
-            }
-        }
-    }
-    targets.sort();
-    targets
-}
-
-/// Put the files the reader brought with a transcript onto the messages they belong to.
-async fn attach_media(
-    state: &AppState,
-    folders: Folders<'_>,
-    chat_id: &str,
-    transcript: &Transcript,
-) -> Result<usize> {
-    if transcript.lines.iter().all(|line| line.media.is_none()) {
-        return Ok(0);
-    }
-    let id = chat_id.to_string();
-    let stored = state
-        .with_store(move |store| store.read_messages_jsonl_on_disk(&id))
-        .await
-        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    let mut uploads = Vec::new();
-    let mut kept_files = Vec::new();
-    for (line, target_id, seq) in media_targets(transcript, &stored) {
-        let media = transcript.lines[line]
-            .media
-            .as_ref()
-            .expect("chosen for it");
-        let file = plain_name(&media.file)?;
-        // What LINE saved itself is in the folder where it stays, the rest with the transcripts.
-        let mut from_kept = None;
-        if let Some(kept) = folders.kept
-            && let Ok(bytes) = tokio::fs::read(kept.join(file)).await
-        {
-            from_kept = Some((kept.join(file), bytes));
-        }
-        let (kept_as, bytes) = match from_kept {
-            Some((path, bytes)) => (Some(path), bytes),
-            None => match tokio::fs::read(folders.out.join(file)).await {
-                Ok(bytes) => (None, bytes),
-                Err(_) => continue,
-            },
-        };
-        kept_files.push(kept_as);
-        let name = media
-            .name
-            .clone()
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| format!("line-{}", media.kind));
-        uploads.push(MediaUpload {
-            target_id: Some(target_id),
-            target_seq: Some(seq),
-            filename: if media.preview {
-                format!("{PREVIEW_PREFIX}{name}")
-            } else {
-                name
-            },
-            mime: None,
-            bytes,
-        });
-    }
-    if uploads.is_empty() {
-        return Ok(0);
-    }
-    let id = chat_id.to_string();
-    let results = state
-        .with_store(move |store| store.attach_media_files(&id, uploads))
-        .await
-        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    // What LINE saved stays where LINE says it is, as a second name of the backup's own file
-    // rather than a second copy.
-    for (kept, result) in kept_files.iter().zip(&results) {
-        if let (Some(kept), Ok(record)) = (kept, result)
-            && let Some(media) = &record.media
-            && let Some(stored) = state.store().resolve_media_file(chat_id, &media.path)
-        {
-            same_file(&stored, kept);
-        }
-    }
-    Ok(results.iter().filter(|r| r.is_ok()).count())
-}
-
-/// The folders of one run of the reader.
-#[derive(Clone, Copy)]
-struct Folders<'a> {
-    /// Where the transcripts go, and whatever is only there for the run.
-    out: &'a Path,
-    /// Where the files LINE saves itself stay, if anywhere.
-    kept: Option<&'a Path>,
-}
-
-/// Make `kept` another name of the file `stored` instead of a copy of it, where the disk can do
-/// that. Where it cannot, the copy stays as it is.
-fn same_file(stored: &Path, kept: &Path) {
-    let link = kept.with_extension("glb-link");
-    let _ = std::fs::remove_file(&link);
-    if std::fs::hard_link(stored, &link).is_ok() && std::fs::rename(&link, kept).is_err() {
-        let _ = std::fs::remove_file(&link);
-    }
-}
-
-/// Write a transcript the way LINE's phone apps export a chat, which the importer reads.
-fn transcript_as_export(transcript: &Transcript, own_name: Option<&str>) -> String {
-    // What the user set wins; then what the reader found; then a plain "me".
-    let own_name = own_name.or(transcript.own_name.as_deref()).unwrap_or("我");
-    let mut out = format!("[LINE] {}的聊天記錄\n", transcript.title);
-    let mut day = None;
-    for line in &transcript.lines {
-        if day != Some(line.date) {
-            day = Some(line.date);
-            out.push_str(&format!("\n{}\n", line.date.format("%Y/%m/%d")));
-        }
-        match &line.sender {
-            Some(sender) => {
-                let sender = if sender.is_empty() {
-                    own_name
-                } else {
-                    sender.as_str()
-                };
-                out.push_str(&format!("{}\t{}\t{}\n", line.time, sender, line.text));
-            }
-            None => out.push_str(&format!("{}\t{}\n", line.time, line.text)),
-        }
-    }
-    out
+    pub(super) utc_offset: Option<i32>,
 }
 
 /// How much one run is to read.
@@ -507,84 +204,6 @@ fn reader_arguments(
     arguments
 }
 
-async fn take_in(
-    state: &AppState,
-    folders: Folders<'_>,
-    event: &Event,
-    own_name: Option<&str>,
-    latest: &mut Option<(String, String)>,
-) -> Result<Taken> {
-    let name = plain_name(event.file.as_deref().context("the reader named no file")?)?;
-    let path = folders.out.join(name);
-    let bytes = tokio::fs::read(&path).await?;
-    let _ = tokio::fs::remove_file(&path).await;
-    let mut with_files = None;
-    let (content, title) = match event.kind.as_str() {
-        "line-export" => (
-            String::from_utf8_lossy(&bytes).to_string(),
-            event.title.clone(),
-        ),
-        "transcript" => {
-            let transcript: Transcript = serde_json::from_slice(&bytes)?;
-            let content = transcript_as_export(&transcript, own_name);
-            let title = Some(transcript.title.clone());
-            with_files = Some(transcript);
-            (content, title)
-        }
-        // Pictures of the photos of the chat that was handed over just before: nothing to
-        // take in, only files for messages that are there already.
-        "pictures" => {
-            let transcript: Transcript = serde_json::from_slice(&bytes)?;
-            let chat_id = latest
-                .as_ref()
-                .filter(|(title, _)| *title == transcript.title)
-                .map(|(_, chat_id)| chat_id.clone())
-                .context("pictures came without the chat they belong to")?;
-            let files = attach_media(state, folders, &chat_id, &transcript).await?;
-            return Ok(Taken { messages: 0, files });
-        }
-        other => bail!("the reader handed over something unknown: {other}"),
-    };
-    let result = import_transcript(
-        state,
-        ImportTxtRequest {
-            content,
-            filename: None,
-            chat_title: title,
-            utc_offset_minutes: event.utc_offset,
-        },
-    )
-    .await
-    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    *latest = Some((
-        event
-            .title
-            .clone()
-            .unwrap_or_else(|| result.chat_title.clone()),
-        result.chat_id.clone(),
-    ));
-    let mut files = 0;
-    if let Some(transcript) = &with_files {
-        // A file that does not find its message is no reason to call the chat failed.
-        match attach_media(state, folders, &result.chat_id, transcript).await {
-            Ok(attached) => files = attached,
-            Err(error) => {
-                tracing::warn!("Files of a chat from the LINE app were not stored: {error:#}")
-            }
-        }
-    }
-    Ok(Taken {
-        messages: result.appended_count,
-        files,
-    })
-}
-
-/// What one chat of the reader added to the backup.
-struct Taken {
-    messages: usize,
-    files: usize,
-}
-
 /// Where the reader keeps how far each chat was read: next to the index, not in the backup.
 /// Where the files LINE saves itself in this run are to stay: in the backup, in a folder of
 /// the run's own. Only for LINE for Windows, which saves each photo once and shows from then
@@ -620,6 +239,9 @@ async fn run_reader(state: &AppState, line_app: &LineApp, limits: Limits) -> Res
     for device in config.line_app_devices_in_use() {
         let mut config = config.clone();
         config.line_app_device = device;
+        if device == LineAppDevice::Android && !config.line_app_android_methods.is_empty() {
+            config.line_app_methods = config.line_app_android_methods.clone();
+        }
         // A way of reading only a phone has falls back to the best on a computer.
         if device == LineAppDevice::Computer
             && matches!(
@@ -1015,182 +637,6 @@ pub(crate) async fn stop(State(state): State<AppState>) -> Json<Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_kept_file_becomes_a_second_name_of_the_stored_one() {
-        let folder = tempfile::tempdir().unwrap();
-        let stored = folder.path().join("stored.jpg");
-        let kept = folder.path().join("media-0001-000.jpg");
-        std::fs::write(&stored, b"photo").unwrap();
-        std::fs::write(&kept, b"photo").unwrap();
-        same_file(&stored, &kept);
-        assert_eq!(std::fs::read(&kept).unwrap(), b"photo");
-        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 2);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            assert_eq!(
-                std::fs::metadata(&stored).unwrap().ino(),
-                std::fs::metadata(&kept).unwrap().ino()
-            );
-        }
-        // Without the stored file the kept one stays as it is.
-        std::fs::remove_file(&stored).unwrap();
-        same_file(&stored, &kept);
-        assert_eq!(std::fs::read(&kept).unwrap(), b"photo");
-    }
-
-    #[test]
-    fn a_file_goes_to_the_message_it_came_with() {
-        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
-        let line = |time: &str, text: &str, file: Option<(&str, bool)>| TranscriptLine {
-            date: day,
-            time: time.to_string(),
-            sender: Some("Alice".to_string()),
-            text: text.to_string(),
-            media: file.map(|(file, preview)| TranscriptMedia {
-                file: file.to_string(),
-                kind: "image".to_string(),
-                name: None,
-                preview,
-            }),
-        };
-        let transcript = Transcript {
-            title: "讀書會".to_string(),
-            own_name: None,
-            lines: vec![
-                line("09:05", "早", None),
-                // Two photos in one minute: the device holds only the second.
-                line("09:06", "[照片]", None),
-                line("09:06", "[照片]", Some(("media-000001", true))),
-                line("09:07", "[照片]", Some(("media-000002", false))),
-            ],
-        };
-        let text = transcript_as_export(&transcript, None);
-        let options = glb_collector_txt::ParseOptions {
-            tz_offset: FixedOffset::east_opt(0),
-            ..Default::default()
-        };
-        let mut stored = glb_collector_txt::parse_line_txt(&text, None, &options)
-            .unwrap()
-            .messages;
-        for (seq, record) in stored.iter_mut().enumerate() {
-            record.seq = seq as u64 + 1;
-            record.id = format!("m{}", seq + 1);
-        }
-        let targets = media_targets(&transcript, &stored);
-        assert_eq!(
-            targets,
-            [(2, "m3".to_string(), 3), (3, "m4".to_string(), 4)]
-        );
-
-        // What the backup holds stays, except a small picture when the photo itself comes.
-        let held = |name: &str| {
-            Some(glb_model::MediaAttachment {
-                path: format!("media/{name}"),
-                mime: None,
-                size: None,
-                sha256: None,
-            })
-        };
-        stored[2].media = held("preview-line-image.jpg");
-        stored[3].media = held("preview-line-image-2.jpg");
-        assert_eq!(
-            media_targets(&transcript, &stored),
-            [(3, "m4".to_string(), 4)]
-        );
-        stored[3].media = held("photo.jpg");
-        assert!(media_targets(&transcript, &stored).is_empty());
-
-        // One photo fewer in the backup than was read: nothing is guessed.
-        stored.remove(1);
-        stored[2].media = None;
-        assert_eq!(
-            media_targets(&transcript, &stored),
-            [(3, "m4".to_string(), 4)]
-        );
-    }
-
-    #[test]
-    fn a_file_goes_to_the_message_that_says_its_name() {
-        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
-        let file = |time: &str, name: &str| TranscriptLine {
-            date: day,
-            time: time.to_string(),
-            sender: Some(String::new()),
-            text: format!("[檔案] {name}"),
-            media: Some(TranscriptMedia {
-                file: "media-0001-000.pdf".to_string(),
-                kind: "file".to_string(),
-                name: Some(name.to_string()),
-                preview: false,
-            }),
-        };
-        let transcript = Transcript {
-            title: "Amy".to_string(),
-            own_name: None,
-            lines: vec![file("14:23", "a report.pdf"), file("14:30", "gone.pdf")],
-        };
-        // What LINE for a computer saves of the chat: the file is a message of its name.
-        let text = "[LINE] Amy的聊天記錄\n\n2026/12/18\n14:22\tAmy\tsee this\n\
-                    14:23\tAmy\ta report.pdf\n14:23\tAmy\tnot a report.pdf at all\n";
-        let options = glb_collector_txt::ParseOptions {
-            tz_offset: FixedOffset::east_opt(0),
-            ..Default::default()
-        };
-        let mut stored = glb_collector_txt::parse_line_txt(text, None, &options)
-            .unwrap()
-            .messages;
-        for (seq, record) in stored.iter_mut().enumerate() {
-            record.seq = seq as u64 + 1;
-            record.id = format!("m{}", seq + 1);
-        }
-        // Only the message that is the name; a file no message names goes nowhere.
-        assert_eq!(
-            media_targets(&transcript, &stored),
-            [(0, "m2".to_string(), 2)]
-        );
-    }
-
-    #[test]
-    fn a_transcript_reads_like_an_export_of_the_phone_app() {
-        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
-        let line = |time: &str, sender: Option<&str>, text: &str| TranscriptLine {
-            date: day,
-            time: time.to_string(),
-            sender: sender.map(str::to_string),
-            text: text.to_string(),
-            media: None,
-        };
-        let transcript = Transcript {
-            title: "讀書會".to_string(),
-            own_name: None,
-            lines: vec![
-                line("09:05", Some("Alice"), "早"),
-                line("09:05", None, "Bob加入聊天"),
-                line("09:06", Some(""), "早安"),
-            ],
-        };
-        // What the user set wins over what the reader found, and that over a plain "me".
-        let mut named = Transcript {
-            title: "A".to_string(),
-            own_name: Some("小明".to_string()),
-            lines: vec![line("09:06", Some(""), "早安")],
-        };
-        assert!(transcript_as_export(&named, Some("阿明")).contains("\t阿明\t"));
-        assert!(transcript_as_export(&named, None).contains("\t小明\t"));
-        named.own_name = None;
-        assert!(transcript_as_export(&named, None).contains("\t我\t"));
-        let text = transcript_as_export(&transcript, None);
-        assert_eq!(
-            text,
-            "[LINE] 讀書會的聊天記錄\n\n2026/12/27\n09:05\tAlice\t早\n09:05\tBob加入聊天\n09:06\t我\t早安\n"
-        );
-        let parsed = glb_collector_txt::parse_line_txt(&text, None, &Default::default()).unwrap();
-        assert_eq!(parsed.chat.title, "讀書會");
-        assert_eq!(parsed.messages.len(), 3);
-        assert_eq!(parsed.messages[2].sender.display_name, "我");
-    }
 
     #[test]
     fn the_reader_is_told_what_the_settings_say() {

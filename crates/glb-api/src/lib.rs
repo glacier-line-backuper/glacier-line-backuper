@@ -307,6 +307,7 @@ fn protected_routes(state: &AppState) -> Router<AppState> {
             "/chats/{chat_id}",
             get(chats::get).delete(trash::delete_chat),
         )
+        .route("/chats/{chat_id}/readings", get(chats::readings))
         .route(
             "/chats/{chat_id}/messages/delete",
             post(trash::delete_messages),

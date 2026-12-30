@@ -16,9 +16,9 @@ pub(crate) const META_BACKUP_DIR: &str = "backup_dir";
 /// Columns expected by [`map_message_row`], in order, from a table aliased `m`.
 pub(crate) const MESSAGE_COLUMNS: &str = "m.id, m.chat_id, m.seq, m.timestamp_rfc3339, \
      m.timestamp_precision, m.sender_id, m.sender_name, m.msg_type, m.text, m.media_json, \
-     m.reply_to, m.unsent, m.edited, m.reactions_json, m.source";
+     m.reply_to, m.unsent, m.edited, m.reactions_json, m.source, m.readings_json";
 /// Index of the first column after [`MESSAGE_COLUMNS`].
-pub(crate) const MESSAGE_COLUMN_COUNT: usize = 15;
+pub(crate) const MESSAGE_COLUMN_COUNT: usize = 16;
 
 pub(crate) fn get_meta(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(conn
@@ -94,7 +94,8 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<()> {
              message_count INTEGER NOT NULL DEFAULT 0,
              last_message_at TEXT,
              last_message_epoch_ms INTEGER,
-             last_message_preview TEXT
+             last_message_preview TEXT,
+             coverage_json TEXT
          );
 
          CREATE TABLE IF NOT EXISTS messages (
@@ -115,6 +116,8 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<()> {
              edited INTEGER NOT NULL DEFAULT 0,
              reactions_json TEXT NOT NULL DEFAULT '[]',
              source TEXT NOT NULL,
+             readings_json TEXT,
+             differs INTEGER NOT NULL DEFAULT 0,
              UNIQUE(chat_id, seq),
              UNIQUE(chat_id, id)
          );
@@ -141,6 +144,22 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<()> {
              tokenize='trigram'
          );",
     )?;
+    // An index from before readings were kept gets the columns here and is rebuilt afterwards,
+    // since its version of the content is older as well.
+    for (table, column, kind) in [
+        ("messages", "readings_json", "TEXT"),
+        ("messages", "differs", "INTEGER NOT NULL DEFAULT 0"),
+        ("chats", "coverage_json", "TEXT"),
+    ] {
+        let there: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+            [table, column],
+            |r| r.get(0),
+        )?;
+        if there == 0 {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
+        }
+    }
     // Upgrade existing SQLite databases created before UNIQUE(chat_id, id) was added.
     // If a pre-existing disposable cache holds legacy duplicate synthetic IDs, clear and flag it
     // dirty so `BackupStore::open` rebuilds cleanly from canonical JSONL files.
@@ -200,13 +219,17 @@ pub(crate) fn insert_message_row(conn: &Connection, msg: &MessageRecord) -> Resu
     let ts_ms = msg.timestamp.timestamp_millis();
     let media_json = msg.media.as_ref().map(serde_json::to_string).transpose()?;
     let reactions_json = serde_json::to_string(&msg.reactions)?;
+    let readings_json = (!msg.readings.is_empty())
+        .then(|| serde_json::to_string(&msg.readings))
+        .transpose()?;
 
     conn.execute(
         "INSERT OR IGNORE INTO messages (
              id, chat_id, seq, timestamp_rfc3339, timestamp_epoch_ms, timestamp_precision,
              sender_id, sender_name, msg_type, text, media_json, reply_to,
-             unsent, edited, reactions_json, source
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+             unsent, edited, reactions_json, source, readings_json, differs
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                   ?17, ?18)",
         params![
             msg.id,
             msg.chat_id,
@@ -224,6 +247,8 @@ pub(crate) fn insert_message_row(conn: &Connection, msg: &MessageRecord) -> Resu
             i64::from(msg.edited),
             reactions_json,
             msg.source.as_str(),
+            readings_json,
+            i64::from(msg.readings_differ()),
         ],
     )?;
 
@@ -272,6 +297,7 @@ pub(crate) fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Messa
     let reactions_raw: String = row.get(13)?;
     let reactions: Vec<String> = serde_json::from_str(&reactions_raw).unwrap_or_default();
     let source_str: String = row.get(14)?;
+    let readings_raw: Option<String> = row.get(15)?;
 
     Ok(MessageRecord {
         format_version: FORMAT_VERSION,
@@ -294,5 +320,8 @@ pub(crate) fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Messa
         source: MessageSource::from_db_str(&source_str),
         raw: None,
         deleted_at: None,
+        readings: readings_raw
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default(),
     })
 }

@@ -55,6 +55,7 @@ fn stores_dedups_searches_cjk_and_rebuilds_index() {
         source: MessageSource::TxtImport,
         raw: None,
         deleted_at: None,
+        readings: Vec::new(),
     };
 
     let batch1 = vec![
@@ -269,6 +270,7 @@ fn msg(chat_id: &str, minute: u32, text: &str) -> MessageRecord {
         source: MessageSource::TxtImport,
         raw: None,
         deleted_at: None,
+        readings: Vec::new(),
     }
 }
 
@@ -926,7 +928,7 @@ fn data_export_escapes_csv_fields_and_filters_by_local_date() {
         .unwrap();
     assert_eq!(name, "c.csv");
     assert!(csv.contains("\"he said \"\"hi\"\",\nthen left\""));
-    assert!(csv.contains(",\"msg_0\",false,false,txt-import,\"msg_1\"\r\n"));
+    assert!(csv.contains(",\"msg_0\",false,false,txt-import,\"msg_1\",\"txt-export\",\r\n"));
     assert!(csv.contains("\"'-1 next day\""));
 
     let only_16th = DateRange {

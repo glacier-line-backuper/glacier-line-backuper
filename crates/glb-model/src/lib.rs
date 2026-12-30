@@ -3,9 +3,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod media;
+mod readings;
 
 pub use media::{
     ext_for_mime, guess_mime_from_filename, sniff_mime_from_bytes, strip_file_size_suffix,
+};
+
+pub use readings::{
+    ChatCoverage, OWN_PLACEHOLDERS, Reading, ReadingGap, ReadingMethod, ReadingPlatform,
+    ReadingRun, ReadingSource, ReadingsMode, UNKNOWN_SENDER_ID, Untold, comparable_content,
+    comparable_text, is_own_placeholder,
 };
 
 pub const FORMAT_VERSION: u32 = 1;
@@ -184,6 +191,10 @@ pub struct MessageRecord {
     /// again; everything that shows or exports messages leaves it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_at: Option<DateTime<FixedOffset>>,
+    /// What each source said of this message. Empty for a message only one source has given
+    /// and that needs no more said than `source` says, as in backups of before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readings: Vec<Reading>,
 }
 
 /// Capabilities reported by `/api/capabilities` so the shared React frontend automatically
@@ -259,6 +270,12 @@ pub struct ChatSummary {
     pub message_count: u64,
     pub last_message_at: Option<DateTime<FixedOffset>>,
     pub last_message_preview: Option<String>,
+    /// Messages whose sources disagree.
+    #[serde(default)]
+    pub differing_count: u64,
+    /// How whole the chat is, where that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<ChatCoverage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -294,6 +311,19 @@ pub struct ImportResult {
     pub duplicate_count: usize,
     #[serde(default)]
     pub unsent_count: usize,
+    /// Messages that were there already and that this source says differently.
+    #[serde(default)]
+    pub differing_count: usize,
+    /// Messages of the backup, in the time this source covers, that it does not have.
+    #[serde(default)]
+    pub not_in_source_count: usize,
+    /// Messages that were not added because the source agrees with the backup on so little: it
+    /// is of another time zone, or of another chat of the same name.
+    #[serde(default)]
+    pub left_out_count: usize,
+    /// How whole the chat is now, where that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<ChatCoverage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -397,6 +427,25 @@ pub struct CollectorConfig {
     /// Whether a report of the week's backups is sent there once a week.
     #[serde(default)]
     pub weekly_report: bool,
+    /// What is shown where the sources of a message disagree.
+    #[serde(default)]
+    pub readings_mode: ReadingsMode,
+    /// The ways of reading LINE on this computer, each a reading of its own; empty for the one
+    /// in `line_app_method`.
+    #[serde(default)]
+    pub line_app_methods: Vec<LineAppMethod>,
+    /// The same for an Android device; empty for the ways of this computer.
+    #[serde(default)]
+    pub line_app_android_methods: Vec<LineAppMethod>,
+    /// Where the program that recognizes text in pictures listens (`http://host:port`).
+    #[serde(default)]
+    pub line_app_recognizer: Option<String>,
+    /// Keep the pictures of the screen beside the messages that were read from it.
+    #[serde(default)]
+    pub line_app_keep_screens: bool,
+    /// How long one chat may be read, in minutes.
+    #[serde(default)]
+    pub line_app_chat_minutes: Option<u32>,
 }
 
 impl CollectorConfig {
@@ -439,6 +488,8 @@ pub enum LineAppMethod {
     Files,
     /// Recognize the text in pictures of the screen (Android).
     Ocr,
+    /// Recognize the lines in pictures of LINE's window, on any device. Experimental.
+    Picture,
 }
 
 impl LineAppMethod {
@@ -450,6 +501,7 @@ impl LineAppMethod {
             Self::Screen => "screen",
             Self::Files => "files",
             Self::Ocr => "ocr",
+            Self::Picture => "picture",
         }
     }
 }
@@ -510,6 +562,12 @@ impl Default for CollectorConfig {
             line_app_devices: Vec::new(),
             ntfy_url: None,
             weekly_report: false,
+            readings_mode: ReadingsMode::default(),
+            line_app_methods: Vec::new(),
+            line_app_android_methods: Vec::new(),
+            line_app_recognizer: None,
+            line_app_keep_screens: false,
+            line_app_chat_minutes: None,
         }
     }
 }

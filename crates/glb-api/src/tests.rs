@@ -759,3 +759,103 @@ async fn a_month_is_archived_removed_and_imported_back_through_the_api() {
     let page: Vec<MessageRecord> = parse(app.get(&messages_uri).await).await;
     assert_eq!(page.len(), 2);
 }
+
+#[tokio::test]
+async fn a_second_source_adds_what_is_new_and_notes_what_differs() {
+    let app = TestApp::new(Some(TOKEN), None);
+    let chat_id = app
+        .import(
+            "2026.12.20 星期日\n10:00 小安 明天要不要去爬山\n10:02 阿哲 好啊幾點集合\n\
+             10:05 小安 七點在捷運站\n10:06 阿哲 我帶早餐\n",
+        )
+        .await;
+
+    // The app that reads the window: it misread one line and saw two newer messages.
+    let line = |time: &str, sender: &str, text: &str| json!({ "date": "2026-12-20", "time": time, "sender": sender, "text": text });
+    let mut newer = line("11:30", "阿哲", "到了跟我說");
+    newer["gap_before"] = json!(true);
+    let transcript = json!({
+        "format": "aletsch-transcript/2",
+        "source": "line-android-app",
+        "method": "picture",
+        "title": "專案群組",
+        "reached_start": false,
+        "ended": "time",
+        "gaps": 1,
+        "lines": [
+            line("10:02", "阿哲", "好啊幾點集合"),
+            line("10:05", "小安", "七點在捷運站"),
+            line("10:06", "阿哲", "我帶旱餐"),
+            newer,
+            { "date": "2026-12-20", "time": "11:31", "sender_unknown": true, "text": "好" },
+        ],
+    });
+    let body = json!({ "content": transcript.to_string(), "filename": "a.json" });
+    let resp = app.post("/api/import/txt", body.clone()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let result: Value = parse(resp).await;
+    assert_eq!(result["chat_id"], chat_id.as_str());
+    assert_eq!(result["appended_count"], 2);
+    assert_eq!(result["differing_count"], 1);
+
+    // The export stays what is shown; the other version is kept with it.
+    let messages: Vec<Value> =
+        parse(app.get(&format!("/api/chats/{chat_id}/messages")).await).await;
+    assert_eq!(messages.len(), 6);
+    assert_eq!(messages[3]["text"], "我帶早餐");
+    let other = &messages[3]["readings"][1];
+    assert_eq!(other["source"]["method"], "recognition");
+    assert_eq!(other["text"], "我帶旱餐");
+    assert_eq!(messages[5]["sender"]["id"], "unknown");
+
+    let readings: Value = parse(app.get(&format!("/api/chats/{chat_id}/readings")).await).await;
+    assert_eq!(readings["runs"].as_array().unwrap().len(), 2);
+    assert_eq!(readings["differing"].as_array().unwrap().len(), 1);
+    let chats: Vec<Value> = parse(app.get("/api/chats").await).await;
+    assert_eq!(chats[0]["differing_count"], 1);
+    assert_eq!(chats[0]["coverage"]["gaps"].as_array().unwrap().len(), 1);
+
+    // Once more, and nothing changes.
+    let again: Value = parse(app.post("/api/import/txt", body).await).await;
+    assert_eq!(again["appended_count"], 0);
+
+    let bad = json!({ "content": "{\"title\": \"A\"}", "filename": "b.json" });
+    let resp = app.post("/api/import/txt", bad).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn chats_that_share_a_name_are_told_apart() {
+    let app = TestApp::new(Some(TOKEN), None);
+    let import = async |name: &str, words: [&str; 3]| -> Value {
+        let content = format!(
+            "[LINE] {name}的聊天記錄\n\n2026/12/20\n10:00\t小安\t{}\n10:01\t阿哲\t{}\n\
+             10:02\t小安\t{}\n10:03\t阿哲\t{}那就這樣\n10:04\t小安\t{}沒問題\n",
+            words[0], words[1], words[2], words[0], words[1]
+        );
+        let body = json!({ "content": content });
+        parse(app.post("/api/import/txt", body).await).await
+    };
+    // Every chat whose members have left has the same name in LINE.
+    let first = import(
+        "沒有成員",
+        ["租屋的押金退了嗎", "上週已經退了", "那鑰匙我寄回去"],
+    )
+    .await;
+    let second = import(
+        "沒有成員",
+        ["同樂會的帳目在這", "還差兩百塊錢", "我明天補給你"],
+    )
+    .await;
+    assert_ne!(first["chat_id"], second["chat_id"]);
+    assert_eq!(second["chat_title"], "沒有成員 (2)");
+    assert_eq!(second["appended_count"], 5);
+    // Each finds its own again.
+    let again = import(
+        "沒有成員",
+        ["同樂會的帳目在這", "還差兩百塊錢", "我明天補給你"],
+    )
+    .await;
+    assert_eq!(again["chat_id"], second["chat_id"]);
+    assert_eq!(again["appended_count"], 0);
+}

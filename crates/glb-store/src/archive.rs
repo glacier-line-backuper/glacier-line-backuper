@@ -12,6 +12,8 @@
 //! chats/<folder>/chat.json
 //! chats/<folder>/messages.jsonl     the messages of that month only
 //! chats/<folder>/media/...
+//! chats/<folder>/readings.json     which sources read the chat, and how far
+//! chats/<folder>/screens/...       kept pictures of the screen
 //! stickers/...                      shared by all chats
 //! ```
 //!
@@ -23,11 +25,12 @@
 
 use crate::canonical::{MessageLog, read_chat_info, sanitize_path_segment};
 use crate::crypto::{ArchiveKeyHeader, VaultCipher, decrypt_strict, encrypt_with_key};
+use crate::readings::{READINGS_FILE, add_run, index_coverage, read_runs, screens_of, write_runs};
 use crate::trash::forget_purged;
 use crate::{BackupStore, chat_dirs, recover_chat_info};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, FixedOffset, Local};
-use glb_model::{ChatInfo, MessageRecord};
+use glb_model::{ChatInfo, MessageRecord, Reading, ReadingRun};
 use ring::aead::LessSafeKey;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -652,8 +655,21 @@ impl BackupStore {
                 jsonl.push(b'\n');
             }
             out.put(format!("{base}/messages.jsonl"), &jsonl, true)?;
-            for media in records.iter().filter_map(|m| m.media.as_ref()) {
-                let rel = media.path.replace('\\', "/");
+            let runs = read_runs(&dir, &self.cipher);
+            if !runs.is_empty() {
+                out.put(
+                    format!("{base}/{READINGS_FILE}"),
+                    serde_json::to_string_pretty(&runs)?.as_bytes(),
+                    true,
+                )?;
+            }
+            let media = records
+                .iter()
+                .filter_map(|m| m.media.as_ref().map(|media| media.path.as_str()));
+            let mut screens: Vec<&str> = screens_of(records.iter().copied()).into_iter().collect();
+            screens.sort_unstable();
+            for path in media.chain(screens) {
+                let rel = path.replace('\\', "/");
                 let name = if rel.starts_with("stickers/") {
                     rel.clone()
                 } else {
@@ -774,6 +790,9 @@ impl BackupStore {
                 {
                     bail!("封存檔缺少檔案 {}，請重新封存 {month} 後再試", media.path);
                 }
+                if chat.readings.get(&m.id) != Some(&m.readings) {
+                    bail!("封存檔之後又有來源讀到 {month} 的訊息，請重新封存後再試");
+                }
             }
             plan.push((chat_id, local.iter().map(|m| m.id.clone()).collect()));
         }
@@ -839,7 +858,21 @@ impl BackupStore {
         for chat in archived.chats {
             result.chats += 1;
             result.messages_in_archive += chat.records.len();
+            let chat_id = chat.info.chat_id.clone();
             let outcome = self.ingest_history_backfill(chat.info, chat.records)?;
+            if !chat.runs.is_empty() {
+                let _write = self.write_guard();
+                let chat_dir = self.chat_dir(&chat_id);
+                let mut runs = read_runs(&chat_dir, &self.cipher);
+                for run in chat.runs {
+                    if !runs.contains(&run) {
+                        add_run(&mut runs, run);
+                    }
+                }
+                write_runs(&chat_dir, runs, &self.cipher)?;
+                let records = MessageLog::load(&chat_dir, &self.cipher)?.records;
+                index_coverage(&self.conn(), &chat_id, &chat_dir, &records, &self.cipher)?;
+            }
             result.messages_added += outcome.result.appended_count;
         }
         if let Some(entry) = state.entries.iter_mut().find(|e| e.month == archived.month) {
@@ -858,11 +891,14 @@ struct ArchivedChat {
     info: ChatInfo,
     records: Vec<MessageRecord>,
     ids: HashSet<String>,
+    /// What the sources said of each message, by its id.
+    readings: HashMap<String, Vec<Reading>>,
+    runs: Vec<ReadingRun>,
     /// `chats/<folder>/`, the start of the names of this chat's entries.
     base: String,
-    /// Chat-relative paths (`media/...`, `stickers/...`) of the files the archive holds.
+    /// Chat-relative paths (`media/...`, `screens/...`, `stickers/...`) of the files the archive holds.
     files: HashSet<String>,
-    /// The names of this chat's `media/...` entries.
+    /// The names of this chat's `media/...` and `screens/...` entries.
     media: Vec<String>,
 }
 
@@ -1000,7 +1036,7 @@ impl ArchiveReader {
                 .keys()
                 .filter(|name| {
                     name.strip_prefix(&base)
-                        .is_some_and(|rel| rel.starts_with("media/"))
+                        .is_some_and(|rel| rel.starts_with("media/") || rel.starts_with("screens/"))
                 })
                 .cloned()
                 .collect();
@@ -1009,7 +1045,19 @@ impl ArchiveReader {
                 .map(|name| name[base.len()..].to_string())
                 .collect();
             files.extend(stickers.iter().cloned());
+            // Archives from before readings were noted have none.
+            let runs_name = format!("{base}{READINGS_FILE}");
+            let runs = if self.entries.contains_key(&runs_name) {
+                serde_json::from_slice(&self.read(&runs_name)?).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             chats.push(ArchivedChat {
+                readings: records
+                    .iter()
+                    .map(|m| (m.id.clone(), m.readings.clone()))
+                    .collect(),
+                runs,
                 ids: records.iter().map(|m| m.id.clone()).collect(),
                 info,
                 records,

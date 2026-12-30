@@ -4,6 +4,7 @@
 use crate::canonical::{MessageLog, sanitize_filename};
 use crate::crypto::VaultCipher;
 use crate::index::refresh_chat_aggregates;
+use crate::readings::SCREENS_DIR;
 use crate::{BackupStore, sha256_hex};
 use anyhow::{Context, Result, bail};
 use glb_model::{
@@ -87,7 +88,7 @@ impl BackupStore {
         Ok(results)
     }
 
-    /// Safely resolve a relative `media/...` (per-chat) or `stickers/...` (global deduplicated
+    /// Safely resolve a relative `media/...` or `screens/...` (per-chat) or `stickers/...` (global deduplicated
     /// sticker pool) path, preventing traversal outside the backup directory.
     pub fn resolve_media_file(&self, chat_id: &str, rel_path: &str) -> Option<PathBuf> {
         let rel = Path::new(rel_path);
@@ -99,7 +100,7 @@ impl BackupStore {
         }
         let base = if rel.starts_with("stickers") {
             self.backup_dir()
-        } else if rel.starts_with("media") {
+        } else if rel.starts_with("media") || rel.starts_with(SCREENS_DIR) {
             self.chat_dir(chat_id)
         } else {
             return None;

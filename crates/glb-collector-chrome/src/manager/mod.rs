@@ -912,6 +912,7 @@ mod tests {
             source,
             raw: None,
             deleted_at: None,
+            readings: Vec::new(),
         };
 
         let dir = tempfile::tempdir().unwrap();

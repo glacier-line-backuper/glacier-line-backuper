@@ -1,0 +1,591 @@
+//! Several readings of one message.
+//!
+//! A message can reach a backup more than one way: LINE's own text export, what LINE tells of
+//! its window, the text recognized in pictures of the screen, LINE's own files. Each way is a
+//! *reading*. The message itself holds what the readings together make of it; each reading
+//! keeps only what it says differently, so that nothing a source said is lost and a message
+//! all sources agree on costs next to nothing.
+
+use crate::{MessageRecord, MessageSource, MessageType, Sender, strip_file_size_suffix};
+use chrono::{DateTime, FixedOffset};
+use serde::{Deserialize, Serialize};
+
+/// The `id` of the sender of a message whose source did not tell who wrote it.
+pub const UNKNOWN_SENDER_ID: &str = "unknown";
+/// Names a source uses for the signed-in user where it does not know the name.
+pub const OWN_PLACEHOLDERS: [&str; 2] = ["本人", "我"];
+
+/// How a message was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReadingMethod {
+    /// The text file LINE itself writes of a chat.
+    TxtExport,
+    /// What LINE tells of its window, as a screen reader hears it.
+    UiTree,
+    /// Text recognized in pictures of the screen.
+    Recognition,
+    /// LINE's own files on the device.
+    LineFiles,
+    /// LINE's extension for Chrome.
+    ChromeExt,
+    /// The webhook of an official account.
+    Bot,
+    /// A way a later version of this program knows.
+    #[serde(other)]
+    Other,
+}
+
+impl ReadingMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TxtExport => "txt-export",
+            Self::UiTree => "ui-tree",
+            Self::Recognition => "recognition",
+            Self::LineFiles => "line-files",
+            Self::ChromeExt => "chrome-ext",
+            Self::Bot => "bot",
+            Self::Other => "other",
+        }
+    }
+
+    /// Which source is believed where two say different things. LINE's own export is the
+    /// yardstick for text; recognition misreads.
+    fn trust(self) -> u8 {
+        match self {
+            Self::TxtExport => 6,
+            Self::LineFiles => 5,
+            Self::ChromeExt | Self::Bot => 4,
+            Self::UiTree => 3,
+            Self::Other => 2,
+            Self::Recognition => 1,
+        }
+    }
+}
+
+/// The kind of device LINE ran on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReadingPlatform {
+    Windows,
+    Macos,
+    Android,
+    Ios,
+    #[serde(other)]
+    Other,
+}
+
+impl ReadingPlatform {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Windows => "windows",
+            Self::Macos => "macos",
+            Self::Android => "android",
+            Self::Ios => "ios",
+            Self::Other => "other",
+        }
+    }
+
+    /// The computer this program runs on.
+    pub fn this_computer() -> Option<Self> {
+        match std::env::consts::OS {
+            "windows" => Some(Self::Windows),
+            "macos" => Some(Self::Macos),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ReadingSource {
+    pub method: ReadingMethod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<ReadingPlatform>,
+}
+
+impl From<ReadingMethod> for ReadingSource {
+    fn from(method: ReadingMethod) -> Self {
+        Self {
+            method,
+            platform: None,
+        }
+    }
+}
+
+/// What a source did not tell. The message then holds a guess in its place, or what another
+/// source told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Untold {
+    Time,
+    Sender,
+    /// The kind of something that is not text: a photo, a sticker or a file.
+    Kind,
+    #[serde(other)]
+    Other,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// One reading of a message. A field that is missing says the same as the message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Reading {
+    pub source: ReadingSource,
+    /// `None` for what a backup held before readings were kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<DateTime<FixedOffset>>,
+    /// How sure the source is of the text, 0 to 100, where it can tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certainty: Option<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub untold: Vec<Untold>,
+    /// LINE showed only the beginning of the message.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cut: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<DateTime<FixedOffset>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<Sender>,
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub msg_type: Option<MessageType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Pictures of the screen this message is on, relative to the chat's folder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screens: Vec<String>,
+}
+
+impl Reading {
+    pub fn new(source: ReadingSource, read_at: Option<DateTime<FixedOffset>>) -> Self {
+        Self {
+            source,
+            read_at,
+            certainty: None,
+            untold: Vec::new(),
+            cut: false,
+            timestamp: None,
+            sender: None,
+            msg_type: None,
+            text: None,
+            screens: Vec::new(),
+        }
+    }
+
+    pub fn tells(&self, what: Untold) -> bool {
+        !self.untold.contains(&what)
+    }
+
+    /// Whether the source says something else than the message holds.
+    pub fn differs(&self) -> bool {
+        self.timestamp.is_some()
+            || self.sender.is_some()
+            || self.msg_type.is_some()
+            || self.text.is_some()
+    }
+}
+
+/// Text as it is compared between sources: without what only the way of writing makes
+/// different (spaces, line breaks, full- and half-width forms, capital letters).
+pub fn comparable_text(text: &str) -> String {
+    // LINE's export puts a message of several lines in quotation marks.
+    let bare = text
+        .trim()
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .filter(|rest| rest.contains('\n'));
+    bare.unwrap_or(text)
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '\u{200b}'..='\u{200f}' | '\u{fe0e}' | '\u{fe0f}' | '\u{feff}'
+                )
+        })
+        .map(|c| match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            _ => c,
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// What a message says, for comparing: its kind where it is not text, otherwise its text.
+pub fn comparable_content(msg_type: MessageType, text: Option<&str>) -> String {
+    let text = text.unwrap_or("").trim();
+    if msg_type == MessageType::System {
+        return format!("\u{1}system\u{1}{}", comparable_text(text));
+    }
+    if let Some(kind) = MessageType::from_placeholder(text) {
+        return format!("\u{1}{}", kind.as_str());
+    }
+    if text.is_empty() || matches!(msg_type, MessageType::Sticker) {
+        return format!("\u{1}{}", msg_type.as_str());
+    }
+    comparable_text(strip_file_size_suffix(text))
+}
+
+/// Everything one source said of a message, without gaps.
+#[derive(Debug, Clone)]
+struct Said {
+    timestamp: DateTime<FixedOffset>,
+    sender: Sender,
+    msg_type: MessageType,
+    text: Option<String>,
+}
+
+impl Said {
+    fn content(&self) -> String {
+        comparable_content(self.msg_type, self.text.as_deref())
+    }
+}
+
+/// Whether two readings say the same, as far as each of them can tell.
+fn same_content(a: &Reading, a_said: &Said, b: &Reading, b_said: &Said) -> bool {
+    let (a_content, b_content) = (a_said.content(), b_said.content());
+    let not_text = |content: &str| content.starts_with('\u{1}');
+    a_content == b_content
+        || (a.cut && !a_content.is_empty() && b_content.starts_with(&a_content))
+        || (b.cut && !b_content.is_empty() && a_content.starts_with(&b_content))
+        || ((!a.tells(Untold::Kind) || !b.tells(Untold::Kind))
+            && not_text(&a_content)
+            && not_text(&b_content))
+}
+
+impl MessageRecord {
+    /// The way this message came, for one that was stored before readings were kept.
+    fn implied_source(&self) -> ReadingSource {
+        match self.source {
+            MessageSource::ChromeExt => ReadingMethod::ChromeExt.into(),
+            MessageSource::Bot => ReadingMethod::Bot.into(),
+            MessageSource::TxtImport => ReadingMethod::TxtExport.into(),
+            MessageSource::LinePc | MessageSource::Wine => ReadingSource {
+                method: ReadingMethod::UiTree,
+                platform: Some(ReadingPlatform::Windows),
+            },
+        }
+    }
+
+    /// The readings of this message, with the one that is implied where none was written down.
+    pub fn all_readings(&self) -> Vec<Reading> {
+        if self.readings.is_empty() {
+            vec![Reading::new(self.implied_source(), None)]
+        } else {
+            self.readings.clone()
+        }
+    }
+
+    /// Whether the sources of this message disagree on what it is.
+    pub fn readings_differ(&self) -> bool {
+        self.readings.iter().any(Reading::differs)
+    }
+
+    /// Whether any source told when this message was sent.
+    pub fn time_is_told(&self) -> bool {
+        self.readings.is_empty() || self.readings.iter().any(|r| r.tells(Untold::Time))
+    }
+
+    pub fn sender_is_told(&self) -> bool {
+        self.sender.id != UNKNOWN_SENDER_ID
+    }
+
+    fn said_by(&self, reading: &Reading) -> Said {
+        Said {
+            timestamp: reading.timestamp.unwrap_or(self.timestamp),
+            sender: reading
+                .sender
+                .clone()
+                .unwrap_or_else(|| self.sender.clone()),
+            msg_type: reading.msg_type.unwrap_or(self.msg_type),
+            text: reading.text.clone().or_else(|| self.text.clone()),
+        }
+    }
+
+    /// Add what another source says of this message. `same_person` tells whether two different
+    /// names are known to be one person. Returns whether anything changed.
+    pub fn add_readings_of(
+        &mut self,
+        other: &MessageRecord,
+        same_person: impl Fn(&Sender, &Sender) -> bool,
+    ) -> bool {
+        let before = self.clone();
+        let mut held: Vec<(Reading, Said)> = self
+            .all_readings()
+            .into_iter()
+            .map(|reading| {
+                let said = self.said_by(&reading);
+                (reading, said)
+            })
+            .collect();
+        for reading in other.all_readings() {
+            let said = other.said_by(&reading);
+            let twin = held.iter_mut().find(|(have, have_said)| {
+                have.source == reading.source
+                    && (have.source.method == ReadingMethod::Recognition
+                        || same_content(have, have_said, &reading, &said))
+            });
+            let Some((have, have_said)) = twin else {
+                held.push((reading, said));
+                continue;
+            };
+            // The same source again. It is kept once: the fuller reading of the two, and of
+            // two as full the one that is there, so that a daily backup changes nothing.
+            let fuller = (have.cut && !reading.cut)
+                || reading.untold.len() < have.untold.len()
+                || (have.source.method == ReadingMethod::Recognition
+                    && reading.untold.len() <= have.untold.len()
+                    && have.cut == reading.cut
+                    && reading.certainty > have.certainty);
+            if fuller {
+                let mut screens = std::mem::take(&mut have.screens);
+                screens.extend(reading.screens.iter().cloned());
+                screens.dedup();
+                *have = Reading { screens, ..reading };
+                *have_said = said;
+            } else if have.screens.is_empty() && !reading.screens.is_empty() {
+                have.screens = reading.screens;
+            }
+        }
+        self.settle(held, &same_person);
+        self.unsent |= other.unsent;
+        if self.media.is_none() {
+            self.media = other.media.clone();
+        }
+        if self.reply_to.is_none() {
+            self.reply_to = other.reply_to.clone();
+        }
+        // A single reading that says nothing beyond the message was not there before and
+        // need not be written now.
+        if before.readings.is_empty()
+            && self.readings.len() == 1
+            && self.readings[0] == before.all_readings()[0]
+        {
+            self.readings.clear();
+        }
+        serde_json::to_string(&before).ok() != serde_json::to_string(self).ok()
+    }
+
+    /// Decide what the message is from all its readings, and note in each what it says
+    /// differently.
+    fn settle(
+        &mut self,
+        held: Vec<(Reading, Said)>,
+        same_person: &impl Fn(&Sender, &Sender) -> bool,
+    ) {
+        let specific = |said: &Said, reading: &Reading| {
+            reading.tells(Untold::Kind) && said.msg_type != MessageType::Unknown
+        };
+        // The text and the kind go together: a photo of one source and the words of another
+        // are not one message's content.
+        let best = |rank: &dyn Fn(&Reading, &Said) -> (u8, u8, u8)| {
+            let mut best = 0;
+            for (index, (reading, said)) in held.iter().enumerate() {
+                let (top, top_said) = &held[best];
+                if rank(reading, said) > rank(top, top_said) {
+                    best = index;
+                }
+            }
+            best
+        };
+        let content = best(&|reading, said| {
+            (
+                u8::from(!reading.cut) + u8::from(specific(said, reading)),
+                reading.source.method.trust(),
+                0,
+            )
+        });
+        let sender = best(&|reading, said| {
+            (
+                u8::from(reading.tells(Untold::Sender) && said.sender.id != UNKNOWN_SENDER_ID),
+                reading.source.method.trust(),
+                0,
+            )
+        });
+        let time = best(&|reading, _| {
+            (
+                u8::from(reading.tells(Untold::Time)),
+                reading.source.method.trust(),
+                0,
+            )
+        });
+
+        let said_now = |m: &Self| comparable_content(m.msg_type, m.text.as_deref());
+        let chosen = &held[content].1;
+        // What only differs in how it is written stays as it is.
+        if chosen.content() != said_now(self) {
+            // A file that is attached decides the kind, whatever a text says of it.
+            if self.media.is_none() {
+                self.msg_type = chosen.msg_type;
+            }
+            self.text = chosen.text.clone();
+        }
+        let chosen = &held[sender].1.sender;
+        // A placeholder for the user is kept: it says that the message is the user's own.
+        if !same_person(&self.sender, chosen) || !self.sender_is_told() {
+            self.sender = chosen.clone();
+        }
+        if minute(held[time].1.timestamp) != minute(self.timestamp) {
+            self.timestamp = held[time].1.timestamp;
+        }
+
+        let now = said_now(self);
+        self.readings = held
+            .into_iter()
+            .map(|(mut reading, said)| {
+                let content = said.content();
+                let same_content = content == now
+                    // Something whose kind the source could not tell, where another could.
+                    || (!specific(&said, &reading) && self.msg_type != MessageType::Text)
+                    || (reading.cut && !content.is_empty() && now.starts_with(&content));
+                reading.text = (!same_content).then(|| said.text.unwrap_or_default());
+                reading.msg_type =
+                    (!same_content && said.msg_type != self.msg_type).then_some(said.msg_type);
+                reading.sender = (reading.tells(Untold::Sender)
+                    && !same_person(&said.sender, &self.sender))
+                .then_some(said.sender);
+                reading.timestamp = (reading.tells(Untold::Time)
+                    && minute(said.timestamp) != minute(self.timestamp))
+                .then_some(said.timestamp);
+                reading
+            })
+            .collect();
+    }
+}
+
+/// Whether a name stands for the signed-in user without being the user's name.
+pub fn is_own_placeholder(name: &str) -> bool {
+    OWN_PLACEHOLDERS.contains(&name.trim())
+}
+
+fn minute(at: DateTime<FixedOffset>) -> i64 {
+    at.timestamp().div_euclid(60)
+}
+
+/// A place in a chat where a reading could not be joined: messages may be missing there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadingGap {
+    pub after: DateTime<FixedOffset>,
+    pub before: DateTime<FixedOffset>,
+}
+
+/// One time a chat was read by one source, and how much of the chat that was.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReadingRun {
+    pub source: ReadingSource,
+    pub read_at: DateTime<FixedOffset>,
+    /// The first and last message read.
+    pub from: DateTime<FixedOffset>,
+    pub to: DateTime<FixedOffset>,
+    pub messages: usize,
+    /// Whether the reading came to the beginning of the chat; `None` where the source does not
+    /// say, as LINE's export does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reached_start: Option<bool>,
+    /// Why the reading stopped (`beginning`, `time`, `stopped`, `memory`, `lines`, `left`,
+    /// `stuck`, `failed`, `since`), in the words of the reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<String>,
+    /// Places where messages may be missing and that no other reading has closed since.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<ReadingGap>,
+    /// Gaps the reader counted without saying where they are.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub gaps_elsewhere: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+/// What is known of how whole a chat is.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChatCoverage {
+    /// Whether some reading came to the beginning of the chat, or LINE itself wrote all it has.
+    pub whole: bool,
+    /// Where nothing older than this was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_back_to: Option<DateTime<FixedOffset>>,
+    /// Why the reading that went back furthest stopped there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<String>,
+    pub gaps: Vec<ReadingGap>,
+    pub gaps_elsewhere: usize,
+}
+
+impl ChatCoverage {
+    /// `None` where nothing is known: chats of the Chrome extension have gaps of their own,
+    /// and older backups wrote none of this down.
+    pub fn of(runs: &[ReadingRun]) -> Option<Self> {
+        let furthest = runs.iter().min_by_key(|run| run.from)?;
+        let whole = runs.iter().any(|run| {
+            run.reached_start == Some(true)
+                || (run.source.method == ReadingMethod::TxtExport && run.reached_start.is_none())
+        });
+        let mut gaps: Vec<ReadingGap> = runs.iter().flat_map(|run| run.gaps.clone()).collect();
+        // What a gapless reading of any source covers is no gap.
+        gaps.retain(|gap| {
+            !runs.iter().any(|run| {
+                run.from <= gap.after
+                    && run.to >= gap.before
+                    && run.gaps_elsewhere == 0
+                    && !run
+                        .gaps
+                        .iter()
+                        .any(|own| own.after < gap.before && gap.after < own.before)
+            })
+        });
+        // Nor did anybody read what lies between two readings that do not meet.
+        let mut in_order: Vec<&ReadingRun> = runs.iter().collect();
+        in_order.sort_by_key(|run| run.from);
+        let mut read_to = in_order[0].to;
+        for run in in_order {
+            if minute(run.from) > minute(read_to) {
+                gaps.push(ReadingGap {
+                    after: read_to,
+                    before: run.from,
+                });
+            }
+            read_to = read_to.max(run.to);
+        }
+        gaps.sort_by_key(|gap| gap.after);
+        gaps.dedup();
+        // Gaps nobody can place are closed by a source that has none over the same time.
+        let gaps_elsewhere = runs
+            .iter()
+            .filter(|run| {
+                !runs.iter().any(|other| {
+                    other.gaps_elsewhere == 0
+                        && other.gaps.is_empty()
+                        && other.from <= run.from
+                        && other.to >= run.to
+                })
+            })
+            .map(|run| run.gaps_elsewhere)
+            .max()
+            .unwrap_or(0);
+        Some(Self {
+            whole,
+            read_back_to: (!whole).then_some(furthest.from),
+            ended: (!whole).then(|| furthest.ended.clone()).flatten(),
+            gaps,
+            gaps_elsewhere,
+        })
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.whole && self.gaps.is_empty() && self.gaps_elsewhere == 0
+    }
+}
+
+/// What is shown where the sources of a message disagree.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadingsMode {
+    /// One version, made of the most trustworthy source for each part.
+    #[default]
+    Merge,
+    /// The same, with a mark on messages that differ and a switch between their versions.
+    SideBySide,
+}

@@ -1,7 +1,9 @@
 //! Source-independent message identity used to align captures from different collectors.
 
 use crate::uses_synthetic_id;
-use glb_model::{MessageRecord, MessageType, strip_file_size_suffix};
+use glb_model::{
+    MessageRecord, MessageType, UNKNOWN_SENDER_ID, is_own_placeholder, strip_file_size_suffix,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
@@ -67,7 +69,6 @@ pub(crate) fn fingerprint(msg: &MessageRecord) -> Fingerprint {
 /// `existing`, so repeated identical messages stay distinct.
 pub(crate) struct OccurrenceMatch {
     existing_by_incoming: Vec<Option<usize>>,
-    unmatched_by_minute: HashMap<i64, Vec<usize>>,
     matched_existing: Vec<bool>,
     names: SenderNames,
 }
@@ -78,6 +79,9 @@ pub(crate) struct OccurrenceMatch {
 struct SenderNames {
     existing: HashSet<String>,
     incoming: HashSet<String>,
+    /// Pairs of names, one of them known on both sides, that so many messages have in common
+    /// that they are one person: a contact renamed in the middle of the history.
+    renamed: HashSet<(String, String)>,
 }
 
 impl SenderNames {
@@ -91,19 +95,71 @@ impl SenderNames {
         Self {
             existing: names(existing),
             incoming: names(incoming),
+            renamed: HashSet::new(),
         }
+    }
+
+    /// Look among the messages without an exact counterpart for the same words in the same
+    /// minute under another name.
+    fn learn_renames(&mut self, stored: &[&MessageRecord], incoming: &[&MessageRecord]) {
+        let mut said: HashMap<(i64, String), Vec<&str>> = HashMap::new();
+        for msg in incoming {
+            said.entry((minute_key(msg), content_key(msg)))
+                .or_default()
+                .push(msg.sender.display_name.trim());
+        }
+        let minutes: HashSet<i64> = incoming.iter().map(|msg| minute_key(msg)).collect();
+        let mut open: HashMap<&str, usize> = HashMap::new();
+        let mut together: HashMap<(&str, &str), usize> = HashMap::new();
+        for msg in stored {
+            let name = msg.sender.display_name.trim();
+            // Only where the source has something open of that minute can the two be compared.
+            if !minutes.contains(&minute_key(msg)) {
+                continue;
+            }
+            if let Some(names) = said.get(&(minute_key(msg), content_key(msg))) {
+                for other in names.iter().filter(|other| **other != name) {
+                    *together.entry((name, other)).or_default() += 1;
+                }
+            }
+            *open.entry(name).or_default() += 1;
+        }
+        self.renamed = together
+            .into_iter()
+            .filter(|((name, other), count)| {
+                // The user without a name is one person in the source, whoever that is.
+                let own = is_own_placeholder(name) || is_own_placeholder(other);
+                let few = if own { 1 } else { 2 };
+                *count >= few && count * 2 >= open[name]
+            })
+            .map(|((a, b), _)| (a.to_string(), b.to_string()))
+            .collect();
     }
 
     /// Whether a stored message and an incoming one can be from the same person. Different
     /// names can be one person (`本人` and the profile name, or a renamed contact), but then
     /// each side knows that person under its own name only. If both sides use both names, they
-    /// are two people, and one must never stand in for the other.
+    /// are two people, and one must never stand in for the other; if both sides use one of
+    /// them, only many messages in common can tell.
     fn may_be_same_sender(&self, stored: &MessageRecord, incoming: &MessageRecord) -> bool {
+        if stored.sender.id == UNKNOWN_SENDER_ID || incoming.sender.id == UNKNOWN_SENDER_ID {
+            return true;
+        }
         let (stored, incoming) = (
             stored.sender.display_name.trim(),
             incoming.sender.display_name.trim(),
         );
-        stored == incoming || !(self.incoming.contains(stored) && self.existing.contains(incoming))
+        stored == incoming
+            || match (
+                self.incoming.contains(stored),
+                self.existing.contains(incoming),
+            ) {
+                (true, true) => false,
+                (false, false) => true,
+                _ => self
+                    .renamed
+                    .contains(&(stored.to_string(), incoming.to_string())),
+            }
     }
 }
 
@@ -117,7 +173,7 @@ impl OccurrenceMatch {
     pub(crate) fn new(existing: &[MessageRecord], incoming: &[MessageRecord]) -> Self {
         let mut matched_existing = vec![false; existing.len()];
         let mut existing_by_incoming = vec![None; incoming.len()];
-        let names = SenderNames::new(existing, incoming);
+        let mut names = SenderNames::new(existing, incoming);
 
         // Pass 1: Authoritative server message IDs (`line_*`).
         let mut auth_ids: HashMap<&str, usize> = HashMap::new();
@@ -139,13 +195,15 @@ impl OccurrenceMatch {
 
         // Pass 2: Exact `(minute_key, sender_name, content_key)` fingerprint.
         let mut positions: HashMap<Fingerprint, Vec<usize>> = HashMap::new();
+        // A time that no source told is a guess and identifies nothing.
         for (idx, msg) in existing.iter().enumerate().rev() {
-            if !matched_existing[idx] {
+            if !matched_existing[idx] && msg.time_is_told() {
                 positions.entry(fingerprint(msg)).or_default().push(idx);
             }
         }
         for (inc_idx, msg) in incoming.iter().enumerate() {
             if existing_by_incoming[inc_idx].is_none()
+                && msg.time_is_told()
                 && let Some(ex_idx) = positions.get_mut(&fingerprint(msg)).and_then(Vec::pop)
             {
                 matched_existing[ex_idx] = true;
@@ -155,9 +213,30 @@ impl OccurrenceMatch {
 
         // Pass 3: Same-minute equal `content_key` when sender display name changed (e.g. `"本人"`
         // vs real profile name in `.txt`).
+        let open = |messages: &'_ [MessageRecord], is_open: &dyn Fn(usize) -> bool| {
+            (0..messages.len())
+                .filter(|&i| is_open(i))
+                .collect::<Vec<_>>()
+        };
+        let stored_open = open(existing, &|i| {
+            !matched_existing[i] && existing[i].time_is_told()
+        });
+        let incoming_open = open(incoming, &|i| {
+            existing_by_incoming[i].is_none() && incoming[i].time_is_told()
+        });
+        names.learn_renames(
+            &stored_open
+                .iter()
+                .map(|&i| &existing[i])
+                .collect::<Vec<_>>(),
+            &incoming_open
+                .iter()
+                .map(|&i| &incoming[i])
+                .collect::<Vec<_>>(),
+        );
         let mut by_minute_content: HashMap<(i64, String), Vec<usize>> = HashMap::new();
         for (idx, msg) in existing.iter().enumerate().rev() {
-            if !matched_existing[idx] {
+            if !matched_existing[idx] && msg.time_is_told() {
                 by_minute_content
                     .entry((minute_key(msg), content_key(msg)))
                     .or_default()
@@ -165,7 +244,7 @@ impl OccurrenceMatch {
             }
         }
         for (inc_idx, msg) in incoming.iter().enumerate() {
-            if existing_by_incoming[inc_idx].is_none() {
+            if existing_by_incoming[inc_idx].is_none() && msg.time_is_told() {
                 let key = (minute_key(msg), content_key(msg));
                 let Some(candidates) = by_minute_content.get_mut(&key) else {
                     continue;
@@ -182,18 +261,8 @@ impl OccurrenceMatch {
             }
         }
 
-        let mut unmatched_by_minute: HashMap<i64, Vec<usize>> = HashMap::new();
-        for (idx, msg) in existing.iter().enumerate() {
-            if !matched_existing[idx] {
-                unmatched_by_minute
-                    .entry(minute_key(msg))
-                    .or_default()
-                    .push(idx);
-            }
-        }
         Self {
             existing_by_incoming,
-            unmatched_by_minute,
             matched_existing,
             names,
         }
@@ -207,45 +276,17 @@ impl OccurrenceMatch {
         self.matched_existing[existing_idx]
     }
 
-    /// Consume an unmatched stored message of the same sender from the same minute, whatever its
-    /// content: the same message recorded differently by another source.
-    pub(crate) fn take_any_in_minute(
-        &mut self,
-        existing: &[MessageRecord],
-        msg: &MessageRecord,
-    ) -> bool {
-        let Some(candidates) = self.unmatched_by_minute.get_mut(&minute_key(msg)) else {
-            return false;
-        };
-        let found = candidates
-            .iter()
-            .rposition(|&idx| self.names.may_be_same_sender(&existing[idx], msg));
-        if let Some(pos) = found {
-            candidates.remove(pos);
-        }
-        found.is_some()
+    /// Note that an incoming message is this stored one.
+    pub(crate) fn pair(&mut self, incoming_idx: usize, existing_idx: usize) {
+        self.existing_by_incoming[incoming_idx] = Some(existing_idx);
+        self.matched_existing[existing_idx] = true;
     }
 
-    /// Consume an unmatched stored message from the same minute that is evidently the same
-    /// message recorded differently: equal content under another name of the same sender (e.g.
-    /// a renamed contact), or the same kind of non-text message.
-    pub(crate) fn take_equivalent(
-        &mut self,
-        existing: &[MessageRecord],
-        msg: &MessageRecord,
+    pub(crate) fn may_be_same_sender(
+        &self,
+        stored: &MessageRecord,
+        incoming: &MessageRecord,
     ) -> bool {
-        let Some(candidates) = self.unmatched_by_minute.get_mut(&minute_key(msg)) else {
-            return false;
-        };
-        let found = candidates.iter().position(|&idx| {
-            let other = &existing[idx];
-            self.names.may_be_same_sender(other, msg)
-                && (content_key(other) == content_key(msg)
-                    || (msg.msg_type != MessageType::Text && other.msg_type == msg.msg_type))
-        });
-        if let Some(pos) = found {
-            candidates.remove(pos);
-        }
-        found.is_some()
+        self.names.may_be_same_sender(stored, incoming)
     }
 }

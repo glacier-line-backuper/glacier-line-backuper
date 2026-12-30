@@ -20,6 +20,11 @@ use std::sync::LazyLock;
 pub struct ParsedTxtChat {
     pub chat: ChatInfo,
     pub messages: Vec<MessageRecord>,
+    /// The day LINE wrote the file, where it says so.
+    pub saved_on: Option<NaiveDate>,
+    /// A line in the head says that the chat was not read whole: the file is not LINE's own but
+    /// of a program that reads the window and writes the same format.
+    pub incomplete: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -141,6 +146,13 @@ pub fn parse_line_txt(
         .clone()
         .unwrap_or_else(|| derive_txt_chat_id(&resolved_title));
 
+    let head = lines.iter().take(5).map(|line| line.trim());
+    let saved_on = head
+        .clone()
+        .filter(|line| is_save_date_line(line))
+        .find_map(|line| save_date(line));
+    let incomplete = head.clone().any(is_incomplete_line);
+
     // Pass 2: Build messages sequentially
     let mut current_date: Option<NaiveDate> = None;
     let mut draft_messages: Vec<(NaiveDateTime, String, String, bool)> = Vec::new(); // (dt, sender, body, is_system)
@@ -153,7 +165,11 @@ pub fn parse_line_txt(
             if trimmed.is_empty() {
                 continue;
             }
-            if idx < 5 && (parse_header_title(trimmed).is_some() || is_save_date_line(trimmed)) {
+            if idx < 5
+                && (parse_header_title(trimmed).is_some()
+                    || is_save_date_line(trimmed)
+                    || is_incomplete_line(trimmed))
+            {
                 continue;
             }
         }
@@ -213,6 +229,12 @@ pub fn parse_line_txt(
         while body.ends_with('\n') {
             body.pop();
         }
+        // LINE puts a message of several lines in quotation marks, which are not part of it.
+        if body.contains('\n')
+            && let Some(bare) = body.strip_prefix('"').and_then(|b| b.strip_suffix('"'))
+        {
+            body = bare.to_string();
+        }
 
         let seq = (i as u64) + 1;
         let ts = resolve_timestamp(ndt, opts.tz_offset);
@@ -269,6 +291,7 @@ pub fn parse_line_txt(
             source: MessageSource::TxtImport,
             raw: None,
             deleted_at: None,
+            readings: Vec::new(),
         });
     }
 
@@ -285,6 +308,8 @@ pub fn parse_line_txt(
             previous_titles: Vec::new(),
         },
         messages,
+        saved_on,
+        incomplete,
     })
 }
 
@@ -348,6 +373,25 @@ fn is_save_date_line(line: &str) -> bool {
         || line.starts_with("儲存日期:")
         || line.starts_with("Saved on:")
         || line.starts_with("保存日時：")
+}
+
+fn is_incomplete_line(line: &str) -> bool {
+    line.starts_with("不完整：") || line.starts_with("Incomplete:")
+}
+
+static RE_SAVE_DATE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?P<a>\d{1,4})[/.](?P<b>\d{1,2})[/.](?P<c>\d{1,4})").unwrap());
+
+/// `儲存日期：2026/12/26 23:59` or `Saved on: 12/26/2026, 11:59 PM`.
+fn save_date(line: &str) -> Option<NaiveDate> {
+    let caps = RE_SAVE_DATE.captures(line)?;
+    let number = |name: &str| caps[name].parse::<u32>().ok();
+    let (a, b, c) = (number("a")?, number("b")?, number("c")?);
+    if a > 31 {
+        NaiveDate::from_ymd_opt(a as i32, b, c)
+    } else {
+        NaiveDate::from_ymd_opt(c as i32, a, b)
+    }
 }
 
 fn parse_date_line(line: &str) -> Option<NaiveDate> {
@@ -415,7 +459,8 @@ fn split_space_sender(rest: &str, known: &[String], hints: &[String]) -> Option<
     })
 }
 
-fn classify_txt_body(body: &str) -> MessageType {
+/// What kind of message a line of LINE's text export is.
+pub fn classify_txt_body(body: &str) -> MessageType {
     const FILE_EXTS: &[&str] = &[
         ".pdf", ".zip", ".rar", ".7z", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".csv",
         ".dmg", ".pkg", ".apk", ".ipa", ".json", ".pages", ".numbers", ".key",
