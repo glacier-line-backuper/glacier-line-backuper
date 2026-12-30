@@ -859,3 +859,80 @@ async fn chats_that_share_a_name_are_told_apart() {
     assert_eq!(again["chat_id"], second["chat_id"]);
     assert_eq!(again["appended_count"], 0);
 }
+
+/// A run of the LINE app's reader, played by a script that says what the reader says: two
+/// readings of one chat, one chat that failed, and the end of the run in the middle of it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_of_the_reader_is_taken_in_and_one_that_broke_off_is_gone_on_with() {
+    use std::os::unix::fs::PermissionsExt;
+    let app = TestApp::new(Some(TOKEN), None);
+    let folder = app._dir.path();
+    let reader = folder.join("reader.sh");
+    let script = r#"#!/bin/sh
+echo "$@" >> "HERE/asked"
+while [ $# -gt 0 ]; do
+  case "$1" in --out) out=$2;; --state) state=$2;; esac
+  shift
+done
+line() { printf '{"date":"2026-03-13",%s}' "$1"; }
+chat() {
+  printf '{"format":"glb-line-transcript/2","source":"line-mac","method":"%s","title":"T1","reached_start":false,"ended":"time","read_back_to":"2026-03-13","gaps":0,"lines":[%s,%s]}' \
+    "$1" "$(line '"time":"21:04","sender":"Alice","text":"see you"')" "$(line '"text":"Alice left","kind":"notice"')" > "$out/$1.json"
+  printf '{"event":"chat","kind":"transcript","file":"%s.json","title":"T1","method":"%s"}\n' "$1" "$1"
+}
+echo '{"event":"started","method":"screen+picture"}'
+if [ -f "$state" ]; then
+  echo '{"event":"finished","chats":0,"left_unread":2,"line_is_full":true}'
+  exit 0
+fi
+chat tree
+chat picture
+echo '{"event":"chat_failed","title":"T2","text":"its background","method":"picture"}'
+echo known > "$state"
+echo 'Error: the device is gone' >&2
+exit 1
+"#
+    .replace("HERE", &folder.to_string_lossy());
+    std::fs::write(&reader, script).unwrap();
+    std::fs::set_permissions(&reader, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // SAFETY: no other test of this program starts a reader or reads this name.
+    unsafe { std::env::set_var("GLB_LINE_READER", &reader) };
+
+    let mut config = serde_json::to_value(app.collector.status().config).unwrap();
+    config["line_app_methods"] = json!(["screen", "picture"]);
+    config["line_app_recognizer"] = json!("http://127.0.0.1:8097");
+    let saved = app.post("/api/collector/config", config).await;
+    assert_eq!(saved.status(), StatusCode::OK);
+
+    let run = async || {
+        let resp = app.post("/api/line-app/sync", json!({})).await;
+        assert!(resp.status().is_success());
+        for _ in 0..200 {
+            let status: Value = parse(app.get("/api/line-app/status").await).await;
+            if status["running"] == false {
+                return status["run"].clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the run does not end");
+    };
+    let first = run().await;
+    assert_eq!(first["error"], "the device is gone");
+    assert_eq!(
+        (&first["chats"], &first["failed_chats"]),
+        (&json!(2), &json!(0))
+    );
+    assert_eq!(first["chats_not_read"], 1);
+    // Two readings of the same two lines are two messages.
+    assert_eq!(first["messages_added"], 2);
+
+    // What was handed over before the run broke off stays known.
+    let second = run().await;
+    assert_eq!(second["error"], Value::Null);
+    assert_eq!(second["chats_unread"], 2);
+    assert_eq!(second["line_was_full"], true);
+    let asked = std::fs::read_to_string(folder.join("asked")).unwrap();
+    assert_eq!(asked.lines().count(), 2);
+    assert!(asked.contains("--method screen,picture --ocr http://127.0.0.1:8097"));
+}

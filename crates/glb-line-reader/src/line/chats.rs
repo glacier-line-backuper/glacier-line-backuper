@@ -236,10 +236,13 @@ fn refused(error: &anyhow::Error) -> bool {
 fn ends_well(chat: &Chat) -> bool {
     match chat {
         Chat::Saved { .. } => true,
-        Chat::Read(transcript) => !matches!(
-            transcript.ended,
-            Ended::Stopped | Ended::Left | Ended::Failed
-        ),
+        // Of a chat whose one day is longer than the time allowed nothing can be dated, and
+        // nothing was read of it.
+        Chat::Read(transcript) => match transcript.ended {
+            Ended::Beginning => true,
+            Ended::Stopped | Ended::Left | Ended::Failed => false,
+            _ => !transcript.lines.is_empty(),
+        },
         Chat::Failed { .. } => false,
     }
 }
@@ -1978,11 +1981,17 @@ mod row_tests {
         let read = |ended| {
             Chat::Read(Transcript {
                 ended,
+                lines: vec![Line::default()],
                 ..Transcript::default()
             })
         };
         assert!(ends_well(&read(Ended::Beginning)) && ends_well(&read(Ended::Memory)));
         assert!(!ends_well(&read(Ended::Stopped)) && !ends_well(&read(Ended::Left)));
+        let nothing = Transcript {
+            ended: Ended::Time,
+            ..Transcript::default()
+        };
+        assert!(!ends_well(&Chat::Read(nothing)));
         assert!(refused(&crate::sight::NotPlain.into()));
         assert!(refused(&Refused("no".into()).into()));
         assert!(!refused(&anyhow::anyhow!("no")));
