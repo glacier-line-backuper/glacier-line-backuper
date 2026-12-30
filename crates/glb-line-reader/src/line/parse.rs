@@ -23,6 +23,10 @@ pub enum Item {
     },
     /// A line without sender and time: somebody joined, a message was unsent, ...
     Notice(String),
+    /// A message whose time could not be told, though all of it was in view (read from a
+    /// picture, a time may not be found or not be read): it is kept, with the time of the
+    /// message after it, rather than left out.
+    Untimed { sender: Sender, text: String },
 }
 
 /// Who wrote a message.
@@ -88,6 +92,13 @@ pub fn parse_date(text: &str) -> Option<NaiveDate> {
 }
 
 /// A time standing alone, as a phone shows it next to a message: `9:41 PM`, `下午 9:41`, `21:41`.
+/// What LINE for Windows adds after the time of a message that has answers in a thread of
+/// its own: how many there are (with the number set in bold), or that they can be looked at.
+static RE_THREAD_TAIL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:, 查看討論串內的訊息|, <b><font color=[^>]*>[^<]*</font></b>[^,<]{0,16})$")
+        .unwrap()
+});
+
 static RE_CLOCK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^(?:(?P<pre>上午|下午|午前|午後|AM|PM|am|pm) ?)?(?P<h>\d{1,2}):(?P<min>\d{2})(?: ?(?P<post>AM|PM|am|pm))?$",
@@ -111,7 +122,9 @@ fn plain_spaces(text: &str) -> String {
 
 pub fn parse_clock(text: &str) -> Option<NaiveTime> {
     let text = plain_spaces(text);
-    parse_time(&RE_CLOCK.captures(&text)?)
+    // Thai has a word for the hour after the time: `13:46 น.`.
+    let text = text.strip_suffix("น.").unwrap_or(&text).trim_end();
+    parse_time(&RE_CLOCK.captures(text)?)
 }
 
 static RE_MONTH_DAY: LazyLock<Regex> = LazyLock::new(|| {
@@ -122,6 +135,66 @@ static RE_MONTH_DAY: LazyLock<Regex> = LazyLock::new(|| {
 static RE_MONTH_DAY_EN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:[A-Za-z]{3,9},?\s+)?(?P<mon>[A-Za-z]{3,9})\.?\s+(?P<d>\d{1,2})$").unwrap()
 });
+
+/// `24 Dec`, `Thu, 24 December 2025`: English where the day comes first.
+static RE_DAY_MONTH_EN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:[A-Za-z]{3,9},?\s+)?(?P<d>\d{1,2})\s+(?P<mon>[A-Za-z]{3,9})\.?(?:,?\s+(?P<y>20\d{2}))?$",
+    )
+    .unwrap()
+});
+
+/// `อา. 27 ธ.ค.`, with or without a year, which may be counted the Thai way (543 more).
+static RE_DAY_MONTH_TH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:[^\d\s]+\s+)?(?P<d>\d{1,2})\s+(?P<mon>[\u{0e00}-\u{0e7f}.]+)(?:\s+(?P<y>2[05]\d{2}))?$",
+    )
+    .unwrap()
+});
+
+fn thai_month(name: &str) -> Option<u32> {
+    const MONTHS: [(&str, &str); 12] = [
+        ("ม.ค.", "มกราคม"),
+        ("ก.พ.", "กุมภาพันธ์"),
+        ("มี.ค.", "มีนาคม"),
+        ("เม.ย.", "เมษายน"),
+        ("พ.ค.", "พฤษภาคม"),
+        ("มิ.ย.", "มิถุนายน"),
+        ("ก.ค.", "กรกฎาคม"),
+        ("ส.ค.", "สิงหาคม"),
+        ("ก.ย.", "กันยายน"),
+        ("ต.ค.", "ตุลาคม"),
+        ("พ.ย.", "พฤศจิกายน"),
+        ("ธ.ค.", "ธันวาคม"),
+    ];
+    MONTHS
+        .iter()
+        .position(|(short, long)| name == *short || name == *long)
+        .map(|at| at as u32 + 1)
+}
+
+/// The day of the forms in which the month comes after it, and the year if it is told.
+fn day_then_month(text: &str) -> Option<(Option<i32>, u32, u32)> {
+    let (c, month) = match RE_DAY_MONTH_EN.captures(text) {
+        Some(c) => {
+            let month = month_by_name(&c["mon"])?;
+            (c, month)
+        }
+        None => {
+            let c = RE_DAY_MONTH_TH.captures(text)?;
+            let month = thai_month(&c["mon"])?;
+            (c, month)
+        }
+    };
+    let year = match c.name("y") {
+        Some(year) => {
+            let year: i32 = year.as_str().parse().ok()?;
+            Some(if year > 2400 { year - 543 } else { year })
+        }
+        None => None,
+    };
+    Some((year, month, c["d"].parse().ok()?))
+}
 
 fn month_by_name(name: &str) -> Option<u32> {
     const MONTHS: [&str; 12] = [
@@ -156,6 +229,13 @@ pub fn parse_day(text: &str, today: NaiveDate) -> Option<Item> {
         return NaiveDate::from_ymd_opt(2024, month, day)
             .map(|_| Item::DayWithoutYear { month, day });
     }
+    if let Some((year, month, day)) = day_then_month(&text) {
+        return match year {
+            Some(year) => NaiveDate::from_ymd_opt(year, month, day).map(Item::Date),
+            None => NaiveDate::from_ymd_opt(2024, month, day)
+                .map(|_| Item::DayWithoutYear { month, day }),
+        };
+    }
     let c = RE_MONTH_DAY_EN.captures(&text)?;
     let (month, day) = (month_by_name(&c["mon"])?, c["d"].parse().ok()?);
     NaiveDate::from_ymd_opt(2024, month, day).map(|_| Item::DayWithoutYear { month, day })
@@ -181,8 +261,9 @@ fn parse_time(c: &regex::Captures) -> Option<NaiveTime> {
     NaiveTime::from_hms_opt(hour, minute, 0)
 }
 
-/// `A回覆B的訊息。B的原始訊息：...。回覆內容：...。` → (A, the reply).
-fn parse_reply(body: &str) -> Option<(String, String)> {
+/// `A回覆B的訊息。B的原始訊息：...。回覆內容：...。` → (A, the reply). A reply of the user's own
+/// has no name in front (`own`): then A is empty.
+fn parse_reply(body: &str, own: bool) -> Option<(String, String)> {
     const FORMS: [(&str, &str, &str, &str); 1] =
         [("回覆", "的訊息。", "的原始訊息：", "。回覆內容：")];
     for (replied, to_message, original, answer) in FORMS {
@@ -194,7 +275,7 @@ fn parse_reply(body: &str) -> Option<(String, String)> {
         for (at, _) in head.match_indices(replied) {
             let sender = &head[..at];
             let quoted = &head[at + replied.len()..];
-            if sender.is_empty() || quoted.is_empty() {
+            if sender.is_empty() != own || quoted.is_empty() {
                 continue;
             }
             let Some(after_name) = rest
@@ -219,6 +300,17 @@ pub fn parse_row(value: &str, known_senders: &[String]) -> Item {
     if let Some(date) = parse_date(value) {
         return Item::Date(date);
     }
+    // A message with answers in a thread says so after its time: without that it is a
+    // message like any other. Only where a time is left at the end is anything taken off.
+    let mut without = value;
+    while let Some(tail) = RE_THREAD_TAIL.find(without) {
+        without = &without[..tail.start()];
+    }
+    let value = if without.len() < value.len() && RE_TIME_TAIL.is_match(without) {
+        without
+    } else {
+        value
+    };
     let Some(c) = RE_TIME_TAIL.captures(value) else {
         return Item::Notice(value.trim().to_string());
     };
@@ -229,18 +321,19 @@ pub fn parse_row(value: &str, known_senders: &[String]) -> Item {
     if c.name("read").is_some() {
         // Only the user's own messages say whether they were read, and those have no name
         // in front: all of it is the text.
-        let text = if body.is_empty() {
-            MEDIA_PLACEHOLDER
-        } else {
-            body
+        let text = match parse_reply(body, true) {
+            Some((_, reply)) => reply,
+            None if body.is_empty() => MEDIA_PLACEHOLDER.to_string(),
+            None => body.to_string(),
         };
         return Item::Message {
             sender: Sender::Me,
-            text: text.to_string(),
+            text: media_label(&text).unwrap_or(text),
             time,
         };
     }
-    if let Some((sender, text)) = parse_reply(body) {
+    // A reply of the user's own that nobody has read yet has neither a name nor a mark.
+    if let Some((sender, text)) = parse_reply(body, false).or_else(|| parse_reply(body, true)) {
         return Item::Message {
             sender: Sender::of(&sender),
             text,
@@ -269,9 +362,25 @@ pub fn parse_row(value: &str, known_senders: &[String]) -> Item {
     };
     Item::Message {
         sender: Sender::of(&sender),
-        text,
+        text: media_label(&text).unwrap_or(text),
         time,
     }
+}
+
+/// A photo, a video or a sticker as LINE for Windows tells it: the word for it, alone or
+/// with the name of its file after a comma (`照片, 1.jpeg`). Written as the other readers
+/// write it, `[照片]`. Words of a person after the comma are left as they are: a file's
+/// name has a digit or a dot and no letter of Chinese or Japanese.
+fn media_label(text: &str) -> Option<String> {
+    const WORDS: [&str; 3] = ["照片", "影片", "貼圖"];
+    let word = WORDS.iter().find(|word| text.starts_with(**word))?;
+    let rest = &text[word.len()..];
+    let of_a_file = |name: &str| {
+        !name.is_empty()
+            && name.chars().any(|c| c.is_ascii_digit() || c == '.')
+            && name.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+    };
+    (rest.is_empty() || rest.strip_prefix(", ").is_some_and(of_a_file)).then(|| format!("[{word}]"))
 }
 
 #[cfg(test)]
@@ -288,6 +397,43 @@ mod tests {
             text: text.to_string(),
             time: time(h, m),
         }
+    }
+
+    #[test]
+    fn a_message_with_answers_in_a_thread_is_a_message() {
+        assert_eq!(
+            parse_row("阿明, 明天見, 下午 9:05, 查看討論串內的訊息", &[]),
+            message("阿明", "明天見", 21, 5)
+        );
+        assert_eq!(
+            parse_row(
+                "阿明, 明天見, 下午 9:05, <b><font color='#07b53b'>12</font></b>則訊息",
+                &[]
+            ),
+            message("阿明", "明天見", 21, 5)
+        );
+        // Both at once, and on a message of one's own.
+        assert_eq!(
+            parse_row(
+                "好, 上午 8:00, 已讀 3, <b><font color='#07b53b'>2</font></b>則訊息, 查看討論串內的訊息",
+                &[]
+            ),
+            Item::Message {
+                sender: Sender::Me,
+                text: "好".to_string(),
+                time: time(8, 0),
+            }
+        );
+        // Words that only look like it, with no time before them, stay what they are.
+        assert_eq!(
+            parse_row("阿明已將聊天室設為, 查看討論串內的訊息", &[]),
+            Item::Notice("阿明已將聊天室設為, 查看討論串內的訊息".to_string())
+        );
+        // A message that says those words is not cut.
+        assert_eq!(
+            parse_row("阿明, 請, 查看討論串內的訊息, 下午 9:05", &[]),
+            message("阿明", "請, 查看討論串內的訊息", 21, 5)
+        );
     }
 
     #[test]
@@ -368,6 +514,38 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_of_the_users_own_keeps_only_what_was_answered_too() {
+        let body = "回覆Alice的訊息。Alice的原始訊息：還在嗎。\n在嗎。回覆內容：在。";
+        for row in [
+            format!("{body}, 下午 11:35, 已讀 3"),
+            format!("{body}, 下午 11:35"),
+        ] {
+            let Item::Message { sender, text, .. } = parse_row(&row, &[]) else {
+                panic!("no message");
+            };
+            assert_eq!((sender, text.as_str()), (Sender::Me, "在"));
+        }
+    }
+
+    #[test]
+    fn a_photo_told_with_the_name_of_its_file_is_written_as_a_photo() {
+        let text = |row: &str| match parse_row(row, &[]) {
+            Item::Message { text, .. } => text,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            text("Alice, 照片, messageImage_1766000000000.jpg, 下午 1:02"),
+            "[照片]"
+        );
+        assert_eq!(text("Alice, 照片, 1.jpeg, 下午 1:02"), "[照片]");
+        assert_eq!(text("Alice, 照片, 下午 1:02"), "[照片]");
+        assert_eq!(text("Alice, 影片, 17983743821234567, 下午 1:02"), "[影片]");
+        // What a person wrote stays.
+        assert_eq!(text("Alice, 照片, 我等等傳, 下午 1:02"), "照片, 我等等傳");
+        assert_eq!(text("Alice, 照片拍得很好, 下午 1:02"), "照片拍得很好");
+    }
+
+    #[test]
     fn day_dividers_and_notices() {
         let day = NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
         assert_eq!(parse_row("2026年12月27日", &[]), Item::Date(day));
@@ -377,6 +555,26 @@ mod tests {
             parse_row("Alice已收回訊息", &[]),
             Item::Notice("Alice已收回訊息".to_string())
         );
+    }
+
+    #[test]
+    fn days_and_times_in_the_forms_of_other_languages() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let day = |text| parse_day(text, today);
+        let on = |month, day| Some(Item::DayWithoutYear { month, day });
+        let full = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).map(Item::Date);
+        assert_eq!(day("อา. 27 ธ.ค."), on(12, 27));
+        assert_eq!(day("ส. 7 มี.ค. 2569"), full(2026, 3, 7));
+        assert_eq!(day("ส. 7 มี.ค. 2026"), full(2026, 3, 7));
+        assert_eq!(day("Thu, 24 Dec"), on(12, 24));
+        assert_eq!(day("Thu, 24 December 2025"), full(2025, 12, 24));
+        assert_eq!(day("12月28日(月)"), on(12, 28));
+        assert_eq!(day("12月27日 週日"), on(12, 27));
+        // Not a month, and not a day that is.
+        assert_eq!(day("อา. 27 xx"), None);
+        assert_eq!(day("Thu, 24 Abc"), None);
+        assert_eq!(parse_clock("13:46 น."), Some(time(13, 46)));
+        assert_eq!(parse_clock("01:49 น."), Some(time(1, 49)));
     }
 
     #[test]

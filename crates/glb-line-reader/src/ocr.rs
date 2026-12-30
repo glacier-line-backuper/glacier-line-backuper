@@ -38,6 +38,23 @@ pub trait Recognizer {
     fn texts_at(&mut self, _png: &[u8], _frames: &[Frame]) -> Result<Option<Vec<String>>> {
         Ok(None)
     }
+    /// As [`Recognizer::texts_at`], but each place is read as it is given, with no room
+    /// added around it: for places that were cut to measure, one line of text each.
+    fn texts_in(&mut self, png: &[u8], frames: &[Frame]) -> Result<Option<Vec<String>>> {
+        self.texts_at(png, frames)
+    }
+
+    /// As [`Recognizer::texts_at`], of a picture that is there as its dots already, with
+    /// `room` dots added around each place.
+    fn texts_of(
+        &mut self,
+        _picture: &crate::vlm::Picture,
+        _frames: &[Frame],
+        _room: u32,
+    ) -> Result<Option<Vec<String>>> {
+        Ok(None)
+    }
+
     fn describe(&self) -> String;
 }
 
@@ -788,8 +805,19 @@ pub struct Agreement {
     pub read: usize,
 }
 
+/// What a message is measured by: the characters the app told, or, where the screen plainly
+/// drew less than that (LINE folds long messages and cuts long lines short) and what it drew
+/// was read right, the characters read.
+pub(crate) fn measure(told: usize, read: usize, common: usize) -> usize {
+    if read >= 4 && read * 5 < told * 4 && common * 10 >= read * 9 {
+        read
+    } else {
+        told
+    }
+}
+
 /// How many characters two texts have in common, in the same order.
-fn in_common(a: &[char], b: &[char]) -> usize {
+pub(crate) fn in_common(a: &[char], b: &[char]) -> usize {
     let mut row = vec![0usize; b.len() + 1];
     for x in a {
         let mut diagonal = 0;
@@ -860,7 +888,7 @@ pub fn words_into(roots: &mut [Node], words: &[TextLine], agreement: &mut Agreem
 
 /// Words put together as they are written: line by line from the top, each from the left.
 /// Words whose middles are less than half a word's height apart stand on one line.
-fn written(mut words: Vec<&TextLine>) -> String {
+pub(crate) fn written(mut words: Vec<&TextLine>) -> String {
     words.sort_by(|a, b| a.frame.y.total_cmp(&b.frame.y));
     let mut lines: Vec<Vec<&TextLine>> = Vec::new();
     for word in words {
@@ -964,20 +992,23 @@ pub fn rows_against(root: &Node, words: &[TextLine]) -> Agreement {
     agreement
 }
 
-/// LINE on an Android device, read both ways at once: what is on the screen and where comes
-/// from the app, as in [`AndroidLine`]; what it says comes from the picture of the screen. For
-/// the day an app still tells how its screen is laid out but no longer what it says, and a
-/// measure of how well the pictures can be read: with both at hand they can be compared.
+/// The element of a message's text, as LINE for Android names it.
+const MESSAGE: &str = "chat_ui_message_text";
+
+/// LINE on an Android device, read both ways at once: what the chat says and where comes
+/// from the app, as in [`AndroidLine`], and is what is kept; each message is then laid against
+/// the picture of the screen, which says how much of it could really be seen there.
 pub struct HybridPhone {
     phone: AndroidLine,
     recognizer: Box<dyn Recognizer>,
-    agreement: Agreement,
-    /// The same for each kind of element (by the name the app gives it), to see what the
-    /// pictures are read well for and what not.
-    by_kind: std::collections::HashMap<String, Agreement>,
+    /// For each message looked at: how many characters the app told, and how many of them
+    /// the picture gave.
+    seen: std::collections::HashMap<String, (usize, usize)>,
     /// How many elements lay under something else when they were looked at, and kept what
     /// the app told of them.
     covered: usize,
+    /// The picture the latest look at the rows was laid against, if it took one.
+    picture: Option<Vec<u8>>,
 }
 
 impl HybridPhone {
@@ -985,67 +1016,96 @@ impl HybridPhone {
         Self {
             phone,
             recognizer,
-            agreement: Agreement::default(),
-            by_kind: std::collections::HashMap::new(),
+            seen: std::collections::HashMap::new(),
             covered: 0,
+            picture: None,
         }
     }
 
+    /// Lay the messages in view that were not looked at before against a picture of the
+    /// screen. What the app told stays; the picture only says how much of it could be seen.
     /// `covers` is what lies over the elements on the screen: under it the picture shows the
-    /// cover, not the element, so such an element keeps the words the app told.
-    fn see(&mut self, roots: &mut [Node], covers: &[Frame]) -> Result<()> {
-        let began = std::time::Instant::now();
-        let png = self.phone.screenshot()?;
-        let pictured = began.elapsed();
+    /// cover, not the element, so such an element is not judged.
+    fn see(&mut self, roots: &mut [Node], covers: &[Frame], list: Frame) -> Result<()> {
         let hidden = |frame: &Frame| covers.iter().any(|c| crate::android::overlap(c, frame));
-        let mut kept = Vec::new();
-        {
-            let mut texts = Vec::new();
-            for root in roots.iter_mut() {
-                leaves(root, &mut texts);
-            }
-            kept.extend(
-                texts
-                    .iter()
-                    .map(|node| hidden(&node.frame).then(|| node.value.clone())),
-            );
-            self.covered += kept.iter().flatten().count();
-            texts.retain(|node| !hidden(&node.frame));
-            let frames: Vec<Frame> = texts.iter().map(|node| node.frame).collect();
-            // A recognizer that reads one place at a time is shown each element for itself.
-            if let Some(read) = self.recognizer.texts_at(&png, &frames)? {
-                for (node, seen) in texts.into_iter().zip(read) {
-                    if !node.value.trim().is_empty() {
-                        self.agreement.count(&node.value, &seen);
-                        self.by_kind
-                            .entry(node.id().to_string())
-                            .or_default()
-                            .count(&node.value, &seen);
-                    }
-                    node.value = seen;
-                }
-                if std::env::var_os("GLB_READER_TRACE").is_some() {
-                    eprintln!(
-                        "seen: picture {} ms, {} texts read in {} ms",
-                        pictured.as_millis(),
-                        frames.len(),
-                        (began.elapsed() - pictured).as_millis()
-                    );
-                }
-                return Ok(());
-            }
-        }
-        let words = self.recognizer.words(&png)?;
-        words_into(roots, &words, &mut self.agreement);
         let mut texts = Vec::new();
         for root in roots.iter_mut() {
             leaves(root, &mut texts);
         }
-        for (node, told) in texts.into_iter().zip(kept) {
-            if let Some(told) = told {
-                node.value = told;
-            }
+        let before = texts.len();
+        texts.retain(|node| node.id() == MESSAGE && !node.value.trim().is_empty());
+        let messages = texts.len();
+        texts.retain(|node| !hidden(&node.frame));
+        self.covered += messages - texts.len();
+        // Whole on the screen, and not looked at before.
+        texts.retain(|node| {
+            node.frame.y >= list.y
+                && node.frame.bottom() <= list.bottom()
+                && !self.seen.contains_key(&node.value)
+        });
+        if texts.is_empty() {
+            return Ok(());
         }
+        let began = std::time::Instant::now();
+        let png = self.phone.screenshot()?;
+        let pictured = began.elapsed();
+        let frames: Vec<Frame> = texts.iter().map(|node| node.frame).collect();
+        // A recognizer that reads one place at a time is shown each element for itself;
+        // another reads the whole picture, and its words go to the element they lie in.
+        let read: Vec<String> = match self.recognizer.texts_at(&png, &frames)? {
+            Some(read) => read,
+            None => {
+                let words = self.recognizer.words(&png)?;
+                frames
+                    .iter()
+                    .map(|frame| {
+                        written(
+                            words
+                                .iter()
+                                .filter(|word| {
+                                    let x = word.frame.x + word.frame.width / 2.0;
+                                    let y = word.frame.y + word.frame.height / 2.0;
+                                    x >= frame.x
+                                        && x <= frame.x + frame.width
+                                        && y >= frame.y
+                                        && y <= frame.bottom()
+                                })
+                                .collect(),
+                        )
+                    })
+                    .collect()
+            }
+        };
+        if std::env::var_os("GLB_READER_TRACE").is_some() {
+            eprintln!(
+                "seen: picture {} ms, {} of {before} texts read in {} ms",
+                pictured.as_millis(),
+                frames.len(),
+                (began.elapsed() - pictured).as_millis()
+            );
+        }
+        for (node, shown) in texts.into_iter().zip(read) {
+            let plain =
+                |text: &str| -> Vec<char> { text.chars().filter(|c| !c.is_whitespace()).collect() };
+            let (said, shown) = (plain(&node.value), plain(&shown));
+            let found = in_common(&said, &shown);
+            if std::env::var_os("GLB_READER_TRACE").is_some() {
+                // counts only: no word of the chat
+                eprintln!(
+                    "check: told {} read {} common {} at {:.0},{:.0} {:.0}x{:.0}",
+                    said.len(),
+                    shown.len(),
+                    found,
+                    node.frame.x,
+                    node.frame.y,
+                    node.frame.width,
+                    node.frame.height
+                );
+            }
+            let of = measure(said.len(), shown.len(), found);
+            self.seen.insert(node.value.clone(), (of, found));
+        }
+        self.picture = Some(png);
         Ok(())
     }
 }
@@ -1057,36 +1117,6 @@ impl Screen for HybridPhone {
 
     fn end(&mut self) {
         self.phone.end();
-        let Agreement {
-            texts,
-            exact,
-            characters,
-            found,
-            ..
-        } = self.agreement;
-        if texts > 0 {
-            eprintln!(
-                "pictures against what the app tells: {exact} of {texts} texts letter for letter, \
-                 {found} of {characters} characters ({:.1}%)",
-                found as f64 * 100.0 / characters.max(1) as f64
-            );
-        }
-        if self.covered > 0 {
-            eprintln!(
-                "{} elements lay under something else on the screen and keep what the app told",
-                self.covered
-            );
-        }
-        if std::env::var_os("GLB_READER_TRACE").is_some() {
-            let mut kinds: Vec<_> = self.by_kind.iter().collect();
-            kinds.sort_by_key(|(_, a)| std::cmp::Reverse(a.characters));
-            for (kind, a) in kinds.into_iter().take(25) {
-                eprintln!(
-                    "  {kind}: {} of {} texts, {} of {} characters, {} read",
-                    a.exact, a.texts, a.found, a.characters, a.read
-                );
-            }
-        }
     }
 
     fn today(&self) -> NaiveDate {
@@ -1105,6 +1135,7 @@ impl Screen for HybridPhone {
     }
 
     fn rows_in_view(&mut self, list: Frame) -> Result<Vec<Node>> {
+        self.picture = None;
         let mut rows = self.phone.rows_in_view(list)?;
         // The rows of the list of chats are found by, not kept: they stay as told, too.
         let messages = rows
@@ -1112,7 +1143,9 @@ impl Screen for HybridPhone {
             .any(|row| row.walk().iter().any(|n| n.id().starts_with("chat_ui_")));
         if messages {
             let covers = self.phone.covers().to_vec();
-            self.see(&mut rows, &covers)?;
+            if let Err(error) = self.see(&mut rows, &covers, list) {
+                eprintln!("check: {error:#}");
+            }
         }
         Ok(rows)
     }
@@ -1137,6 +1170,39 @@ impl Screen for HybridPhone {
         self.phone.scrolled()
     }
 
+    fn shown(&mut self, list: Frame) -> Result<Option<crate::keep::Shown>> {
+        use crate::keep::{Dots, Shown};
+        match self.picture.take() {
+            Some(png) => Ok(self
+                .phone
+                .shows_chat()
+                .then(|| Shown::of(Dots::Png(png), list, 0.0, 0.0, 1.0))),
+            None => self.phone.shown(list),
+        }
+    }
+
+    fn covered(&self) -> &[Frame] {
+        self.phone.covered()
+    }
+
+    fn seen(&self, text: &str) -> Option<u8> {
+        let (told, found) = self.seen.get(text)?;
+        (*told > 0).then(|| (found * 100 / told).min(100) as u8)
+    }
+
+    fn agreement(&self) -> Option<Agreement> {
+        // Summed up over the messages looked at, each by what it is measured by.
+        let mut sum = Agreement::default();
+        for (of, found) in self.seen.values() {
+            sum.texts += 1;
+            sum.exact += usize::from(found == of);
+            sum.characters += of;
+            sum.found += found;
+            sum.read += found;
+        }
+        Some(sum)
+    }
+
     fn waits_for_rest(&self) -> bool {
         self.phone.waits_for_rest()
     }
@@ -1147,7 +1213,7 @@ impl Screen for HybridPhone {
 
     fn describe(&self) -> String {
         format!(
-            "{}, its words read by {}",
+            "{}, checked by {}",
             self.phone.describe(),
             self.recognizer.describe()
         )
@@ -1158,6 +1224,18 @@ impl Screen for HybridPhone {
 mod tests {
     use super::*;
     use crate::line::phone;
+
+    #[test]
+    fn a_folded_message_is_measured_by_what_the_screen_drew() {
+        // 856 characters told, 150 drawn and read right: measured by the 150
+        assert_eq!(measure(856, 150, 149), 150);
+        // read short and wrong: by what was told
+        assert_eq!(measure(40, 20, 9), 40);
+        // nearly all of it read: by what was told
+        assert_eq!(measure(30, 28, 28), 30);
+        // two characters prove nothing
+        assert_eq!(measure(30, 2, 2), 30);
+    }
 
     #[test]
     fn words_go_to_the_element_they_lie_in() {
@@ -1301,7 +1379,7 @@ mod tests {
         let items: Vec<Item> = list
             .children
             .iter()
-            .flat_map(|row| phone::entries(row, day(), 1080.0))
+            .flat_map(|row| phone::entries(row, day()))
             .map(|found| found.item)
             .collect();
         assert_eq!(items.len(), 4);

@@ -63,6 +63,9 @@ unsafe extern "C" {
     static kCGWindowOwnerPID: CfRef;
     static kCGWindowNumber: CfRef;
     static kCGWindowLayer: CfRef;
+    static kCGWindowBounds: CfRef;
+    fn CGRectMakeWithDictionaryRepresentation(dictionary: CfRef, rect: *mut [Pair; 2]) -> u8;
+    fn CGEventCreateMouseEvent(source: CfRef, kind: u32, at: Pair, button: u32) -> CfRef;
     fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> CfRef;
     fn CGSessionCopyCurrentDictionary() -> CfRef;
     fn CGEventCreateScrollWheelEvent2(
@@ -73,7 +76,6 @@ unsafe extern "C" {
         wheel2: i32,
         wheel3: i32,
     ) -> CfRef;
-    fn CGEventCreateMouseEvent(source: CfRef, kind: u32, at: Pair, button: u32) -> CfRef;
     fn CGEventSetLocation(event: CfRef, location: Pair);
     fn CGEventSetIntegerValueField(event: CfRef, field: u32, value: i64);
     fn CGEventCreateKeyboardEvent(source: CfRef, key: u16, down: bool) -> CfRef;
@@ -1398,6 +1400,55 @@ impl Screen for MacLine {
         saved.map(Some)
     }
 
+    fn in_place(&mut self) -> bool {
+        let in_front = attribute(self.app.0, "AXFrontmost")
+            // SAFETY: the value is a boolean of the system, alive as long as `value`.
+            .is_some_and(|value| unsafe { CFBooleanGetValue(value.0) } != 0);
+        if in_front {
+            return true;
+        }
+        // Something else came in front (the user turned to it): LINE comes back.
+        if let Ok(window) = self.main_window() {
+            set_flag(window.0, "AXMinimized", false);
+            set_flag(self.app.0, "AXHidden", false);
+            set_flag(self.app.0, "AXFrontmost", true);
+            let raise = Cf::string("AXRaise");
+            // SAFETY: both objects are live.
+            unsafe { AXUIElementPerformAction(window.0, raise.0) };
+            std::thread::sleep(std::time::Duration::from_millis(700));
+        }
+        false
+    }
+
+    fn picture(&mut self, part: Frame) -> Result<Option<crate::ui::Picture>> {
+        picture_of(part).map(Some)
+    }
+
+    /// A picture of LINE's window alone, not of that part of the screen: a notification or
+    /// another window over it is not in it.
+    fn shown(&mut self, list: Frame) -> Result<Option<crate::keep::Shown>> {
+        let Some((window, place)) = window_on_screen(self.pid) else {
+            return Ok(None);
+        };
+        // The largest window of LINE may be another one (a photo that is open).
+        if list.x < place.x - 1.0
+            || list.y < place.y - 1.0
+            || list.x + list.width > place.x + place.width + 1.0
+            || list.bottom() > place.bottom() + 1.0
+        {
+            return Ok(None);
+        }
+        let picture = crate::vlm::Picture::decode(&window_png(window)?)?;
+        let scale = f64::from(picture.width) / place.width.max(1.0);
+        Ok(Some(crate::keep::Shown::of(
+            crate::keep::Dots::Plain(picture),
+            list,
+            place.x,
+            place.y,
+            scale,
+        )))
+    }
+
     fn describe(&self) -> String {
         format!("LINE for Mac (process {})", self.pid)
     }
@@ -1412,6 +1463,43 @@ fn line_pid() -> Option<i32> {
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .find_map(|line| line.trim().parse().ok())
+}
+
+/// A picture of a part of the screen. On a screen that draws two points for one, the
+/// picture has twice as many points as the part has units.
+fn picture_of(part: Frame) -> Result<crate::ui::Picture> {
+    let file = std::env::temp_dir().join(format!("glb-line-{}.png", std::process::id()));
+    let done = std::process::Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-t", "png", "-R"])
+        .arg(format!(
+            "{},{},{},{}",
+            part.x.round(),
+            part.y.round(),
+            part.width.round(),
+            part.height.round()
+        ))
+        .arg(&file)
+        .status()
+        .context("the system's tool for pictures of the screen did not start")?;
+    let png = std::fs::read(&file);
+    let _ = std::fs::remove_file(&file);
+    if !done.success() {
+        bail!(
+            "no picture of the screen could be taken. Allow this program to record the screen \
+             under System Settings → Privacy & Security → Screen & System Audio Recording"
+        );
+    }
+    let png = png?;
+    let width = png::Decoder::new(std::io::Cursor::new(&png))
+        .read_info()?
+        .info()
+        .width;
+    Ok(crate::ui::Picture {
+        scale: f64::from(width) / part.width.round().max(1.0),
+        left: part.x.round(),
+        top: part.y.round(),
+        png,
+    })
 }
 
 impl Drop for MacLine {
@@ -1482,4 +1570,320 @@ fn shot_of(part: Frame) -> Result<crate::pieces::Shot> {
         top: part.y.round(),
         scale: width as f64 / part.width.round().max(1.0),
     })
+}
+
+/// The largest ordinary window of a process that is on the screen: the number the window
+/// server knows it by, and where it is, in the units of the screen.
+fn window_on_screen(pid: i32) -> Option<(i64, Frame)> {
+    /// `kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements`
+    const ON_SCREEN: u32 = 1 | 16;
+    // SAFETY: as in `window_number`; the bounds are a dictionary the system made for a
+    // rectangle, read into a rectangle of four numbers.
+    unsafe {
+        let list = Cf::new(CGWindowListCopyWindowInfo(ON_SCREEN, 0))?;
+        let number = |dictionary: CfRef, key: CfRef| {
+            let value = CFDictionaryGetValue(dictionary, key);
+            let mut out: i64 = 0;
+            (!value.is_null() && CFNumberGetValue(value, NUMBER_I64, (&raw mut out).cast()) != 0)
+                .then_some(out)
+        };
+        (0..CFArrayGetCount(list.0))
+            .map(|i| CFArrayGetValueAtIndex(list.0, i))
+            .filter(|w| {
+                number(*w, kCGWindowOwnerPID) == Some(i64::from(pid))
+                    && number(*w, kCGWindowLayer) == Some(0)
+            })
+            .filter_map(|w| {
+                let bounds = CFDictionaryGetValue(w, kCGWindowBounds);
+                let mut rect = [Pair::default(); 2];
+                (!bounds.is_null()
+                    && CGRectMakeWithDictionaryRepresentation(bounds, &raw mut rect) != 0)
+                    .then_some(())?;
+                Some((
+                    number(w, kCGWindowNumber)?,
+                    Frame {
+                        x: rect[0].a,
+                        y: rect[0].b,
+                        width: rect[1].a,
+                        height: rect[1].b,
+                    },
+                ))
+            })
+            .max_by(|a, b| (a.1.width * a.1.height).total_cmp(&(b.1.width * b.1.height)))
+    }
+}
+
+/// A picture of one window alone, as the window server holds it: the same whether other
+/// windows cover it or not, and without its shadow.
+fn window_png(window: i64) -> Result<Vec<u8>> {
+    let file = std::env::temp_dir().join(format!("glb-line-w{}.png", std::process::id()));
+    let done = Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-o", "-t", "png", "-l"])
+        .arg(window.to_string())
+        .arg(&file)
+        .status()
+        .context("the system's tool for pictures of the screen did not start")?;
+    let png = std::fs::read(&file);
+    let _ = std::fs::remove_file(&file);
+    match png {
+        Ok(png) if done.success() && !png.is_empty() => Ok(png),
+        _ => bail!(
+            "no picture of LINE's window could be taken. Allow this program to record the \
+             screen under System Settings → Privacy & Security → Screen & System Audio \
+             Recording, then try again"
+        ),
+    }
+}
+
+/// A place of a picture of a window as a place of the screen: the picture has `scale`
+/// points for each unit of the screen, and `left` of its columns were cut away.
+fn place_on_screen(window: Frame, scale: f64, left: usize, x: f64, y: f64) -> (f64, f64) {
+    let scale = scale.max(0.1);
+    (window.x + (left as f64 + x) / scale, window.y + y / scale)
+}
+
+/// LINE's window as what shows a chat to [`crate::sight::Sight`]: pictures of the window,
+/// and the wheel turned over its list. Nothing the window tells of itself is asked for, so
+/// the permission to read other apps' windows is not needed to read; the one to record the
+/// screen is, and the one to control the computer for turning the wheel.
+pub struct MacGlass {
+    pid: i32,
+    window: i64,
+    /// Where the window was on the screen when its picture was last taken, how many points
+    /// its picture has for a unit of the screen, and where the chat is in the picture.
+    place: Frame,
+    scale: f64,
+    desk: Option<crate::sight::Desk>,
+    /// The turn of the wheel, in 120ths of [`MacGlass::NOTCH`], after which two looks still
+    /// share rows.
+    turn: i32,
+    /// The app that was in front before LINE was brought forward, to put it back.
+    was_in_front: Option<String>,
+}
+
+impl MacGlass {
+    /// How far the list is asked to go by a whole turn, in units of the screen.
+    const NOTCH: f64 = 60.0;
+
+    /// Find the running LINE app and its window.
+    pub fn connect() -> Result<Self> {
+        if screen_is_locked() {
+            bail!(
+                "The screen of this Mac is locked, and behind a locked screen LINE cannot be \
+                 read. Unlock it, and keep it from locking while backups run"
+            );
+        }
+        let pid = line_pid().context("LINE for Mac is not running")?;
+        let (window, place) = window_on_screen(pid).context(
+            "LINE has no window on the screen. Open LINE's main window and leave it open \
+             (not in the Dock, not on another desktop)",
+        )?;
+        Ok(Self {
+            pid,
+            window,
+            place,
+            scale: 1.0,
+            desk: None,
+            turn: 360,
+            was_in_front: None,
+        })
+    }
+
+    /// What each row of the list shows, once the list stands still.
+    fn marks(&mut self) -> Result<Vec<u64>> {
+        use crate::sight::{Glass, Layout};
+        let mut before: Option<Vec<u64>> = None;
+        for _ in 0..12 {
+            std::thread::sleep(std::time::Duration::from_millis(90));
+            let picture = self.picture()?;
+            let measures = self.measures(&picture);
+            let layout = Layout::by(&picture, &measures, None);
+            let now = crate::sight::marks(&picture, &layout, false);
+            if before.as_ref() == Some(&now) {
+                return Ok(now);
+            }
+            before = Some(now);
+        }
+        Ok(before.unwrap_or_default())
+    }
+
+    fn on_screen(&self, x: f64, y: f64) -> Pair {
+        let left = self.desk.map_or(0, |desk| desk.left);
+        let (a, b) = place_on_screen(self.place, self.scale, left, x, y);
+        Pair { a, b }
+    }
+
+    /// Turn the wheel over a place of the screen by so many 120ths of a notch (towards older
+    /// messages if positive): an event that tells where it happens, so the pointer stays
+    /// where it is.
+    fn wheel(&self, at: Pair, turn: i32) -> Result<()> {
+        let amount = (f64::from(turn) / 120.0 * Self::NOTCH).round() as i32;
+        // SAFETY: creates an owned event, or null; the calls below get a live event.
+        let event = Cf::new(unsafe {
+            CGEventCreateScrollWheelEvent2(std::ptr::null(), SCROLL_UNIT_PIXEL, 1, amount, 0, 0)
+        })
+        .context("could not create a scroll event")?;
+        // SAFETY: `event` is live; posting copies it.
+        unsafe {
+            CGEventSetLocation(event.0, at);
+            CGEventSetIntegerValueField(event.0, FIELD_WINDOW_UNDER_POINTER, self.window);
+            CGEventSetIntegerValueField(event.0, FIELD_WINDOW_THAT_CAN_HANDLE, self.window);
+            CGEventPost(SESSION_TAP, event.0);
+        }
+        Ok(())
+    }
+}
+
+/// The app in front, by the name macOS starts it by.
+fn bundle_in_front() -> Option<String> {
+    let front = Command::new("/usr/bin/lsappinfo")
+        .arg("front")
+        .output()
+        .ok()?;
+    let front = String::from_utf8_lossy(&front.stdout).trim().to_string();
+    let told = Command::new("/usr/bin/lsappinfo")
+        .args(["info", "-only", "bundleid", &front])
+        .output()
+        .ok()?;
+    let told = String::from_utf8_lossy(&told.stdout);
+    let id = told.split('"').rev().nth(1)?.to_string();
+    (!id.is_empty()).then_some(id)
+}
+
+impl crate::sight::Glass for MacGlass {
+    fn begin(&mut self) -> Result<()> {
+        if screen_is_locked() {
+            bail!("The screen of this Mac is locked; LINE cannot be read until it is unlocked");
+        }
+        // The wheel turns what is under the place it is told: LINE comes to the front for
+        // the time of the reading.
+        if self.was_in_front.is_none() {
+            self.was_in_front = bundle_in_front().filter(|id| !id.contains("naver.line"));
+        }
+        let _ = Command::new("/usr/bin/open").args(["-a", "LINE"]).status();
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let (window, place) = window_on_screen(self.pid)
+            .context("LINE has no window on the screen. Open LINE's main window")?;
+        self.window = window;
+        self.place = place;
+        Ok(())
+    }
+
+    fn end(&mut self) {
+        if let Some(app) = self.was_in_front.take() {
+            let _ = Command::new("/usr/bin/open").args(["-b", &app]).status();
+        }
+    }
+
+    fn today(&self) -> chrono::NaiveDate {
+        chrono::Local::now().date_naive()
+    }
+
+    fn picture(&mut self) -> Result<crate::vlm::Picture> {
+        if let Some((window, place)) = window_on_screen(self.pid) {
+            self.window = window;
+            self.place = place;
+        }
+        let whole = crate::vlm::Picture::decode(&window_png(self.window)?)?;
+        self.scale = (f64::from(whole.width) / self.place.width.max(1.0)).max(0.1);
+        self.desk = crate::sight::Desk::of(&whole);
+        Ok(match &self.desk {
+            Some(desk) => desk.cut(&whole),
+            None => whole,
+        })
+    }
+
+    fn shows_chat(&mut self) -> bool {
+        self.desk.is_some()
+    }
+
+    fn measures(&mut self, picture: &crate::vlm::Picture) -> crate::sight::Measures {
+        let desk = self.desk.unwrap_or(crate::sight::Desk {
+            left: 0,
+            line: 0,
+            bottom: picture.height as usize,
+        });
+        crate::sight::Measures::desk(&desk, self.scale)
+    }
+
+    fn tap(&mut self, x: f64, y: f64) -> Result<()> {
+        /// `kCGEventLeftMouseDown`, `kCGEventLeftMouseUp`
+        const DOWN_UP: [u32; 2] = [1, 2];
+        let at = self.on_screen(x, y);
+        for kind in DOWN_UP {
+            // SAFETY: creates an owned event, or null; posting copies a live event.
+            let event = Cf::new(unsafe { CGEventCreateMouseEvent(std::ptr::null(), kind, at, 0) })
+                .context("could not create a click")?;
+            unsafe { CGEventPost(SESSION_TAP, event.0) };
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
+        Ok(())
+    }
+
+    /// How far LINE's list goes for a turn of the wheel is LINE's matter: the wheel is
+    /// turned a little at a time and each turn measured on pictures, so that the list goes
+    /// about as far as asked and two looks always share rows.
+    fn scroll(&mut self, list: Frame, distance: f64) -> Result<bool> {
+        let at = self.on_screen(list.x + list.width / 2.0, list.y + list.height / 2.0);
+        let turn = self.turn;
+        let glass = std::cell::RefCell::new(&mut *self);
+        let (gone, turn) = crate::sight::turn_wheel(
+            distance,
+            turn,
+            |turn| glass.borrow().wheel(at, turn),
+            || glass.borrow_mut().marks(),
+        )?;
+        self.turn = turn;
+        Ok(gone != 0.0)
+    }
+
+    fn describe(&self) -> String {
+        format!("LINE for Mac (process {})", self.pid)
+    }
+}
+
+impl Drop for MacGlass {
+    fn drop(&mut self) {
+        crate::sight::Glass::end(self);
+    }
+}
+
+#[cfg(test)]
+mod glass_tests {
+    use super::*;
+
+    #[test]
+    fn a_place_of_the_picture_is_found_on_the_screen() {
+        let window = Frame {
+            x: 100.0,
+            y: 50.0,
+            width: 1000.0,
+            height: 700.0,
+        };
+        // Two points of the picture for a unit of the screen, 600 columns cut away.
+        assert_eq!(
+            place_on_screen(window, 2.0, 600, 200.0, 300.0),
+            (500.0, 200.0)
+        );
+        assert_eq!(place_on_screen(window, 1.0, 0, 0.0, 0.0), (100.0, 50.0));
+    }
+
+    /// With `GLB_READER_TEST_PID` set to a process that has a window on the screen: its window
+    /// is found and a picture of it taken (needs the permission to record the screen).
+    #[test]
+    #[ignore = "needs a window on the screen and the permission to record it"]
+    fn a_window_of_this_mac_is_pictured() {
+        let pid: i32 = std::env::var("GLB_READER_TEST_PID")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let (window, place) = window_on_screen(pid).unwrap();
+        let picture = crate::vlm::Picture::decode(&window_png(window).unwrap()).unwrap();
+        let scale = f64::from(picture.width) / place.width;
+        eprintln!(
+            "window {window} at {place:?}, picture {}x{}, scale {scale}",
+            picture.width, picture.height
+        );
+        assert!(scale >= 1.0 && (f64::from(picture.height) / place.height - scale).abs() < 0.05);
+    }
 }
