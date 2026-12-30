@@ -117,6 +117,13 @@ pub(crate) fn merge_txt(existing: &[MessageRecord], incoming: Vec<MessageRecord>
     out
 }
 
+pub(crate) fn in_common(existing: &[MessageRecord], incoming: &[MessageRecord]) -> usize {
+    let matches = match_all(existing, incoming);
+    (0..incoming.len())
+        .filter(|&i| matches.existing_for(i).is_some())
+        .count()
+}
+
 pub(crate) fn fit(existing: &[MessageRecord], incoming: &[MessageRecord]) -> Fit {
     let matches = match_all(existing, incoming);
     let matched = (0..incoming.len())

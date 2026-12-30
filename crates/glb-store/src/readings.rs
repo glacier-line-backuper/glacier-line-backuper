@@ -273,16 +273,21 @@ impl BackupStore {
                 }
             }
         }
+        let mut best: Option<(usize, ChatMatch)> = None;
         let mut possible: Vec<(bool, ChatMatch)> = Vec::new();
         for (index, (id, name)) in candidates.into_iter().enumerate() {
             let stored = MessageLog::load(&self.chat_dir(&id), &self.cipher)?.records;
             match glb_dedup::fit(&stored, messages) {
                 glb_dedup::Fit::Same => {
-                    return Ok(ChatMatch {
-                        chat_id: id,
-                        title: name,
-                        by_name_only: false,
-                    });
+                    let common = glb_dedup::messages_in_common(&stored, messages);
+                    if best.as_ref().is_none_or(|(most, _)| common > *most) {
+                        let found = ChatMatch {
+                            chat_id: id,
+                            title: name,
+                            by_name_only: false,
+                        };
+                        best = Some((common, found));
+                    }
                 }
                 glb_dedup::Fit::Unknown if !nobody => {
                     // One that was only once called so stands back behind those that are.
@@ -298,6 +303,9 @@ impl BackupStore {
                 }
                 _ => {}
             }
+        }
+        if let Some((_, found)) = best {
+            return Ok(found);
         }
         if possible.iter().any(|(is_called_so, _)| *is_called_so) {
             possible.retain(|(is_called_so, _)| *is_called_so);

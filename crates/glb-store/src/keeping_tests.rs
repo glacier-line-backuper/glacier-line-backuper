@@ -1,5 +1,6 @@
 //! What must never be lost, and what must never come back.
 
+use super::readings::id_of_title;
 use super::readings_tests::*;
 use super::*;
 use glb_model::{
@@ -495,6 +496,20 @@ fn which_of_two_chats_of_one_name_is_meant_is_not_guessed() {
     let mut known = ten("2024", "乙丙丁");
     known.extend(later);
     assert_eq!(store.match_chat("Amy", &known).unwrap().chat_id, second);
+}
+
+#[test]
+fn of_two_chats_that_fit_the_one_with_more_in_common_is_meant() {
+    let (_dir, store) = new_store();
+    let whole = ten("2024", "甲");
+    // A few of the same words at other times, as a faulty reading leaves them.
+    let mut poor = ten("2024", "乙丙丁");
+    poor.truncate(5);
+    poor.extend(ten("2025", "甲").into_iter().take(5));
+    ingest(&store, CHAT, "Amy", poor);
+    let second = id_of_title("Amy (2)");
+    ingest(&store, &second, "Amy (2)", whole.clone());
+    assert_eq!(store.match_chat("Amy", &whole).unwrap().chat_id, second);
 }
 
 #[test]

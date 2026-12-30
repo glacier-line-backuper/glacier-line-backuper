@@ -149,6 +149,11 @@ pub enum Fit {
     Other,
 }
 
+/// How many of these messages are stored.
+pub fn messages_in_common(existing: &[MessageRecord], incoming: &[MessageRecord]) -> usize {
+    txt_merge::in_common(existing, incoming)
+}
+
 pub fn fit(existing: &[MessageRecord], incoming: &[MessageRecord]) -> Fit {
     txt_merge::fit(existing, incoming)
 }
