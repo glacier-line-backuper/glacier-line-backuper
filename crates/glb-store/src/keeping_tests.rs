@@ -743,3 +743,24 @@ fn a_reading_with_the_clock_of_another_zone_joins_and_brings_nothing_removed_bac
     assert_eq!(kept.len(), 59);
     assert!(kept.iter().all(|m| !m.readings_differ()));
 }
+
+#[test]
+fn a_notice_stored_as_words_of_nobody_is_a_notice_and_is_not_added_again() {
+    let (_dir, store) = new_store();
+    let mut said = ten("2026", "甲");
+    said[4].sender.display_name = String::new();
+    said[4].sender.id = "u_txt_nobody".into();
+    said[4].msg_type = MessageType::Text;
+    said[4].source = MessageSource::TxtImport;
+    said[4].readings.clear();
+    let mut right = said.clone();
+    right[4].sender.id = "system".into();
+    right[4].sender.display_name = "System".into();
+    right[4].msg_type = MessageType::System;
+    ingest(&store, CHAT, "小安", said);
+    ingest(&store, CHAT, "小安", right);
+    let kept = store.read_messages_jsonl_on_disk(CHAT).unwrap();
+    assert_eq!(kept.len(), 10);
+    assert_eq!(kept[4].msg_type, MessageType::System);
+    assert_eq!(kept[4].sender.display_name, "System");
+}

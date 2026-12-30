@@ -3,7 +3,7 @@
 use crate::crypto::VaultCipher;
 use anyhow::{Context, Result};
 use chrono::Local;
-use glb_model::{ChatInfo, MessageRecord};
+use glb_model::{ChatInfo, MessageRecord, MessageSource, MessageType};
 use serde::{Serialize, de::DeserializeOwned};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -153,6 +153,23 @@ pub(crate) struct MessageLog {
     ends_with_newline: bool,
 }
 
+/// Exports leave the place of the name empty for a notice, and until 0.2.0 such a line was stored
+/// as something nobody had said.
+fn put_notice_right(record: &mut MessageRecord) {
+    let told = |r: &glb_model::Reading| !r.untold.contains(&glb_model::Untold::Sender);
+    if record.source == MessageSource::TxtImport
+        && record.msg_type == MessageType::Text
+        && record.sender.display_name.trim().is_empty()
+        && record.readings.iter().all(told)
+    {
+        record.msg_type = MessageType::System;
+        record.sender = glb_model::Sender {
+            id: "system".into(),
+            display_name: "System".into(),
+        };
+    }
+}
+
 impl MessageLog {
     /// Malformed lines (disk errors, a write interrupted by power loss) are skipped and recorded
     /// instead of making the whole chat unreadable.
@@ -182,6 +199,7 @@ impl MessageLog {
             }
             match serde_json::from_slice::<MessageRecord>(trimmed) {
                 Ok(mut record) => {
+                    put_notice_right(&mut record);
                     // Normalize pre-existing duplicate IDs from older backups deterministically so
                     // canonical records, SQLite UNIQUE(chat_id, id), and media attachment by ID
                     // always agree 1-to-1 on every message.
