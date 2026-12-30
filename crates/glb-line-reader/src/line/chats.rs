@@ -236,12 +236,11 @@ fn refused(error: &anyhow::Error) -> bool {
 fn ends_well(chat: &Chat) -> bool {
     match chat {
         Chat::Saved { .. } => true,
-        // Of a chat whose one day is longer than the time allowed nothing can be dated, and
-        // nothing was read of it.
         Chat::Read(transcript) => match transcript.ended {
-            Ended::Beginning => true,
+            Ended::Beginning | Ended::Since => true,
             Ended::Stopped | Ended::Left | Ended::Failed => false,
-            _ => !transcript.lines.is_empty(),
+            // Not even one day was read as a whole.
+            _ => transcript.read_back_to.is_some(),
         },
         Chat::Failed { .. } => false,
     }
@@ -578,7 +577,24 @@ impl<'a> Chats<'a> {
     ) -> Result<()> {
         let read = readings.iter().any(ends_well);
         for reading in readings {
-            sink(reading)?;
+            sink(match reading {
+                // A chat of which nothing can be told is not a chat that was read.
+                Chat::Read(nothing)
+                    if nothing.lines.is_empty()
+                        && !matches!(nothing.ended, Ended::Beginning | Ended::Since) =>
+                {
+                    Chat::Failed {
+                        title: nothing.title,
+                        why: "Reading ended before it came to the divider of a day, so no \
+                              message could be put under its day. This chat is tried again \
+                              next time; give it more time (`--chat-seconds`) if that happens \
+                              again"
+                            .to_string(),
+                        method: Some(nothing.method),
+                    }
+                }
+                reading => reading,
+            })?;
         }
         if read {
             self.known.note(row, self.today)?;
@@ -1358,9 +1374,10 @@ impl<'a> Chats<'a> {
         Ok(readings)
     }
 
-    /// Read the chat on screen, as far back as LINE's memory lets it. LINE keeps what it has
-    /// loaded: where the chats before this one filled it, LINE is started again and the chat
-    /// read once more, now with all of the memory for itself.
+    /// Read the chat on screen, as far back as it goes. LINE keeps what it has loaded, and its
+    /// memory ends: then LINE is started again, taken to the day that was reached, and the chat
+    /// read on from there. Where LINE cannot be taken to a day and the chats before this one
+    /// had filled its memory, the chat is read once more with all of the memory for itself.
     fn read_whole(
         &mut self,
         row: &ChatRow,
@@ -1373,38 +1390,125 @@ impl<'a> Chats<'a> {
             self.anew = false;
             self.open_again(row)?;
         }
-        let first = self.read_in(title, number, way, "")?;
-        if first.ended != Ended::Memory {
-            return Ok(first);
-        }
+        let began = Instant::now();
+        let name = format!(
+            "chat-{number:04}-{}",
+            match way {
+                Way::Tree => "tree",
+                Way::Pictures => "picture",
+            }
+        );
+        let options = super::Options {
+            newest_day: crate::known::day_of(row, self.today),
+            ..self.reading_options()
+        };
+        let mut whole = self.read_in(title, way, &name, options.clone())?;
         let had_all = self.fresh;
-        if !self.screen.start_anew()? {
-            self.line_is_full = true;
-            return Ok(first);
+        let mut parts = 1;
+        while whole.ended == Ended::Memory && !self.control.stopping() {
+            let Some(day) = whole.read_back_to else {
+                break;
+            };
+            let mut options = self.reading_options();
+            options.from_here = true;
+            if let Some(limit) = options.limit {
+                let left = limit.saturating_sub(began.elapsed());
+                if left.is_zero() {
+                    whole.ended = Ended::Time;
+                    break;
+                }
+                options.limit = Some(left);
+            }
+            if !self.screen.start_anew()? {
+                self.line_is_full = true;
+                return Ok(whole);
+            }
+            self.fresh = true;
+            parts += 1;
+            let older = match self.read_on_from(row, title, way, &name, parts, day, options) {
+                Ok(Some(older)) => older,
+                Ok(None) => break,
+                Err(error) => {
+                    // What was read is not given up for a part that did not come about.
+                    eprintln!("a long chat was not gone on with: {error:#}");
+                    break;
+                }
+            };
+            whole = match super::join(whole, older) {
+                Ok(joined) => joined,
+                Err(newer) => {
+                    whole = *newer;
+                    eprintln!("a further part of a long chat had nothing older");
+                    break;
+                }
+            };
         }
-        self.fresh = true;
-        self.anew = true;
-        if had_all {
-            return Ok(first);
+        if whole.ended != Ended::Memory {
+            return Ok(whole);
+        }
+        self.anew = self.screen.start_anew()?;
+        self.fresh = self.anew;
+        if !self.anew {
+            self.line_is_full = true;
+            return Ok(whole);
+        }
+        if had_all || parts > 2 || self.control.stopping() {
+            return Ok(whole);
         }
         self.anew = false;
         self.open_again(row)?;
-        let second = self.read_in(title, number, way, "-again");
-        if matches!(&second, Ok(second) if second.ended == Ended::Memory) {
+        let again = self.read_in(title, way, &format!("{name}-again"), options);
+        if matches!(&again, Ok(again) if again.ended == Ended::Memory) {
             self.anew = self.screen.start_anew()?;
         }
         self.fresh = self.anew;
-        match second {
-            Ok(second) if second.lines.len() >= first.lines.len() => Ok(second),
+        match again {
+            Ok(again) if again.lines.len() >= whole.lines.len() => Ok(again),
             // What was read is not given up for a second try that went worse.
-            _ => Ok(first),
+            _ => Ok(whole),
         }
     }
 
-    fn read_in(&mut self, title: &str, number: usize, way: Way, again: &str) -> Result<Transcript> {
+    /// The part of a long chat that is older than `day`, with that day once more; `None` where
+    /// LINE could not be taken to it.
+    #[allow(clippy::too_many_arguments)]
+    fn read_on_from(
+        &mut self,
+        row: &ChatRow,
+        title: &str,
+        way: Way,
+        name: &str,
+        part: usize,
+        day: NaiveDate,
+        options: super::Options,
+    ) -> Result<Option<Transcript>> {
+        self.open_again(row)?;
+        if !self.screen.go_to_day(day)? {
+            return Ok(None);
+        }
+        // The day's first messages have to come into view: by them the parts are joined.
+        let (_, list) = self.wait_for_chat(row)?;
+        self.screen.scroll(list, -(list.height * 0.4).round())?;
+        self.settle();
+        let mut older = self.read_in(title, way, &format!("{name}-part{part}"), options)?;
+        if self.options.screens {
+            let folder = &self.options.folder;
+            let first = format!("{name}-screens");
+            crate::keep::move_together(folder, &first, part, &mut older)?;
+        }
+        Ok(Some(older))
+    }
+
+    fn read_in(
+        &mut self,
+        title: &str,
+        way: Way,
+        name: &str,
+        options: super::Options,
+    ) -> Result<Transcript> {
         match way {
-            Way::Tree => self.read_tree(&format!("chat-{number:04}-tree{again}")),
-            Way::Pictures => self.read_pictures(title, &format!("chat-{number:04}-picture{again}")),
+            Way::Tree => self.read_tree(name, options),
+            Way::Pictures => self.read_pictures(title, name, options),
         }
     }
 
@@ -1469,16 +1573,17 @@ impl<'a> Chats<'a> {
         super::Options {
             since: self.options.since,
             limit: self.options.per_chat,
+            from_here: false,
+            newest_day: None,
         }
     }
 
     /// The chat on screen by what the app tells of its screen.
-    fn read_tree(&mut self, name: &str) -> Result<Transcript> {
+    fn read_tree(&mut self, name: &str, options: super::Options) -> Result<Transcript> {
         let beside = match &mut self.beside {
             Some(make) => Some(make()?),
             None => None,
         };
-        let options = self.reading_options();
         let mut reader = Reader::new(
             &mut *self.screen,
             &self.source,
@@ -1495,7 +1600,12 @@ impl<'a> Chats<'a> {
     }
 
     /// The chat on screen from pictures of the screen alone.
-    fn read_pictures(&mut self, title: &str, name: &str) -> Result<Transcript> {
+    fn read_pictures(
+        &mut self,
+        title: &str,
+        name: &str,
+        options: super::Options,
+    ) -> Result<Transcript> {
         let beside = match &mut self.beside {
             Some(make) => Some(make()?),
             None => None,
@@ -1505,10 +1615,7 @@ impl<'a> Chats<'a> {
         let mut reader = Reader::new(
             screen.as_mut(),
             &self.source,
-            super::Options {
-                since: self.options.since,
-                limit: self.options.per_chat,
-            },
+            options,
             Arc::clone(&self.control),
         );
         if let Some(beside) = beside {
@@ -1982,6 +2089,7 @@ mod row_tests {
             Chat::Read(Transcript {
                 ended,
                 lines: vec![Line::default()],
+                read_back_to: Some(NaiveDate::default()),
                 ..Transcript::default()
             })
         };

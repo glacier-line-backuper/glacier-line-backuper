@@ -382,6 +382,76 @@ impl AndroidLine {
         self.bytes(&way.replace("{}", &format!("cat {path}")))
     }
 
+    /// Press a day in the calendar of the search in the open chat. `false` where one of the
+    /// steps to it is not there.
+    fn day_in_calendar(&mut self, day: chrono::NaiveDate) -> Result<bool> {
+        use chrono::Datelike as _;
+        let trace = std::env::var_os("GLB_READER_TRACE").is_some();
+        let missing = |what: &str| {
+            if trace {
+                eprintln!("android: going to a day: {what} is not there");
+            }
+            Ok(false)
+        };
+        let today = self.today();
+        let month = |day: chrono::NaiveDate| day.year() * 12 + day.month0() as i32;
+        let mut root = self.read()?;
+        if part(&root, "chat_ui_searchinchat_show_calendar_button").is_none() {
+            let search = root.walk().into_iter().find(|node| {
+                node.id() == "left_header_button"
+                    && node
+                        .walk()
+                        .iter()
+                        .any(|inner| SEARCH_LABELS.iter().any(|word| inner.label.contains(word)))
+            });
+            let Some(search) = search.map(|node| node.handle) else {
+                return missing("the search");
+            };
+            self.press(search)?;
+            std::thread::sleep(CALENDAR_RESTS);
+            root = self.read()?;
+        }
+        let Some(calendar) = part(&root, "chat_ui_searchinchat_show_calendar_button") else {
+            return missing("the calendar");
+        };
+        let calendar = calendar.handle;
+        self.press(calendar)?;
+        std::thread::sleep(CALENDAR_RESTS);
+        // Ten years back at most.
+        for _ in 0..120 {
+            let root = self.read()?;
+            let Some(week) = part(&root, "searchinchat_calendar_header").map(|node| node.frame)
+            else {
+                return missing("the month");
+            };
+            let days = calendar_days(&root, today);
+            // Days of the months around it may be shown as well: the middle one is of the month.
+            let Some(shown) = days.get(days.len() / 2).map(|(day, _)| month(*day)) else {
+                return missing("a day in the calendar");
+            };
+            if shown == month(day) {
+                let Some((_, handle)) = days.iter().find(|(there, _)| *there == day) else {
+                    return missing("the day");
+                };
+                self.press(*handle)?;
+                // Loading what is around the day takes LINE longer than drawing it.
+                std::thread::sleep(3 * CALENDAR_RESTS);
+                return Ok(true);
+            }
+            let (near, far) = (week.x + week.width * 0.25, week.x + week.width * 0.83);
+            let (from, to) = if shown > month(day) {
+                (near, far)
+            } else {
+                (far, near)
+            };
+            let y = week.bottom() + week.height * 2.0;
+            self.latest = None;
+            self.shell(&format!("input swipe {from:.0} {y:.0} {to:.0} {y:.0} 200"))?;
+            std::thread::sleep(CALENDAR_RESTS);
+        }
+        missing("the month")
+    }
+
     /// Press the Back key.
     pub fn back(&self) -> Result<()> {
         self.shell("input keyevent 4").map(drop)
@@ -590,6 +660,34 @@ pub fn parse_dump(xml: &str, frames: &mut Vec<Frame>) -> Node {
     root
 }
 
+/// The element the app calls `id`, where it is on the screen.
+fn part<'a>(root: &'a Node, id: &str) -> Option<&'a Node> {
+    root.walk()
+        .into_iter()
+        .find(|node| node.id() == id && node.frame.height > 0.0)
+}
+
+/// How long LINE takes to draw the next month, or to close the search.
+const CALENDAR_RESTS: std::time::Duration = std::time::Duration::from_millis(1200);
+
+/// The days the calendar of the search shows, each with what to press for it.
+fn calendar_days(root: &Node, today: chrono::NaiveDate) -> Vec<(chrono::NaiveDate, usize)> {
+    root.walk()
+        .into_iter()
+        .filter(|node| !node.label.is_empty())
+        .filter_map(
+            |node| match crate::line::parse::parse_day(&node.label, today) {
+                Some(crate::line::parse::Item::Date(day)) => Some((day, node.handle)),
+                _ => None,
+            },
+        )
+        .collect()
+}
+
+/// "Search" in a chat, in the languages of LINE's interface. The button beside it may be the
+/// one for calls: only what is called this is pressed.
+const SEARCH_LABELS: [&str; 6] = ["搜尋", "搜索", "Search", "検索", "ค้นหา", "검색"];
+
 pub(crate) const LINE_PACKAGE: &str = "jp.naver.line.android";
 
 /// Where LINE writes the text file of a chat before it offers to share it.
@@ -661,6 +759,12 @@ fn kilobytes(told: &str) -> Option<u64> {
 
 impl crate::line::Beside for AndroidLine {
     fn memory(&mut self) -> Option<crate::line::Memory> {
+        if self.heap_limit.is_none() {
+            // To try on a short chat what is done with a long one.
+            self.heap_limit = std::env::var("GLB_READER_HEAP_LIMIT_MB")
+                .ok()
+                .and_then(|limit| Some(limit.parse::<u64>().ok()? * 1024));
+        }
         if self.heap_limit.is_none() {
             // An app that asked for a large heap may use all of `heapsize`, others less.
             let large = self
@@ -754,11 +858,12 @@ impl Screen for AndroidLine {
     }
 
     fn shown(&mut self, list: Frame) -> Result<Option<crate::keep::Shown>> {
-        let png = self.screenshot()?;
+        // (As bare dots or packed, whichever this device is quicker with.)
+        let dots = crate::keep::Dots::Plain(AndroidLine::picture(self)?);
         // Something else may have come in front since the rows were read.
         Ok(self
             .shows_chat()
-            .then(|| crate::keep::Shown::of(crate::keep::Dots::Png(png), list, 0.0, 0.0, 1.0)))
+            .then(|| crate::keep::Shown::of(dots, list, 0.0, 0.0, 1.0)))
     }
 
     fn covered(&self) -> &[Frame] {
@@ -964,6 +1069,18 @@ impl Screen for AndroidLine {
         std::thread::sleep(std::time::Duration::from_secs(1));
         Screen::begin(self)?;
         Ok(true)
+    }
+
+    /// Search in the chat, its calendar, back by months, the day, and the search closed again:
+    /// taps alone, nothing is typed.
+    fn go_to_day(&mut self, day: chrono::NaiveDate) -> Result<bool> {
+        let there = self.day_in_calendar(day)?;
+        let root = self.read()?;
+        if let Some(close) = part(&root, "searchbar_back_button_bg") {
+            self.press(close.handle)?;
+            std::thread::sleep(CALENDAR_RESTS);
+        }
+        Ok(there)
     }
 
     fn back(&mut self) -> Result<bool> {

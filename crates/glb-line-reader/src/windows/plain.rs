@@ -333,7 +333,7 @@ impl WinLine {
                 format!(
                     "the background of a group or an OpenChat is set from the chat's \
                      settings, and that window tells nothing of what is in it (no `{}`): \
-                     it can be gone through by pictures (`--source picture`, with `--ocr`). \
+                     it can be gone through by pictures (`--method picture`, with `--ocr`). \
                      {NOTHING_CHANGED}",
                     plain::BACKGROUND[0]
                 )

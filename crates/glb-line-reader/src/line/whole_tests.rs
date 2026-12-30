@@ -54,6 +54,10 @@ struct App {
     restarts: Option<usize>,
     /// The list of chats does not open this one.
     broken: Option<usize>,
+    /// Its search goes to a day.
+    has_calendar: bool,
+    /// How many rows are there when a chat is opened.
+    fetched_at_first: usize,
 }
 
 const CHATS: Frame = Frame {
@@ -142,6 +146,8 @@ impl App {
             each_look: 0,
             restarts: None,
             broken: None,
+            has_calendar: false,
+            fetched_at_first: 40,
         }
     }
 
@@ -248,7 +254,7 @@ impl Screen for App {
             self.open = Some(handle - 1);
             self.opened.push(handle - 1);
             self.back = 0.0;
-            self.fetched = self.chats[handle - 1].rows.len().min(40);
+            self.fetched = self.chats[handle - 1].rows.len().min(self.fetched_at_first);
         } else if handle > 0 {
             anyhow::bail!("this chat does not open");
         }
@@ -280,6 +286,21 @@ impl Screen for App {
         self.restarts = Some(times + 1);
         self.memory.set(0);
         self.open = None;
+        Ok(true)
+    }
+
+    fn go_to_day(&mut self, day: NaiveDate) -> Result<bool> {
+        let open = self.open.expect("an open chat");
+        let divider = day.format("%Y年%-m月%-d日").to_string();
+        let rows = &self.chats[open].rows;
+        let at = rows.iter().position(|row| row.0 == divider);
+        let Some(at) = at.filter(|_| self.has_calendar) else {
+            return Ok(false);
+        };
+        // The divider stands a little under the upper edge, with some of what is older there.
+        self.fetched = (rows.len() - at + 10).min(rows.len());
+        let newer: f64 = rows[at..].iter().map(|row| row.1).sum();
+        self.back = (newer - LIST.height + 60.0).max(0.0);
         Ok(true)
     }
 
@@ -423,7 +444,7 @@ impl Beside for Meter {
     fn memory(&mut self) -> Option<super::Memory> {
         Some(super::Memory {
             used: self.0.get(),
-            limit: 100,
+            limit: 100_000,
         })
     }
 
@@ -490,7 +511,7 @@ fn where_the_chats_before_filled_lines_memory_it_is_started_again() {
         app.memory.get()
     };
     // One chat fits, two do not.
-    let (app, chats) = read_with_memory(Some(0), 150 / looks.max(1) + 1);
+    let (app, chats) = read_with_memory(Some(0), 150_000 / looks.max(1));
     assert!(app.restarts.unwrap() > 0);
     assert_eq!(chats.len(), 3);
     for chat in &chats {
@@ -498,10 +519,162 @@ fn where_the_chats_before_filled_lines_memory_it_is_started_again() {
     }
 }
 
+/// Read one long chat of which LINE's memory holds only a part.
+fn read_in_parts(has_calendar: bool, manners: Manners, seed: u64) -> (App, Transcript) {
+    let chats = vec![made_up_chat("長", 900, &mut Dice(seed))];
+    let mut app = App::new(chats, manners, seed);
+    app.each_look = 400;
+    app.restarts = Some(0);
+    app.has_calendar = has_calendar;
+    let used = Rc::clone(&app.memory);
+    let mut read = Vec::new();
+    Chats::new(&mut app, "line-test", by_the_tree(), Arc::default())
+        .beside(Box::new(move || {
+            Ok(Box::new(Meter(Rc::clone(&used))) as Box<dyn Beside>)
+        }))
+        .read_all(|chat| {
+            read.push(chat);
+            Ok(())
+        })
+        .unwrap();
+    let Some(Chat::Read(transcript)) = read.pop() else {
+        panic!("one chat is read");
+    };
+    (app, transcript)
+}
+
+#[test]
+fn a_chat_longer_than_lines_memory_is_read_in_parts_that_meet() {
+    let mut most = 0;
+    for seed in 1..8 {
+        let (app, read) = read_in_parts(true, Manners::default(), seed);
+        assert!(app.restarts.unwrap() > 0, "{seed}");
+        most = most.max(app.restarts.unwrap());
+        assert!(read.reached_start, "{seed}: {:?}", read.ended);
+        assert_eq!(read.gaps, 0, "{seed}");
+        let said: Vec<_> = app.chats[0].said.iter().map(|said| &said.3).collect();
+        let had: Vec<_> = read.lines.iter().map(|line| &line.text).collect();
+        assert_eq!(had, said, "{seed}");
+    }
+    assert!(most > 1, "some are read in more than two parts");
+    // Where LINE cannot be taken to a day, what fits is kept, and that it is not all is said.
+    let (_, read) = read_in_parts(false, Manners::default(), 3);
+    assert!(read.ended == Ended::Memory && !read.reached_start && !read.lines.is_empty());
+}
+
+#[test]
+fn a_day_longer_than_the_time_allowed_is_kept_and_tried_again() {
+    let folder = tempfile::tempdir().unwrap();
+    let options = |time| ChatsOptions {
+        known: Some(folder.path().join("known.json")),
+        per_chat: time,
+        ..by_the_tree()
+    };
+    for tells_all in [false, true] {
+        let manners = Manners {
+            tells_all,
+            ..Manners::default()
+        };
+        // One day of many messages: the first look shows a few of them.
+        let mut chat = made_up_chat("一", 300, &mut Dice(5));
+        let is_divider = |row: &(String, f64)| row.0.starts_with("2026年");
+        let longest = chat.rows.chunk_by(|_, next| !is_divider(next));
+        chat.rows = longest.max_by_key(|day| day.len()).unwrap().to_vec();
+        let mut app = App::new(vec![chat], manners, 9);
+        app.fetched_at_first = 15;
+        let rows = app.chats[0].rows.len();
+        assert!(rows > 30, "{rows}");
+        // In the list its latest message is of today.
+        let today = Screen::today(&app);
+        let (read, outcome) = run(&mut app, options(Some(Duration::ZERO)));
+        outcome.unwrap();
+        let Chat::Read(part) = &read[0] else {
+            panic!("{:?}", read[0]);
+        };
+        assert!(!part.lines.is_empty() && part.lines.iter().all(|line| line.date == today));
+        assert!(part.ended == Ended::Time && part.read_back_to.is_none());
+        // It is not taken for read; once it was read whole, it is.
+        let (read, _) = run(&mut app, options(None));
+        assert!(
+            matches!(&read[0], Chat::Read(t) if t.reached_start),
+            "{tells_all}"
+        );
+        assert!(run(&mut app, options(None)).0.is_empty());
+        std::fs::remove_file(folder.path().join("known.json")).unwrap();
+    }
+}
+
+#[test]
+fn parts_that_do_not_meet_are_kept_with_a_gap_between_them() {
+    let line = |day: u32, time: &str, text: &str| Line {
+        date: NaiveDate::from_ymd_opt(2026, 3, day).unwrap(),
+        time: Some(time.to_string()),
+        sender: Some("Alice".to_string()),
+        text: text.to_string(),
+        ..Line::default()
+    };
+    let read = |lines: Vec<Line>| Transcript {
+        title: "一".to_string(),
+        gaps: 1,
+        lines,
+        ..Transcript::default()
+    };
+    let newer = || {
+        read(vec![
+            line(5, "09:00", "a"),
+            line(5, "09:01", "b"),
+            line(6, "09:00", "c"),
+        ])
+    };
+    let older = read(vec![
+        line(4, "10:00", "z"),
+        line(5, "09:00", "a"),
+        line(5, "09:01", "b"),
+    ]);
+    let whole = super::join(newer(), older).unwrap();
+    let said: Vec<_> = whole.lines.iter().map(|line| line.text.as_str()).collect();
+    assert_eq!(
+        (said.as_slice(), whole.gaps),
+        (&["z", "a", "b", "c"][..], 2)
+    );
+    // A sender told differently, or a message that came late to its place, is no reason.
+    let mut other = line(5, "09:00", "a");
+    other.sender = Some(String::new());
+    let late = vec![
+        line(4, "10:00", "z"),
+        line(5, "08:59", "y"),
+        other,
+        line(5, "09:01", "b"),
+    ];
+    let whole = super::join(newer(), read(late)).unwrap();
+    assert_eq!((whole.lines.len(), whole.gaps), (4, 2));
+    // What does not meet is kept, and that something may be missing there is said.
+    for apart in [
+        // It ends before the day the newer part begins with.
+        vec![line(4, "10:00", "z")],
+        // That day begins with something else there.
+        vec![
+            line(4, "10:00", "z"),
+            line(5, "09:00", "x"),
+            line(5, "09:01", "y"),
+        ],
+    ] {
+        let whole = super::join(newer(), read(apart)).unwrap();
+        assert_eq!((whole.lines.len(), whole.gaps), (4, 3));
+        let told: Vec<_> = whole.lines.iter().map(|line| line.gap_before).collect();
+        assert_eq!(told, [false, true, false, false]);
+    }
+    // Nothing older in it.
+    for nothing in [vec![line(5, "09:00", "a"), line(5, "09:01", "b")], vec![]] {
+        let left = super::join(newer(), read(nothing)).unwrap_err();
+        assert_eq!((left.lines.len(), left.gaps), (3, 1));
+    }
+}
+
 #[test]
 fn a_line_that_is_full_and_not_started_again_ends_the_run_with_what_was_read() {
     let mut app = App::new(three_chats(), Manners::default(), 9);
-    app.memory.set(90);
+    app.memory.set(90_000);
     let used = Rc::clone(&app.memory);
     let mut chats = Vec::new();
     let mut reader = Chats::new(&mut app, "line-test", by_the_tree(), Arc::default()).beside(

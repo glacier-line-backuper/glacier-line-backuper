@@ -452,6 +452,9 @@ struct Strip {
     /// Whether the list is known to stand at its newest end (it would not go further that
     /// way): a look there that shares nothing with what is known is newer than all of it.
     newest: bool,
+    /// Whether the first look was somewhere in the chat, not at its newest message: a row its
+    /// lower edge cut is in the part that was read before.
+    from_here: bool,
     /// The screens that are kept, by the places of the rows.
     shots: Shots,
 }
@@ -1290,7 +1293,9 @@ impl Strip {
                 }
             }
         }
-        loose.extend(upper.is_some().then_some(entries.len()));
+        // (Where reading began in the middle of the chat, the row at the lower edge was cut
+        // there, and is in the part that was read before.)
+        loose.extend((upper.is_some() && !self.from_here).then_some(entries.len()));
         // A part put a little off its place may be of a row that was seen whole as well:
         // that message is there already, right next to it. It has to be that very message:
         // people say the same thing twice, and photos all read alike.
@@ -1370,6 +1375,9 @@ pub struct Line {
     /// absent, and it is no notice.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sender_unknown: bool,
+    /// Messages may be missing between this line and the one before it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gap_before: bool,
     /// What the message is, where that is not a text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<&'static str>,
@@ -1417,8 +1425,9 @@ pub struct Transcript {
     pub reached_start: bool,
     /// What ended the reading.
     pub ended: Ended,
-    /// The oldest day that was read, where the beginning was not reached. (Messages of a day
-    /// whose divider was not come to have no date and are left out.)
+    /// The oldest day that was read as a whole, where the beginning was not reached. (Messages
+    /// of a day whose divider was not come to have no date and are left out. Only where that is
+    /// the day of the newest message are they kept; there is no such day then.)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_back_to: Option<NaiveDate>,
     /// How often the list jumped while it was read, or two looks at the same stretch did
@@ -1444,7 +1453,7 @@ pub enum Ended {
     Beginning,
     /// The day that was asked for (`--since`).
     Since,
-    /// The time allowed (`--minutes`).
+    /// The time allowed (`--chat-seconds`).
     Time,
     /// The user.
     Stopped,
@@ -1523,7 +1532,7 @@ pub trait Beside {
 }
 
 /// How often LINE's memory is asked for: it grows by some tens of MB a minute.
-const MEMORY_EVERY: Duration = Duration::from_secs(45);
+const MEMORY_EVERY: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 45 });
 
 /// Whether reading goes on though the time allowed for it is over: where no day was seen
 /// yet, for as long again at most.
@@ -1761,6 +1770,12 @@ pub struct Options {
     pub since: Option<NaiveDate>,
     /// Stop after this long, keeping what was read.
     pub limit: Option<Duration>,
+    /// Begin where the list stands, not at the newest message: a part of a long chat whose
+    /// newer part was read before.
+    pub from_here: bool,
+    /// The day of the newest message, where something else tells it (the list of chats): a day
+    /// with very many messages may not be read back to its divider in the time allowed.
+    pub newest_day: Option<NaiveDate>,
 }
 
 /// How far a run is, told while it goes.
@@ -2121,7 +2136,9 @@ impl<'a> Reader<'a> {
 
         // To the newest message first: the chat may stand further up. LINE for Android
         // shows a button that goes there at once.
-        if let Ok(root) = self.screen.read()
+        let from_here = self.options.from_here;
+        if !from_here
+            && let Ok(root) = self.screen.read()
             && let Some(button) = root
                 .walk()
                 .into_iter()
@@ -2131,7 +2148,7 @@ impl<'a> Reader<'a> {
             self.settle();
         }
         let mut before = Vec::new();
-        for _ in 0..200 {
+        for _ in 0..if from_here { 0 } else { 200 } {
             let now = seen(&self.screen.rows_in_view(list)?, view, both);
             if now == before || self.control.stopping() {
                 break;
@@ -2262,9 +2279,18 @@ impl<'a> Reader<'a> {
                 }
                 sleep(if still > 0 { SETTLE * 2 } else { SETTLE });
             }
-            let entries = all.into_iter().map(|row| row.entry).collect();
+            let mut entries: Vec<Entry> = all.into_iter().map(|row| row.entry).collect();
+            let within = self.within_one_day(&entries, ended, gaps);
+            if let Some(day) = within {
+                entries.insert(0, Entry::Item(Item::Date(day)));
+            }
             let (lines, from) = to_lines_from(entries, self.options.since, self.today, &title);
-            let rooms = from.iter().map(|at| (*at as f64, *at as f64 + 1.0));
+            // (The day that was put before them is no row of the list.)
+            let put = usize::from(within.is_some());
+            let rooms = from
+                .iter()
+                .map(|at| at.saturating_sub(put) as f64)
+                .map(|at| (at, at + 1.0));
             self.placed = Some((shots, rooms.collect()));
             return Ok(Transcript {
                 format: FORMAT,
@@ -2274,7 +2300,7 @@ impl<'a> Reader<'a> {
                 own_name: None,
                 reached_start: ended == Ended::Beginning,
                 ended,
-                read_back_to: back_to(ended, &lines),
+                read_back_to: back_to(ended, &lines).filter(|_| within.is_none()),
                 gaps,
                 kind: None,
                 screens: None,
@@ -2285,7 +2311,10 @@ impl<'a> Reader<'a> {
         // Then back in time, a part of a screen at a time, until the app has nothing older.
         let full_step = (list.height * 0.5).round();
         let mut step = full_step;
-        let mut strip = Strip::default();
+        let mut strip = Strip {
+            from_here,
+            ..Strip::default()
+        };
         let mut asked = 0.0;
         // How far the device says the list has moved since the last look that was taken in.
         let mut told = Some(0.0);
@@ -2300,10 +2329,11 @@ impl<'a> Reader<'a> {
         let mut blank = 0;
         // How many looks could not be joined since the last one that brought new rows.
         let mut astray = 0;
-        // The list stands at its end now, so the row at its lower edge is whole.
+        // The list stands at its end now, so the row at its lower edge is whole. (Not where
+        // reading begins in the middle of the chat.)
         let mut edges = Edges {
             top: false,
-            bottom: true,
+            bottom: !from_here,
         };
         loop {
             let rows = match self.rows(list) {
@@ -2467,8 +2497,8 @@ impl<'a> Reader<'a> {
                     anyhow::bail!(
                         "The chat could not be followed while it moved: what the pictures \
                          showed did not fit together ({} rows were read). Its looks are not \
-                         understood well enough by `--source picture` yet. Read it with \
-                         `--source tree`",
+                         understood well enough by `--method picture` yet. Read it with \
+                         `--method screen`",
                         strip.rows.len()
                     );
                 }
@@ -2573,6 +2603,11 @@ impl<'a> Reader<'a> {
                 rooms.insert(at, rooms[at]);
             }
         }
+        let within = self.within_one_day(&entries, ended, gaps);
+        if let Some(day) = within {
+            entries.insert(0, Entry::Item(Item::Date(day)));
+            rooms.insert(0, (rooms[0].0, rooms[0].0));
+        }
         let (lines, from) = to_lines_from(entries, self.options.since, self.today, &title);
         self.placed = Some((shots, from.iter().map(|at| rooms[*at]).collect()));
         // A message is written under its day, and the day is told by the divider over it.
@@ -2582,8 +2617,8 @@ impl<'a> Reader<'a> {
             anyhow::bail!(
                 "{read} rows were read from the pictures of this chat, but no day among them \
                  (the dividers between the days were not made out, or reading stopped before \
-                 the first one), so nothing can be written. Give it more time (`--minutes`), or read \
-                 it with `--source tree`"
+                 the first one), so nothing can be written. Give it more time (`--chat-seconds`), or read \
+                 it with `--method screen`"
             );
         }
         Ok(Transcript {
@@ -2594,7 +2629,7 @@ impl<'a> Reader<'a> {
             own_name: None,
             reached_start: ended == Ended::Beginning,
             ended,
-            read_back_to: back_to(ended, &lines),
+            read_back_to: back_to(ended, &lines).filter(|_| within.is_none()),
             gaps,
             kind: None,
             screens: None,
@@ -2603,6 +2638,30 @@ impl<'a> Reader<'a> {
     }
 
     /// Which of the two it was that asked for the end.
+    /// The day all of `entries` are of, where reading ended before it came to any divider:
+    /// that of the newest message, as long as nothing was lost on the way and the times do not
+    /// run back. The day is not whole then.
+    fn within_one_day(&self, entries: &[Entry], ended: Ended, gaps: usize) -> Option<NaiveDate> {
+        self.options.newest_day?;
+        // A computer's rows are sentences still, the dividers as well.
+        let entries: Vec<Entry> = entries
+            .iter()
+            .map(|entry| match entry {
+                Entry::Sentence(row) => Entry::Item(parse::parse_row(row, &[])),
+                other => other.clone(),
+            })
+            .collect();
+        self.options.newest_day.filter(|_| {
+            ended != Ended::Beginning
+                && gaps == 0
+                && !self.options.from_here
+                && !self.screen.reads_pictures()
+                && undated(&entries) > 0
+                && !entries.iter().any(is_day)
+                && missed_days(&entries).is_empty()
+        })
+    }
+
     fn asked_to_end(&self) -> Ended {
         if self.control.stopping() {
             Ended::Stopped
@@ -2664,6 +2723,71 @@ pub(crate) fn kind_of(sender: Option<&str>, text: &str) -> Option<&'static str> 
 pub const CUT: &str = "[LINE 只顯示了開頭，後面還有]";
 
 /// The day a reading came back to, where it did not come to the beginning.
+/// Two readings of one chat as one: `newer` as far as it goes back, before it what `older` has.
+/// They are put together at the oldest day `newer` has, which it has as a whole. Where `older`
+/// was not read from that day on, or the day does not begin with the same messages in it,
+/// something may be missing between them: that is told as a gap, in its place. Where `older`
+/// has nothing older, `newer` is given back as it was.
+pub(crate) fn join(newer: Transcript, older: Transcript) -> Result<Transcript, Box<Transcript>> {
+    let (Some(seam), Some(last)) = (
+        newer.lines.first().map(|line| line.date),
+        older.lines.last().map(|line| line.date),
+    ) else {
+        return Err(Box::new(newer));
+    };
+    let first = older.lines.partition_point(|line| line.date < seam);
+    if first == 0 || newer.title != older.title {
+        return Err(Box::new(newer));
+    }
+    // Not each of the messages has to be the same: one may have come or been unsent meanwhile,
+    // and who wrote a message is not told alike in every look.
+    let begins = |lines: &[Line]| -> Vec<(Option<String>, String)> {
+        let of_the_day = || lines.iter().take_while(|line| line.date == seam);
+        let said = |line: &Line| (line.time.clone(), line.text.clone());
+        let timed = of_the_day().filter(|line| line.time.is_some());
+        let timed: Vec<_> = timed.take(8).map(said).collect();
+        if timed.is_empty() {
+            of_the_day().take(8).map(said).collect()
+        } else {
+            timed
+        }
+    };
+    let (ours, theirs) = (begins(&newer.lines), begins(&older.lines[first..]));
+    let mut alike = 0;
+    let mut from = 0;
+    for one in &theirs {
+        if let Some(at) = ours[from..].iter().position(|other| other == one) {
+            from += at + 1;
+            alike += 1;
+        }
+    }
+    let meet = alike >= theirs.len().min(ours.len()).clamp(1, 3);
+    if !meet {
+        eprintln!(
+            "two parts of a long chat do not meet, and a gap is told there: the older ends {} \
+             days before the day they were to meet on, which begins with {} and {} messages, \
+             {alike} of them alike",
+            (seam - last).num_days().max(0),
+            ours.len(),
+            theirs.len(),
+        );
+    }
+    let mut lines = older.lines;
+    lines.truncate(first);
+    let seam_at = lines.len();
+    lines.extend(newer.lines);
+    lines[seam_at].gap_before |= !meet;
+    Ok(Transcript {
+        reached_start: older.reached_start,
+        ended: older.ended,
+        read_back_to: older.read_back_to,
+        // Which of its gaps are in what is left out of `older` is not known: all are told.
+        gaps: newer.gaps + older.gaps + usize::from(!meet),
+        lines,
+        ..newer
+    })
+}
+
 fn back_to(ended: Ended, lines: &[Line]) -> Option<NaiveDate> {
     (ended != Ended::Beginning)
         .then(|| lines.first().map(|line| line.date))
@@ -4270,11 +4394,13 @@ mod tests {
         let since = Options {
             since: Some(day),
             limit: None,
+            ..Options::default()
         };
         let none = Options::default;
         let short = Options {
             since: None,
             limit: Some(Duration::ZERO),
+            ..Options::default()
         };
         for (ended, (transcript, trouble, elsewhere)) in [
             (Ended::Beginning, read_fake(0, 0, vec![10], none(), false)),

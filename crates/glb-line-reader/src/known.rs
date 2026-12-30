@@ -87,6 +87,11 @@ pub fn mark_of(row: &ChatRow, today: NaiveDate) -> Option<(String, Mark)> {
     ))
 }
 
+/// The day of the latest message, as the row tells it: by its time where it is of today.
+pub fn day_of(row: &ChatRow, today: NaiveDate) -> Option<NaiveDate> {
+    mark_of(row, today)?.1.day
+}
+
 impl Mark {
     /// Whether a row that says `now` shows the same latest message as when this was noted.
     fn same_as(&self, now: &Mark, today: NaiveDate) -> bool {
