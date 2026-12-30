@@ -79,7 +79,10 @@ pub(crate) fn take_from_purged(
     let mut purged = read_purged(chat_dir, cipher)?;
     let messages: Vec<&MessageRecord> = messages.iter().collect();
     let others = names_of_others(messages.iter().copied(), &[], &People::default());
-    if purged.take(&messages, &others).contains(&true) {
+    if purged
+        .take(&messages, &others, &People::default())
+        .contains(&true)
+    {
         write_purged(chat_dir, cipher, &purged)?;
     }
     Ok(())
@@ -158,7 +161,7 @@ pub(crate) fn drop_purged(
         .map(|(_, msg)| msg)
         .chain(&outcome.to_append)
         .collect();
-    let gone = purged.take(&new, &others);
+    let gone = purged.take(&new, &others, &outcome.people);
     let (backfill_gone, append_gone) = gone.split_at(outcome.to_backfill.len());
     retain_others(&mut outcome.to_backfill, backfill_gone);
     retain_others(&mut outcome.backfilled_from, backfill_gone);

@@ -693,16 +693,54 @@ fn a_removed_message_that_a_source_gives_to_somebody_else_stays_away() {
         mk_txt_msg(2, at, "Amy", words),
         mk_txt_msg(3, at, "Ben", words),
     );
-    assert_eq!(removed().take(&[&ben], &others), [true]);
+    assert_eq!(removed().take(&[&ben], &others, &People::default()), [true]);
     // Who really said the same is known by the other one being there as well.
-    assert_eq!(removed().take(&[&ben, &amy], &others), [false, true]);
+    assert_eq!(
+        removed().take(&[&ben, &amy], &others, &People::default()),
+        [false, true]
+    );
     // Short words are said by many in one minute, and another minute is another message.
     let mut short = Purged::default();
     short.add(&mk_txt_msg(1, at, "Amy", "早安"));
     assert_eq!(
-        short.take(&[&mk_txt_msg(2, at, "Ben", "早安")], &others),
+        short.take(
+            &[&mk_txt_msg(2, at, "Ben", "早安")],
+            &others,
+            &People::default()
+        ),
         [false]
     );
     let later = mk_txt_msg(4, "2026-12-20T09:01:00+08:00", "Ben", words);
-    assert_eq!(removed().take(&[&later], &others), [false]);
+    assert_eq!(
+        removed().take(&[&later], &others, &People::default()),
+        [false]
+    );
+}
+
+#[test]
+fn a_removed_message_stays_away_from_a_source_with_another_name_of_the_person() {
+    let talk = |me: &str| -> Vec<MessageRecord> {
+        (0..20)
+            .map(|i| {
+                let who = if i % 2 == 0 { me } else { "Ben" };
+                let mut m = mk_txt_msg(i + 1, "2026-12-20T09:00:00+08:00", who, &format!("好{i}"));
+                m.timestamp += chrono::Duration::minutes(i as i64);
+                m
+            })
+            .collect()
+    };
+    let mut stored = talk("Amy");
+    let mut purged = Purged::default();
+    for at in [12, 4] {
+        purged.add(&stored.remove(at));
+    }
+    let out = merge_history_slice(&stored, talk("Amy Lin"));
+    let new: Vec<&MessageRecord> = out
+        .to_backfill
+        .iter()
+        .map(|(_, m)| m)
+        .chain(&out.to_append)
+        .collect();
+    let gone = purged.take(&new, &HashSet::from(["Amy", "Ben"]), &out.people);
+    assert_eq!(gone, vec![true; 2]);
 }

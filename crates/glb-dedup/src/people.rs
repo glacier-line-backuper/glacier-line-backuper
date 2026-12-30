@@ -48,6 +48,15 @@ impl People {
         Self { same }
     }
 
+    /// The other names of the person with this name.
+    pub(crate) fn other_names<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.same.iter().filter_map(move |(x, y)| match name {
+            name if name == x => Some(y.as_str()),
+            name if name == y => Some(x.as_str()),
+            _ => None,
+        })
+    }
+
     pub fn is_same(&self, a: &Sender, b: &Sender) -> bool {
         let (a, b) = (a.display_name.trim(), b.display_name.trim());
         a == b

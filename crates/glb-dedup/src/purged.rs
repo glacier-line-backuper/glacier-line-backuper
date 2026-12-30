@@ -6,7 +6,7 @@
 //! the marks of all its readings: `<fingerprint>:<flags>,<mark>,<mark>...`. Version 0.2.0
 //! goes by the first and leaves the second alone.
 
-use crate::message_fingerprint_hex;
+use crate::{People, message_fingerprint_hex};
 use glb_model::{
     MessageRecord, Reading, Said, UNKNOWN_SENDER_ID, Untold, comparable_content,
     is_own_placeholder, with_one_sign_each,
@@ -153,7 +153,13 @@ impl Entry {
 
     /// Whether this is the message in other words, as far as sources are known to differ.
     /// `others` are the names of the people in the chat beside the user, `name` who wrote it.
-    fn is_likely(&self, seen: &[Seen], name: &str, others: &HashSet<&str>) -> bool {
+    fn is_likely(
+        &self,
+        seen: &[Seen],
+        name: &str,
+        others: &HashSet<&str>,
+        people: &People,
+    ) -> bool {
         let has = |marks: &[String; 2], either: bool| {
             self.marks.contains(&marks[0]) || (either && self.marks.contains(&marks[1]))
         };
@@ -168,7 +174,13 @@ impl Entry {
                 || flag('s')
                 || (flag('o') && !others.contains(name))
                 || (s.own && !is_of_another());
+            let by_another_name = || {
+                people
+                    .other_names(name)
+                    .any(|name| self.marks.contains(&mark('c', s.minute, name, &s.content)))
+            };
             has(&s.exact, either)
+                || by_another_name()
                 || ((s.untold_time || flag('t'))
                     && s.days.iter().any(|day| self.marks.contains(day)))
                 || ((s.nameless_picture || flag('n')) && has(&s.unnamed, either))
@@ -258,7 +270,13 @@ impl Purged {
 
     /// Take out the entries of these messages, each once, and tell which of the messages had
     /// one. `others` are the names of the people in the chat beside the user.
-    pub fn take(&mut self, messages: &[&MessageRecord], others: &HashSet<&str>) -> Vec<bool> {
+    /// `people` tells which names of the source and of the chat are one person.
+    pub fn take(
+        &mut self,
+        messages: &[&MessageRecord],
+        others: &HashSet<&str>,
+        people: &People,
+    ) -> Vec<bool> {
         if self.entries.is_empty() {
             return vec![false; messages.len()];
         }
@@ -303,7 +321,7 @@ impl Purged {
                 let entry = candidates.into_iter().find(|&at| {
                     left[at].as_ref().is_some_and(|entry| match pass {
                         0 => entry.is_exactly(fingerprint, seen),
-                        1 => entry.is_likely(seen, name, others),
+                        1 => entry.is_likely(seen, name, others, people),
                         _ => entry.is_of_somebody_else(seen),
                     })
                 });
