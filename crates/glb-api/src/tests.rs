@@ -1210,6 +1210,13 @@ exit 1
     // Other chats are wanted: of them nothing was read yet.
     let mut config = serde_json::to_value(app.collector.status().config).unwrap();
     config["excluded_chat_titles"] = json!(["T9"]);
-    app.post("/api/collector/config", config).await;
+    app.post("/api/collector/config", config.clone()).await;
     assert_eq!(days_of_the_next().await, None);
+    // Chats asked for by name are searched for: the list is not gone through, nor need it be.
+    config["select_all_chats"] = json!(false);
+    config["selected_chat_titles"] = json!(["T1"]);
+    app.post("/api/collector/config", config).await;
+    finish(r#"{"event":"finished","chats":1,"whole_list":false,"not_reached":0}"#);
+    assert_eq!(days_of_the_next().await, None);
+    assert_eq!(days_of_the_next().await.as_deref(), Some("1"));
 }

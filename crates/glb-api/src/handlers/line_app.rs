@@ -569,7 +569,8 @@ async fn run_device(
                             event.line_is_full || event.ended.as_deref() == Some("full");
                         run.stopped |= event.ended.as_deref() == Some("stopped");
                         run.chats_not_reached += event.not_reached + event.not_told_apart;
-                        run.list_cut_short |= event.whole_list == Some(false);
+                        run.list_cut_short |=
+                            config.select_all_chats && event.whole_list == Some(false);
                         // Those that were told of one by one are among them.
                         run.chats_not_read = run.chats_not_read.max(failed_then + event.failed);
                     }
