@@ -21,11 +21,14 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
-    IUIAutomationInvokePattern, IUIAutomationValuePattern, TreeScope_Children,
-    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_EditControlTypeId, UIA_InvokePatternId,
-    UIA_ListControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_ValuePatternId,
-    UIA_WindowControlTypeId,
+    AutomationElementMode_Full, CUIAutomation, IUIAutomation, IUIAutomation2,
+    IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
+    IUIAutomationElementArray, IUIAutomationInvokePattern, IUIAutomationValuePattern, TreeScope,
+    TreeScope_Children, TreeScope_Element, TreeScope_Subtree, UIA_BoundingRectanglePropertyId,
+    UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_CheckBoxControlTypeId,
+    UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_InvokePatternId,
+    UIA_ListControlTypeId, UIA_NamePropertyId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
+    UIA_ValuePatternId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, FindWindowExW, GetClassNameW, GetDlgCtrlID, GetForegroundWindow,
@@ -34,10 +37,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, WM_CLOSE, WM_COMMAND, WM_GETTEXT, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETTEXT, WindowFromPoint,
 };
-use windows::core::{BOOL, BSTR, PCWSTR, w};
+use windows::core::{BOOL, BSTR, Interface, PCWSTR, w};
 
+mod looks;
 mod plain;
-pub use plain::Plain;
+pub use crate::plain::Plain;
+use looks::{Grasp, Pace};
 
 /// What LINE's main window is called by the program itself.
 const MAIN_WINDOW: &str = "AllInOneWindow";
@@ -91,10 +96,129 @@ pub struct WinLine {
     /// Whether the row last asked for its photo had no line of links under it: a chat of a
     /// kind in which LINE offers no saving.
     no_links: bool,
+    /// How the window is asked in bulk, once that was seen to tell the same.
+    bulk: Option<Bulk>,
+    /// Whether that was tried.
+    tried: bool,
+    pace: Pace,
+    /// For diagnosis: read every list both ways and count what differs.
+    both: bool,
+    /// How many times the rows of a list were read.
+    looks: usize,
 }
+
+/// What is asked along when elements are fetched, so that they need not be asked one by one.
+struct Bulk {
+    /// An element with everything in it.
+    whole: IUIAutomationCacheRequest,
+    /// An element alone.
+    alone: IUIAutomationCacheRequest,
+}
+
+/// What an element tells of itself.
+struct Told {
+    kind: Option<UIA_CONTROLTYPE_ID>,
+    class: String,
+    label: String,
+    frame: Frame,
+}
+
+/// The window without what is in its lists.
+struct Outline {
+    /// Each list, where it is and how deep in the window.
+    lists: Vec<(IUIAutomationElement, Frame, usize)>,
+    buttons: Vec<Frame>,
+    top: f64,
+}
+
+/// How deep the window is followed.
+const DEEPEST: usize = 40;
+/// How long LINE is given to answer for a whole list, in milliseconds.
+const PATIENCE: u32 = 8000;
 
 fn text(value: windows::core::Result<BSTR>) -> String {
     value.map(|b| b.to_string()).unwrap_or_default()
+}
+
+fn framed(value: windows::core::Result<RECT>) -> Frame {
+    value.map_or_else(
+        |_| Frame::default(),
+        |r| Frame {
+            x: f64::from(r.left),
+            y: f64::from(r.top),
+            width: f64::from(r.right - r.left),
+            height: f64::from(r.bottom - r.top),
+        },
+    )
+}
+
+fn role_of(kind: Option<UIA_CONTROLTYPE_ID>) -> Role {
+    match kind {
+        Some(k) if k == UIA_ListControlTypeId => Role::List,
+        Some(k) if k == UIA_TextControlTypeId => Role::Text,
+        Some(k) if k == UIA_EditControlTypeId => Role::Edit,
+        Some(k) if k == UIA_WindowControlTypeId => Role::Window,
+        Some(k)
+            if k == UIA_ButtonControlTypeId
+                || k == UIA_TabItemControlTypeId
+                || k == UIA_CheckBoxControlTypeId =>
+        {
+            Role::Button
+        }
+        _ => Role::Other,
+    }
+}
+
+/// How far two lists are from being in the same place.
+fn apart(one: &Frame, other: &Frame) -> f64 {
+    (one.x - other.x).abs() + (one.y - other.y).abs()
+}
+
+/// The elements of an answer. No answer without an error is how Windows says "none"; an
+/// error is an error here, never an empty list.
+fn elements(
+    answer: windows::core::Result<IUIAutomationElementArray>,
+) -> Result<Vec<IUIAutomationElement>> {
+    let array = match answer {
+        Ok(array) => array,
+        Err(error) if error.code().is_ok() => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    // SAFETY: as in `connect`.
+    unsafe {
+        (0..array.Length()?)
+            .map(|index| Ok(array.GetElement(index)?))
+            .collect()
+    }
+}
+
+impl Bulk {
+    /// `filter` tells which elements count: the same must be told as when asked one by one.
+    fn new(automation: &IUIAutomation, filter: &IUIAutomationCondition) -> Result<Self> {
+        let request = |scope: TreeScope| -> Result<IUIAutomationCacheRequest> {
+            // SAFETY: as in `connect`.
+            unsafe {
+                let request = automation.CreateCacheRequest()?;
+                for property in [
+                    UIA_ControlTypePropertyId,
+                    UIA_ClassNamePropertyId,
+                    UIA_NamePropertyId,
+                    UIA_BoundingRectanglePropertyId,
+                ] {
+                    request.AddProperty(property)?;
+                }
+                request.SetTreeScope(scope)?;
+                request.SetTreeFilter(filter)?;
+                // The elements stay ones that can be pressed.
+                request.SetAutomationElementMode(AutomationElementMode_Full)?;
+                Ok(request)
+            }
+        };
+        Ok(Self {
+            whole: request(TreeScope_Subtree)?,
+            alone: request(TreeScope_Element)?,
+        })
+    }
 }
 
 impl WinLine {
@@ -110,6 +234,8 @@ impl WinLine {
     }
 
     pub fn connect() -> Result<Self> {
+        // For measuring: `old` asks for every element on its own, `both` reads both ways.
+        let way = std::env::var("GLB_READER_TREE").ok();
         // SAFETY: plain calls into COM; the interfaces are released when they are dropped.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -153,6 +279,15 @@ impl WinLine {
                 saved_before: false,
                 covers: Vec::new(),
                 cover_told: false,
+                bulk: None,
+                tried: false,
+                pace: if way.as_deref() == Some("old") {
+                    Pace::single()
+                } else {
+                    Pace::default()
+                },
+                both: way.as_deref() == Some("both"),
+                looks: 0,
             })
         }
     }
@@ -171,62 +306,291 @@ impl WinLine {
 
     fn node(&mut self, element: IUIAutomationElement, depth: usize) -> Node {
         // SAFETY: as in `connect`.
-        let (kind, class, label, frame) = unsafe {
-            let frame = element.CurrentBoundingRectangle().map_or_else(
-                |_| Frame::default(),
-                |r| Frame {
-                    x: f64::from(r.left),
-                    y: f64::from(r.top),
-                    width: f64::from(r.right - r.left),
-                    height: f64::from(r.bottom - r.top),
-                },
-            );
-            (
-                element.CurrentControlType().ok(),
-                text(element.CurrentClassName()),
-                text(element.CurrentName()),
-                frame,
-            )
-        };
-        let role = match kind {
-            Some(k) if k == UIA_ListControlTypeId => Role::List,
-            Some(k) if k == UIA_TextControlTypeId => Role::Text,
-            Some(k) if k == UIA_EditControlTypeId => Role::Edit,
-            Some(k) if k == UIA_WindowControlTypeId => Role::Window,
-            Some(k)
-                if k == UIA_ButtonControlTypeId
-                    || k == UIA_TabItemControlTypeId
-                    || k == UIA_CheckBoxControlTypeId =>
-            {
-                Role::Button
+        let told = unsafe {
+            Told {
+                frame: framed(element.CurrentBoundingRectangle()),
+                kind: element.CurrentControlType().ok(),
+                class: text(element.CurrentClassName()),
+                label: text(element.CurrentName()),
             }
-            _ => Role::Other,
         };
-        let handle = self.handles.len();
-        let inner = if depth < 40 {
+        let inner = if depth < DEEPEST {
             self.children(&element)
         } else {
             Vec::new()
         };
-        self.handles.push(element);
-        self.told.push((class.clone(), label.clone(), frame));
-        let children = inner
+        let mut node = self.kept(element, told);
+        node.children = inner
             .into_iter()
             .map(|child| self.node(child, depth + 1))
             .collect();
+        node
+    }
+
+    /// Keep an element of this reading under a handle.
+    fn kept(&mut self, element: IUIAutomationElement, told: Told) -> Node {
+        let role = role_of(told.kind);
+        let handle = self.handles.len();
+        self.handles.push(element);
+        self.told
+            .push((told.class.clone(), told.label.clone(), told.frame));
         Node {
             role,
-            native_role: if class.is_empty() {
+            native_role: if told.class.is_empty() {
                 format!("{role:?}")
             } else {
-                class
+                told.class
             },
-            label,
+            label: told.label,
             value: String::new(),
-            frame,
+            frame: told.frame,
             handle,
-            children,
+            children: Vec::new(),
         }
+    }
+
+    /// What was fetched along with an element.
+    fn cached(element: &IUIAutomationElement) -> Result<Told> {
+        // SAFETY: as in `connect`.
+        unsafe {
+            Ok(Told {
+                kind: Some(element.CachedControlType()?),
+                class: text(element.CachedClassName()),
+                label: text(element.CachedName()),
+                frame: framed(element.CachedBoundingRectangle()),
+            })
+        }
+    }
+
+    /// As [`WinLine::node`], of an element that was fetched with everything in it.
+    fn cached_node(&mut self, element: IUIAutomationElement, depth: usize) -> Result<Node> {
+        let told = Self::cached(&element)?;
+        let inner = if depth < DEEPEST {
+            // SAFETY: as in `connect`.
+            elements(unsafe { element.GetCachedChildren() })?
+        } else {
+            Vec::new()
+        };
+        let mut node = self.kept(element, told);
+        node.children = inner
+            .into_iter()
+            .map(|child| self.cached_node(child, depth + 1))
+            .collect::<Result<_>>()?;
+        Ok(node)
+    }
+
+    /// The whole window in one question.
+    fn window_in_bulk(&mut self, bulk: &Bulk) -> Result<Node> {
+        self.handles.clear();
+        self.told.clear();
+        // SAFETY: as in `connect`.
+        let window = unsafe { self.window.BuildUpdatedCache(&bulk.whole)? };
+        self.cached_node(window, 0)
+    }
+
+    /// The whole window, every element on its own.
+    fn window_singly(&mut self) -> Node {
+        self.handles.clear();
+        self.told.clear();
+        self.node(self.window.clone(), 0)
+    }
+
+    /// The window without what is in its lists: one question for each element that is no list.
+    /// What it costs does not grow with the chat.
+    fn outline(&self, bulk: &Bulk) -> Result<Outline> {
+        // SAFETY: as in `connect`.
+        let window = unsafe { self.window.BuildUpdatedCache(&bulk.alone)? };
+        let mut outline = Outline {
+            lists: Vec::new(),
+            buttons: Vec::new(),
+            top: Self::cached(&window)?.frame.y,
+        };
+        let mut open = vec![(window, 0)];
+        while let Some((element, depth)) = open.pop() {
+            let told = Self::cached(&element)?;
+            match role_of(told.kind) {
+                Role::List => {
+                    outline.lists.push((element, told.frame, depth));
+                    continue;
+                }
+                Role::Button => outline.buttons.push(told.frame),
+                _ => {}
+            }
+            if depth < DEEPEST {
+                // SAFETY: as in `connect`.
+                let inner = elements(unsafe {
+                    element.FindAllBuildCache(TreeScope_Children, &self.all, &bulk.alone)
+                })?;
+                open.extend(inner.into_iter().rev().map(|child| (child, depth + 1)));
+            }
+        }
+        Ok(outline)
+    }
+
+    /// Take the way in bulk only if it tells this window exactly as asking one by one does:
+    /// the same elements in the same order, called the same, in the same places. What the
+    /// second way told is handed out.
+    fn try_bulk(&mut self) -> Node {
+        self.tried = true;
+        // SAFETY: as in `connect`.
+        let filters = unsafe {
+            [
+                ("raw", self.automation.RawViewCondition()),
+                ("control", self.automation.ControlViewCondition()),
+            ]
+        };
+        for (name, filter) in filters {
+            let Ok(bulk) = filter
+                .map_err(anyhow::Error::from)
+                .and_then(|filter| Bulk::new(&self.automation, &filter))
+            else {
+                continue;
+            };
+            // LINE may change something between two readings: a second try.
+            for _ in 0..2 {
+                let at_once = self.window_in_bulk(&bulk);
+                let outline = self.outline(&bulk);
+                let singly = self.window_singly();
+                let (at_once, outline) = match (at_once, outline) {
+                    (Ok(at_once), Ok(outline)) => (at_once, outline),
+                    (Err(error), _) | (_, Err(error)) => {
+                        trace(&format!("in bulk ({name}): {error:#}"));
+                        break;
+                    }
+                };
+                let unlike = looks::unlike(
+                    std::slice::from_ref(&at_once),
+                    std::slice::from_ref(&singly),
+                );
+                let lists = looks::outer_lists(&singly);
+                let same_lists = lists.len() == outline.lists.len()
+                    && lists
+                        .iter()
+                        .zip(&outline.lists)
+                        .all(|((node, deep), (_, frame, depth))| {
+                            node.frame == *frame && deep == depth
+                        });
+                trace(&format!(
+                    "in bulk ({name}): {} elements, {} differ, {} elsewhere, lists {}",
+                    self.handles.len(),
+                    unlike.elements,
+                    unlike.places,
+                    if same_lists {
+                        "the same"
+                    } else {
+                        "not the same"
+                    }
+                ));
+                if unlike == looks::Unlike::default() && same_lists {
+                    self.bulk = Some(bulk);
+                    return singly;
+                }
+            }
+        }
+        trace("reading in bulk does not tell the same: every element is asked on its own");
+        self.window_singly()
+    }
+
+    fn whole_window(&mut self) -> Node {
+        if self.pace.grasp() == Grasp::Single {
+            return self.window_singly();
+        }
+        if !self.tried {
+            return self.try_bulk();
+        }
+        // A window whose list takes long to tell is not asked for in one question either.
+        if self.pace.grasp() == Grasp::List
+            && let Some(bulk) = self.bulk.take()
+        {
+            let read = self.window_in_bulk(&bulk);
+            self.bulk = Some(bulk);
+            match read {
+                Ok(root) => return root,
+                Err(error) => {
+                    trace(&format!("the window in bulk: {error:#}"));
+                    self.pace.failed();
+                }
+            }
+        }
+        self.window_singly()
+    }
+
+    /// What is remembered of a window that was read: its lists, and the strip at the top with
+    /// the buttons of the window itself, which stays the user's.
+    fn remember(&mut self, lists: impl Iterator<Item = Frame>, buttons: &[Frame], top: f64) {
+        self.lists = lists
+            .filter(|frame| frame.width > 50.0 && frame.height > 50.0)
+            .collect();
+        self.title_bar = buttons
+            .iter()
+            .filter(|frame| frame.y - top < 12.0 && frame.height < 60.0)
+            .map(|frame| frame.bottom() - top)
+            .fold(0.0, f64::max);
+        if let Some(cover) = &self.cover {
+            cover.leave_top(self.title_bar as i32);
+        }
+    }
+
+    /// The rows of the list nearest to a place, out of a reading of the whole window.
+    fn rows_of_window(&mut self, list: Frame) -> Result<Vec<Node>> {
+        let root = self.read()?;
+        Ok(root
+            .walk()
+            .into_iter()
+            .filter(|n| n.role == Role::List)
+            .min_by(|a, b| apart(&a.frame, &list).total_cmp(&apart(&b.frame, &list)))
+            .map(|n| n.children.clone())
+            .unwrap_or_default())
+    }
+
+    /// The same rows without reading the rest of the window. The list is looked for in the
+    /// window anew at every look, as before, so one that LINE has taken away or put
+    /// elsewhere is never read on.
+    fn rows_of_list(&mut self, bulk: &Bulk, list: Frame) -> Result<Vec<Node>> {
+        let outline = self.outline(bulk)?;
+        self.remember(
+            outline.lists.iter().map(|(_, frame, _)| *frame),
+            &outline.buttons,
+            outline.top,
+        );
+        self.handles.clear();
+        self.told.clear();
+        let Some((element, _, depth)) = outline
+            .lists
+            .into_iter()
+            .min_by(|(_, a, _), (_, b, _)| apart(a, &list).total_cmp(&apart(b, &list)))
+        else {
+            return Ok(Vec::new());
+        };
+        if self.pace.grasp() == Grasp::List {
+            let began = Instant::now();
+            let patient = self.automation.cast::<IUIAutomation2>().ok();
+            // SAFETY: as in `connect`.
+            let fetched = unsafe {
+                let usual = patient.as_ref().and_then(|p| p.TransactionTimeout().ok());
+                if let Some(patient) = &patient {
+                    let _ = patient.SetTransactionTimeout(PATIENCE);
+                }
+                let fetched = element.BuildUpdatedCache(&bulk.whole);
+                if let (Some(patient), Some(usual)) = (&patient, usual) {
+                    let _ = patient.SetTransactionTimeout(usual);
+                }
+                fetched
+            };
+            self.pace.took(began.elapsed());
+            return Ok(self.cached_node(fetched?, depth)?.children);
+        }
+        // SAFETY: as in `connect`.
+        let rows = elements(unsafe {
+            element.FindAllBuildCache(TreeScope_Children, &self.all, &bulk.alone)
+        })?;
+        rows.into_iter()
+            .map(|row| {
+                // SAFETY: as in `connect`.
+                let row = unsafe { row.BuildUpdatedCache(&bulk.whole)? };
+                self.cached_node(row, depth + 1)
+            })
+            .collect()
     }
 
     fn element(&self, handle: usize) -> Result<&IUIAutomationElement> {
@@ -1182,48 +1546,86 @@ impl Screen for WinLine {
 
     fn read(&mut self) -> Result<Node> {
         self.show_behind();
-        self.handles.clear();
-        self.told.clear();
-        let window = self.window.clone();
-        let mut root = self.node(window, 0);
+        let mut root = self.whole_window();
         root.role = Role::Window;
-        self.lists = root
-            .walk()
-            .into_iter()
-            .filter(|n| n.role == Role::List && n.frame.width > 50.0 && n.frame.height > 50.0)
-            .map(|n| n.frame)
-            .collect();
         self.covers = root
             .walk()
             .into_iter()
             .filter(|n| n.native_role == ANNOUNCEMENTS && n.frame.height > 1.0)
             .map(|n| n.frame)
             .collect();
-        // The strip at the top with the buttons of the window itself stays the user's.
-        let top = root.frame.y;
-        self.title_bar = root
-            .walk()
-            .into_iter()
-            .filter(|n| n.role == Role::Button && n.frame.y - top < 12.0 && n.frame.height < 60.0)
-            .map(|n| n.frame.bottom() - top)
-            .fold(0.0, f64::max);
-        if let Some(cover) = &self.cover {
-            cover.leave_top(self.title_bar as i32);
-        }
+        let of = |role: Role| -> Vec<Frame> {
+            root.walk()
+                .into_iter()
+                .filter(|n| n.role == role)
+                .map(|n| n.frame)
+                .collect()
+        };
+        self.remember(of(Role::List).into_iter(), &of(Role::Button), root.frame.y);
         Ok(root)
     }
 
     /// LINE for Windows tells every row of a list, also those out of view.
     fn rows_in_view(&mut self, list: Frame) -> Result<Vec<Node>> {
-        let root = self.read()?;
-        let near = |frame: &Frame| (frame.x - list.x).abs() + (frame.y - list.y).abs();
-        let rows = root
-            .walk()
-            .into_iter()
-            .filter(|n| n.role == Role::List)
-            .min_by(|a, b| near(&a.frame).total_cmp(&near(&b.frame)))
-            .map(|n| n.children.clone())
-            .unwrap_or_default();
+        self.show_behind();
+        self.looks += 1;
+        let began = Instant::now();
+        let mut grasp = self.pace.grasp();
+        let mut rows = Vec::new();
+        if grasp != Grasp::Single
+            && let Some(bulk) = self.bulk.take()
+        {
+            let read = self.rows_of_list(&bulk, list);
+            self.bulk = Some(bulk);
+            match read {
+                Ok(read) => {
+                    self.pace.answered();
+                    rows = read;
+                }
+                Err(error) => {
+                    trace(&format!("the list in bulk: {error:#}"));
+                    self.pace.failed();
+                }
+            }
+        }
+        // Nothing read that way: the whole window is read, as if there were no other way.
+        if rows.is_empty() {
+            grasp = Grasp::Single;
+            rows = self.rows_of_window(list)?;
+        }
+        let mut told = format!(
+            "look {}: {} ms, {} elements, {} rows, {}",
+            self.looks,
+            began.elapsed().as_millis(),
+            self.handles.len(),
+            rows.len(),
+            match grasp {
+                Grasp::List => "list",
+                Grasp::Rows => "row by row",
+                Grasp::Single => "window",
+            }
+        );
+        if self.both && grasp != Grasp::Single {
+            let handles = std::mem::take(&mut self.handles);
+            let kept = std::mem::take(&mut self.told);
+            let pace = std::mem::replace(&mut self.pace, Pace::single());
+            let began = Instant::now();
+            let singly = self.rows_of_window(list);
+            let took = began.elapsed().as_millis();
+            let elements = self.handles.len();
+            self.handles = handles;
+            self.told = kept;
+            self.pace = pace;
+            let singly = singly?;
+            let unlike = looks::unlike(&rows, &singly);
+            told.push_str(&format!(
+                "; the old way {took} ms, {elements} elements, {} rows, {} differ, {} elsewhere",
+                singly.len(),
+                unlike.elements,
+                unlike.places
+            ));
+        }
+        trace(&told);
         if let Some(pieces) = &mut self.pieces
             && let Err(error) = pieces.keep(&rows, list, || shot_of(self.hwnd))
         {

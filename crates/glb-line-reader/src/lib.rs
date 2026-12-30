@@ -32,6 +32,10 @@ pub mod macocr;
 pub mod macos;
 #[cfg(windows)]
 pub mod windows;
+// The part of it that needs no Windows is tested on every system.
+#[cfg(all(test, not(windows)))]
+#[path = "windows/looks.rs"]
+mod looks;
 #[cfg(windows)]
 pub mod winocr;
 

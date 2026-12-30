@@ -246,6 +246,16 @@ fn ends_well(chat: &Chat) -> bool {
     }
 }
 
+/// What tells of LINE's memory while a chat is read. The chat can be read without it, so where
+/// it cannot be had that is only said.
+fn watched(beside: Result<Box<dyn Beside>>) -> Option<Box<dyn Beside>> {
+    beside
+        .inspect_err(|error| {
+            eprintln!("LINE's memory is not watched while this chat is read: {error:#}");
+        })
+        .ok()
+}
+
 /// Run a reading of the chat on screen and put its kept screens in their place.
 fn finished(reader: &mut Reader, begun: bool) -> Result<Transcript> {
     let read = if begun {
@@ -1581,7 +1591,7 @@ impl<'a> Chats<'a> {
     /// The chat on screen by what the app tells of its screen.
     fn read_tree(&mut self, name: &str, options: super::Options) -> Result<Transcript> {
         let beside = match &mut self.beside {
-            Some(make) => Some(make()?),
+            Some(make) => watched(make()),
             None => None,
         };
         let mut reader = Reader::new(
@@ -1607,7 +1617,7 @@ impl<'a> Chats<'a> {
         options: super::Options,
     ) -> Result<Transcript> {
         let beside = match &mut self.beside {
-            Some(make) => Some(make()?),
+            Some(make) => watched(make()),
             None => None,
         };
         let make = self.pictures.as_mut().context("no reader of pictures")?;

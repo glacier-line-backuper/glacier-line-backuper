@@ -38,6 +38,9 @@ pub enum Sender {
     /// Somebody else, whose name this row does not show: the other person of a chat between
     /// two, or the sender of the message before in a group.
     Unnamed,
+    /// Whose it is the row does not tell at all: it is said to be unknown, never taken for
+    /// the user's own.
+    Unknown,
 }
 
 impl Sender {
@@ -275,7 +278,9 @@ fn parse_reply(body: &str, own: bool) -> Option<(String, String)> {
         for (at, _) in head.match_indices(replied) {
             let sender = &head[..at];
             let quoted = &head[at + replied.len()..];
-            if sender.is_empty() != own || quoted.is_empty() {
+            // (The name of the quoted sender is left out both times where LINE no longer
+            // knows it.)
+            if sender.is_empty() != own {
                 continue;
             }
             let Some(after_name) = rest
@@ -287,6 +292,12 @@ fn parse_reply(body: &str, own: bool) -> Option<(String, String)> {
             let reply_at = after_name.rfind(answer)?;
             let reply = &after_name[reply_at + answer.len()..];
             let reply = reply.strip_suffix('。').unwrap_or(reply);
+            // An answer without words is a sticker or a photo.
+            let reply = if reply.is_empty() {
+                MEDIA_PLACEHOLDER
+            } else {
+                reply
+            };
             return Some((sender.to_string(), reply.to_string()));
         }
     }
@@ -340,6 +351,24 @@ pub fn parse_row(value: &str, known_senders: &[String]) -> Item {
             time,
         };
     }
+    // The card of an album one filled oneself begins with what LINE writes on it.
+    static RE_OWN_ALBUM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\d+個項目已新增至相簿。(?:, |$)").unwrap());
+    if RE_OWN_ALBUM.is_match(body) {
+        return Item::Message {
+            sender: Sender::Me,
+            text: body.to_string(),
+            time,
+        };
+    }
+    // The record of a call has no name in front, whoever made it.
+    if tells_a_call(body) {
+        return Item::Message {
+            sender: Sender::Unknown,
+            text: body.to_string(),
+            time,
+        };
+    }
     // The longest known name that starts the row wins.
     let known = known_senders
         .iter()
@@ -367,11 +396,41 @@ pub fn parse_row(value: &str, known_senders: &[String]) -> Item {
     }
 }
 
+/// Whether a row without a name is, or may be, the record of a call: LINE tells how it went or
+/// how long it was, and not who made it.
+fn tells_a_call(body: &str) -> bool {
+    static RE_CALL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)^(?:☎ ?)?(?:(?:(?:語音|視訊)?通話(?:時間)?|通話時間|call time|(?:voice |video )?call)[ ,:：]*)?(?:(?:\d{1,2}:)?\d{1,2}:\d{2}|(?:已)?取消(?:通話)?|未接來電|無應答|無人接聽|忙線中?|不在着信|キャンセル|応答なし|cancel(?:l?ed)?(?: call)?|missed(?: (?:voice |video )?call)?|no answer|busy)$",
+        )
+        .unwrap()
+    });
+    RE_CALL.is_match(body)
+}
+
 /// A photo, a video or a sticker as LINE for Windows tells it: the word for it, alone or
 /// with the name of its file after a comma (`照片, 1.jpeg`). Written as the other readers
 /// write it, `[照片]`. Words of a person after the comma are left as they are: a file's
 /// name has a digit or a dot and no letter of Chinese or Japanese.
+///
+/// LINE for Mac says more: that one is no longer kept (`照片, 已過期`), how long a video is
+/// (`影片訊息, 影片長度，12秒, 已過期`), and of a picture of the screen its file's name with the
+/// hour in words (`照片, 截圖 2026-01-02 凌晨1.02.03.png`).
 fn media_label(text: &str) -> Option<String> {
+    static RE_MAC: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^(?:(?P<photo>照片)|(?P<video>影片)(?:訊息)?)(?:, (?:已過期|影片長度，(?:\d+(?:小時|分鐘|分|秒) ?)+|[^,，]{0,24}\d[^,，]*\.(?i:png|jpe?g|heic|gif|webp|mp4|mov)))+$",
+        )
+        .unwrap()
+    });
+    if let Some(told) = RE_MAC.captures(text) {
+        let word = if told.name("photo").is_some() {
+            "照片"
+        } else {
+            "影片"
+        };
+        return Some(format!("[{word}]"));
+    }
     const WORDS: [&str; 3] = ["照片", "影片", "貼圖"];
     let word = WORDS.iter().find(|word| text.starts_with(**word))?;
     let rest = &text[word.len()..];
@@ -397,6 +456,70 @@ mod tests {
             text: text.to_string(),
             time: time(h, m),
         }
+    }
+
+    #[test]
+    fn a_reply_to_somebody_line_no_longer_names_is_not_ones_own() {
+        assert_eq!(
+            parse_row(
+                "Alice回覆的訊息。的原始訊息：。回覆內容：see you。, 下午 7:33",
+                &[]
+            ),
+            message("Alice", "see you", 19, 33)
+        );
+        assert_eq!(
+            parse_row(
+                "Alice回覆Bob的訊息。Bob的原始訊息：hi。回覆內容：。, 下午 7:33",
+                &[]
+            ),
+            message("Alice", MEDIA_PLACEHOLDER, 19, 33)
+        );
+    }
+
+    #[test]
+    fn whose_a_call_was_is_not_made_up() {
+        let unknown = |text: &str| Item::Message {
+            sender: Sender::Unknown,
+            text: text.to_string(),
+            time: time(20, 50),
+        };
+        for call in [
+            "取消",
+            "未接來電",
+            "無應答",
+            "10:05",
+            "1:02:03",
+            "通話時間 0:12",
+            "Missed call",
+        ] {
+            assert_eq!(parse_row(&format!("{call}, 下午 8:50"), &[]), unknown(call));
+        }
+        // With a name, or with the mark that it was read, it is told.
+        assert_eq!(
+            parse_row("Alice, 取消, 下午 8:50", &[]),
+            message("Alice", "取消", 20, 50)
+        );
+        assert_eq!(
+            parse_row("取消, 下午 8:50, 已讀", &[]),
+            message("", "取消", 20, 50)
+        );
+        assert_eq!(
+            parse_row("取消那個, 下午 8:50", &[]),
+            message("", "取消那個", 20, 50)
+        );
+    }
+
+    #[test]
+    fn the_card_of_an_album_of_ones_own_has_no_name() {
+        let card = "2個項目已新增至相簿。, 顯示相簿";
+        assert_eq!(
+            parse_row(&format!("{card}, 下午 1:43"), &[]),
+            message("", card, 13, 43)
+        );
+        assert_eq!(
+            parse_row(&format!("Alice, {card}, 下午 1:43"), &[]),
+            message("Alice", card, 13, 43)
+        );
     }
 
     #[test]
@@ -540,7 +663,25 @@ mod tests {
         assert_eq!(text("Alice, 照片, 1.jpeg, 下午 1:02"), "[照片]");
         assert_eq!(text("Alice, 照片, 下午 1:02"), "[照片]");
         assert_eq!(text("Alice, 影片, 17983743821234567, 下午 1:02"), "[影片]");
+        // LINE for Mac.
+        assert_eq!(text("Alice, 照片, 已過期, 下午 1:02"), "[照片]");
+        assert_eq!(
+            text("Alice, 影片訊息, 影片長度，12秒, 已過期, 下午 1:02"),
+            "[影片]"
+        );
+        assert_eq!(
+            text("Alice, 影片訊息, 影片長度，1分 5秒, 下午 1:02"),
+            "[影片]"
+        );
+        assert_eq!(
+            text("Alice, 照片, 截圖 2026-01-02 凌晨1.02.03.png, 下午 1:02"),
+            "[照片]"
+        );
         // What a person wrote stays.
+        assert_eq!(
+            text("Alice, 照片, 已過期了嗎, 下午 1:02"),
+            "照片, 已過期了嗎"
+        );
         assert_eq!(text("Alice, 照片, 我等等傳, 下午 1:02"), "照片, 我等等傳");
         assert_eq!(text("Alice, 照片拍得很好, 下午 1:02"), "照片拍得很好");
     }

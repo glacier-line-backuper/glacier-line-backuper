@@ -113,6 +113,14 @@ fn kind_of(all: &[&Node]) -> Option<&'static str> {
     }
 }
 
+/// Stands in a row whose reader saw which side the message is on (the one that reads
+/// pictures), where it is the user's own: in the wide window of a computer a long message
+/// of one's own begins as far to the left as one of somebody else.
+pub const OWN: &str = "own_message";
+
+/// The same for a message of somebody else.
+pub const THEIRS: &str = "their_message";
+
 /// Ids whose text is about the message, not part of it.
 fn about_the_message(id: &str) -> bool {
     matches!(
@@ -130,29 +138,47 @@ fn about_the_message(id: &str) -> bool {
 
 /// Who sent the message of a row, as far as the row shows it.
 fn sender_of(all: &[&Node], row: Frame) -> Sender {
-    if let Some(name) = value_of(all, "chat_ui_row_sender") {
-        return Sender::Named(name.to_string());
+    match value_of(all, "chat_ui_row_sender") {
+        _ if all.iter().any(|n| n.id() == OWN) => Sender::Me,
+        Some(name) => Sender::Named(name.to_string()),
+        None => side_of(all, row),
     }
-    let first = |id: &str| all.iter().find(|n| n.id() == id).map(|n| n.frame);
-    if first("chat_ui_row_thumbnail").is_some() {
+}
+
+/// Whose a message without a name is, by which side it is on. Where nothing tells the side it
+/// is nobody's: a wrong name that nobody notices is worse than none.
+fn side_of(all: &[&Node], row: Frame) -> Sender {
+    let has = |id: &str| all.iter().find(|n| n.id() == id);
+    if has(THEIRS).is_some() || has("chat_ui_row_thumbnail").is_some() {
         return Sender::Unnamed;
     }
-    // The user's own messages stand on the right, their time on the left of them. Told by the
-    // parts of the row alone: on a tablet the chat takes only a part of the screen, beside
-    // the list of chats, so where a bubble is on the screen says nothing.
-    let Some(bubble) = first("chat_ui_row_message_layout") else {
+    // Only the user's own messages say who has read them.
+    if has("chat_ui_row_read_count").is_some() {
         return Sender::Me;
+    }
+    let Some(bubble) = has("chat_ui_row_message_layout").map(|n| n.frame) else {
+        return Sender::Unknown;
     };
-    if let Some(time) = first("chat_ui_row_timestamp") {
-        if time.x + time.width <= bubble.x {
+    // The time stands towards the middle of the screen: before a message of the user's own,
+    // after one of somebody else. A wide message begins at the left whoever wrote it.
+    if let Some(time) = has("chat_ui_row_timestamp").map(|n| n.frame) {
+        if time.width > 0.0 && time.x + time.width <= bubble.x {
             return Sender::Me;
         }
-        if time.x >= bubble.x + bubble.width {
+        if time.width > 0.0 && bubble.x + bubble.width <= time.x {
             return Sender::Unnamed;
         }
     }
-    // The time is under the message or out of view: then by the side it stands nearer to.
-    if bubble.x - row.x < row.x + row.width - (bubble.x + bubble.width) {
+    // The time is under the message or out of view: then by the side of the row it stands
+    // nearer to. On a tablet the chat takes only a part of the screen, beside the list of
+    // chats, so where a bubble is on the screen says nothing.
+    // Exactly in the middle it is nobody's.
+    let left = bubble.x - row.x;
+    let right = row.x + row.width - (bubble.x + bubble.width);
+    if (left - right).abs() < row.width * 0.01 {
+        return Sender::Unknown;
+    }
+    if left < right {
         Sender::Unnamed
     } else {
         Sender::Me
@@ -502,6 +528,50 @@ mod tests {
         assert_eq!(chat.last_date(), NaiveDate::from_ymd_opt(2025, 12, 30));
     }
 
+    #[test]
+    fn a_wide_message_of_ones_own_is_not_somebody_elses() {
+        use crate::ui::{Frame, Role};
+        let at = |id: &str, value: &str| Node {
+            role: Role::Other,
+            native_role: format!("View#{id}"),
+            label: String::new(),
+            value: value.to_string(),
+            frame: Frame {
+                x: 168.0,
+                y: 500.0,
+                width: 1130.0,
+                height: 64.0,
+            },
+            handle: 0,
+            children: Vec::new(),
+        };
+        // In a window 1328 wide it begins at the left, yet ends still nearer to the right.
+        let row = Frame {
+            x: 0.0,
+            y: 500.0,
+            width: 1328.0,
+            height: 64.0,
+        };
+        let mut inside = vec![
+            at("chat_ui_row_message_layout", ""),
+            at("chat_ui_message_text", "a long one"),
+            at("chat_ui_row_timestamp", "12:18"),
+        ];
+        let sender = |inside: &[Node]| sender_of(&inside.iter().collect::<Vec<_>>(), row);
+        assert_eq!(sender(&inside), Sender::Me);
+        // The time before it says so too, and nothing at all is not taken for one's own.
+        inside[2].frame.x = 60.0;
+        inside[2].frame.width = 100.0;
+        assert_eq!(sender(&inside), Sender::Me);
+        inside[2].frame.x = 1310.0;
+        assert_eq!(sender(&inside), Sender::Unnamed);
+        assert_eq!(sender(&inside[1..]), Sender::Unknown);
+        // The reader saw its colour: that goes before all else.
+        inside.push(at(OWN, ""));
+        assert_eq!(sender(&inside), Sender::Me);
+        assert_eq!(text_of(&inside.iter().collect::<Vec<_>>()), "a long one");
+    }
+
     /// A made-up row with a day over a message.
     fn a_day_and_a_message(day: &str, time: &str) -> Node {
         let parts = [
@@ -596,6 +666,8 @@ mod tests {
             Sender::Unnamed
         );
         assert_eq!(row("[886,100][1422,200]", None), Sender::Unnamed);
+        // As far from one side as from the other: nothing tells whose it is.
+        assert_eq!(row("[880,100][1520,200]", None), Sender::Unknown);
         // A card as wide as the chat, its time under it.
         assert_eq!(
             row("[886,100][1500,180]", Some("[1420,182][1500,200]")),

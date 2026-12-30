@@ -11,7 +11,7 @@
 use super::{WinLine, trace};
 use crate::line::Window;
 use crate::ocr::Recognizer;
-use crate::plain::{self, ChatKind, Colour, Swatch};
+use crate::plain::{self, ChatKind, Colour, NOTHING_CHANGED, Plain, Swatch};
 use crate::sight::{Desk, Rect};
 use crate::ui::{Frame, Node, Screen};
 use anyhow::{Context, Result, bail};
@@ -32,19 +32,6 @@ use windows::core::PCWSTR;
 /// What the program calls the menu of a chat and the window of its background.
 const MENU: &str = "LcContextMenu";
 const SETTINGS: &str = "BgImageChangeWindow";
-
-const NOTHING_CHANGED: &str = "nothing was changed";
-
-/// What became of giving a chat a background of one colour.
-#[derive(Debug, Clone, Copy)]
-pub struct Plain {
-    /// Which of the colours LINE offers, counted from 1.
-    pub nth: usize,
-    /// The colour as LINE shows it among those it offers.
-    pub colour: Colour,
-    /// Whether the chat had that colour already, so that nothing was pressed.
-    pub had_it: bool,
-}
 
 fn class_of(window: HWND) -> String {
     let mut class = [0u16; 96];
