@@ -171,6 +171,65 @@ export interface ArchiveOverview {
   remote: RemoteSummary | null;
 }
 
+/** The way a source got at a message. */
+export type ReadingMethod =
+  | 'txt-export'
+  | 'ui-tree'
+  | 'recognition'
+  | 'line-files'
+  | 'chrome-ext'
+  | 'bot'
+  | 'other';
+
+export interface ReadingSource {
+  method: ReadingMethod;
+  platform?: 'windows' | 'macos' | 'android' | 'ios' | 'other';
+}
+
+/** What one source says of a message; a field that is missing says the same as the message. */
+export interface Reading {
+  source: ReadingSource;
+  read_at?: string;
+  /** How sure the source is of the text, 0 to 100. */
+  certainty?: number;
+  /** What the source does not tell. */
+  untold?: ('time' | 'sender' | 'kind' | 'other')[];
+  cut?: boolean;
+  timestamp?: string;
+  sender?: Sender;
+  type?: MessageType;
+  text?: string;
+  /** Kept pictures of the screen the message is on. */
+  screens?: string[];
+}
+
+export interface ReadingGap {
+  after: string;
+  before: string;
+}
+
+/** One time a source read a chat. */
+export interface ReadingRun {
+  source: ReadingSource;
+  read_at: string;
+  from: string;
+  to: string;
+  messages: number;
+}
+
+/** How much of a chat has been read; missing where nothing is known. */
+export interface ChatCoverage {
+  whole: boolean;
+  read_back_to?: string;
+  ended?: string;
+  gaps: ReadingGap[];
+  /** Gaps whose place is not known. */
+  gaps_elsewhere: number;
+}
+
+/** What is shown where sources disagree: the most trustworthy one, or all of them. */
+export type ReadingsMode = 'merge' | 'side_by_side';
+
 export interface ChatSummary {
   chat_id: string;
   title: string;
@@ -179,6 +238,9 @@ export interface ChatSummary {
   message_count: number;
   last_message_at: string | null;
   last_message_preview: string | null;
+  /** How many messages the sources disagree on. */
+  differing_count?: number;
+  coverage?: ChatCoverage | null;
 }
 
 export type MessageType =
@@ -221,6 +283,7 @@ export interface MessageRecord {
   raw?: {
     reply_quote?: string | null;
   } | null;
+  readings?: Reading[];
 }
 
 export interface MediaItem {
@@ -248,6 +311,13 @@ export interface ImportResult {
   duplicate_count: number;
   /** Part of `appended_count` that was inserted before already stored messages. */
   backfilled_count: number;
+  /** Messages that were there already and that this source tells differently. */
+  differing_count?: number;
+  /** Stored messages of the time the file covers that the file does not have. */
+  not_in_source_count?: number;
+  /** Messages that were not taken in, because the file does not fit the chat. */
+  left_out_count?: number;
+  coverage?: ChatCoverage | null;
 }
 
 export type CollectorPhase =
@@ -286,6 +356,14 @@ export interface CollectorConfig {
   sources?: BackupSource[];
   /** Every LINE app that is read; empty means `line_app_device` alone. */
   line_app_devices?: LineAppDevice[];
+  readings_mode?: ReadingsMode;
+  /** The ways of reading LINE on this computer; empty means `line_app_method` alone. */
+  line_app_methods?: LineAppMethod[];
+  /** The same for the Android device; empty means those of this computer. */
+  line_app_android_methods?: LineAppMethod[];
+  line_app_recognizer?: string | null;
+  line_app_keep_screens?: boolean;
+  line_app_chat_minutes?: number | null;
   /** The ntfy topic notices are sent to, such as https://ntfy.sh/a-name-of-one's-own. */
   ntfy_url?: string | null;
   /** Whether a report of the week's backups is sent there once a week. */
@@ -295,7 +373,7 @@ export interface CollectorConfig {
 /** Where automatic backups take the chats from. */
 export type BackupSource = 'chrome_extension' | 'line_app';
 export type LineAppDevice = 'computer' | 'android';
-export type LineAppMethod = 'auto' | 'export' | 'screen' | 'files' | 'ocr';
+export type LineAppMethod = 'auto' | 'export' | 'screen' | 'files' | 'ocr' | 'picture';
 
 export interface LineAppRun {
   started_at: string | null;
@@ -307,9 +385,15 @@ export interface LineAppRun {
   /** Photos, videos, voice messages and files that came with the messages. */
   files_added?: number;
   failed_chats: number;
+  /** Chats the reader itself could not read. */
+  chats_not_read?: number;
+  /** Chats left alone because of their unread messages. */
+  chats_unread?: number;
+  /** The run ended early because LINE's memory was nearly used up. */
+  line_was_full?: boolean;
   error: string | null;
   /** The way of reading that was used in the end. */
-  method?: LineAppMethod | null;
+  method?: string | null;
   /** What the reader said on the way, such as why its first way of reading did not work. */
   note?: string | null;
 }
@@ -578,6 +662,10 @@ export const api = {
   listChats: () => apiFetch<ChatSummary[]>('/api/chats'),
   getChat: (chatId: string) =>
     apiFetch<ChatInfo>(`/api/chats/${encodeURIComponent(chatId)}`),
+  getReadingRuns: (chatId: string) =>
+    apiFetch<{ runs: ReadingRun[]; differing: MessageRecord[] }>(
+      `/api/chats/${encodeURIComponent(chatId)}/readings`
+    ),
   getMessages: (
     chatId: string,
     opts?: {

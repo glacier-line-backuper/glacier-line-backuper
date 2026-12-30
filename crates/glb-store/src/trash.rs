@@ -9,6 +9,7 @@
 use crate::canonical::{MessageLog, read_chat_info, sanitize_path_segment};
 use crate::crypto::VaultCipher;
 use crate::index::{clear_chat_messages, delete_message_row, insert_message_row};
+use crate::readings::{SCREENS_DIR, add_run, read_runs, screens_of, write_runs};
 use crate::{BackupStore, index_chat_dir, recover_chat_info, refresh_chat_aggregates};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, FixedOffset, Local};
@@ -295,6 +296,13 @@ impl BackupStore {
             let info = read_chat_info(&src, &self.cipher)?
                 .unwrap_or_else(|| recover_chat_info(&src, &log.records));
             copy_missing_files(&src.join("media"), &chat_dir.join("media"))?;
+            copy_missing_files(&src.join(SCREENS_DIR), &chat_dir.join(SCREENS_DIR))?;
+            let runs = read_runs(&src, &self.cipher);
+            if !runs.is_empty() {
+                let mut all = read_runs(&chat_dir, &self.cipher);
+                runs.into_iter().for_each(|run| add_run(&mut all, run));
+                write_runs(&chat_dir, all, &self.cipher)?;
+            }
             let mut purged = read_purged(&chat_dir, &self.cipher);
             let before = purged.len();
             purged.extend(read_purged(&src, &self.cipher));
@@ -434,6 +442,20 @@ impl BackupStore {
 
         let mut purged = read_purged(&chat_dir, &self.cipher);
         purged.extend(gone.iter().map(message_fingerprint_hex));
+        // A picture of the screen shows the message as well, so it goes with it.
+        let shown: HashSet<String> = screens_of(&gone).into_iter().map(str::to_string).collect();
+        let mut without_screens: Vec<(String, String)> = Vec::new();
+        for m in &mut log.records {
+            let mut changed = false;
+            for reading in &mut m.readings {
+                let before = reading.screens.len();
+                reading.screens.retain(|path| !shown.contains(path));
+                changed |= reading.screens.len() != before;
+            }
+            if changed {
+                without_screens.push((m.id.clone(), serde_json::to_string(&m.readings)?));
+            }
+        }
         // A file is removed only when no remaining message shows it; stickers are shared by all
         // chats and stay.
         let still_used: HashSet<&str> = log
@@ -447,6 +469,7 @@ impl BackupStore {
             .filter(|media| media.path.starts_with("media/") && !media.path.contains(".."))
             .filter(|media| !still_used.contains(media.path.as_str()))
             .map(|media| chat_dir.join(&media.path))
+            .chain(shown.iter().map(|path| chat_dir.join(path)))
             .collect();
 
         let cipher = self.cipher.clone();
@@ -469,6 +492,12 @@ impl BackupStore {
             |tx| {
                 for m in &gone {
                     delete_message_row(tx, chat_id, &m.id)?;
+                }
+                for (id, readings) in &without_screens {
+                    tx.execute(
+                        "UPDATE messages SET readings_json = ?3 WHERE chat_id = ?1 AND id = ?2",
+                        [chat_id, id, readings],
+                    )?;
                 }
                 refresh_chat_aggregates(tx, chat_id)
             },

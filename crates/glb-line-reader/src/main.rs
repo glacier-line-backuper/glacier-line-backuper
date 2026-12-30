@@ -142,8 +142,8 @@ struct SyncArgs {
     /// the open chat alone, read by the recognition service `--ocr http://host:port` names;
     /// chats with a background that is not of one colour are refused. `ocr`: recognize the
     /// text in pictures of the screen (Android only; needs Tesseract). `auto`: the best that
-    /// works here. `export`, `screen` and `picture` may be given together, with commas between
-    /// them: each is then a reading of its own of the same chat
+    /// works here. `export`, `screen`, `picture` and `files` may be given together, with commas
+    /// between them: each is then a reading of its own of the same chat
     #[arg(long, value_enum, value_delimiter = ',', default_value = "auto")]
     method: Vec<Method>,
     /// Keep the pictures of the screen each chat was read from, beside its transcript. They
@@ -674,6 +674,8 @@ struct Ways {
     saving: glb_line_reader::line::Saving,
     tree: bool,
     pictures: bool,
+    /// Only LINE's own files were asked for.
+    only_files: bool,
     /// What another run has to have in common with this one to know its chats.
     mark: String,
     /// As the program that started this one is told.
@@ -684,10 +686,8 @@ impl Ways {
     fn of(asked: &[Method], android: bool, screens: bool) -> Result<Self> {
         use glb_line_reader::line::Saving;
         let has = |method| asked.contains(&method);
-        if asked.len() > 1 && (has(Method::Files) || has(Method::Ocr) || has(Method::Hybrid)) {
-            anyhow::bail!(
-                "of the ways to read, only `auto`, `export`, `screen` and `picture` go together"
-            );
+        if asked.len() > 1 && (has(Method::Ocr) || has(Method::Hybrid)) {
+            anyhow::bail!("of the ways to read, `ocr` and `hybrid` are only there alone");
         }
         // On a computer LINE is asked to save each chat, and the screen is read only where a
         // chat cannot be saved. A phone's export needs what reading its files needs, and those
@@ -721,6 +721,7 @@ impl Ways {
                 || has(Method::Ocr)
                 || has(Method::Hybrid),
             pictures: has(Method::Picture),
+            only_files: asked.iter().all(|way| *way == Method::Files),
             // One way alone was never told apart, and what is known of it stays known.
             mark: match (asked.len() > 1 || has(Method::Picture), screens) {
                 (false, false) => String::new(),
@@ -916,10 +917,13 @@ fn sync(args: SyncArgs) -> Result<()> {
         let _ = std::fs::remove_dir_all(&copies);
         match outcome {
             Ok(read) => {
-                report("finished", serde_json::json!({ "chats": read }));
-                return Ok(());
+                // The other ways that were asked for come after it.
+                if ways.only_files || !has(Method::Files) {
+                    report("finished", serde_json::json!({ "chats": read }));
+                    return Ok(());
+                }
             }
-            Err(error) if has(Method::Files) => return Err(error),
+            Err(error) if ways.only_files => return Err(error),
             Err(error) => report("note", serde_json::json!({ "text": format!("{error:#}") })),
         }
     } else if has(Method::Files) {

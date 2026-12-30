@@ -4,7 +4,7 @@ import { api, ImportResult } from '../api';
 import { useApp } from '../AppContext';
 import { errorMessage } from '../lib/format';
 
-/** Drop zone for `.txt` files exported by LINE. */
+/** Drop zone for `.txt` files exported by LINE, and the `.json` of a program that reads its window. */
 export function ImportWidget({ onImported }: { onImported: () => Promise<void> }) {
   const { t, run, openChat } = useApp();
   const [customTitle, setCustomTitle] = useState('');
@@ -38,6 +38,20 @@ export function ImportWidget({ onImported }: { onImported: () => Promise<void> }
     setImporting(false);
   };
 
+  const outcome = (r: ImportResult) =>
+    [
+      r.appended_count > 0
+        ? t.importAdded.replace('{n}', String(r.appended_count))
+        : t.importNothingNew,
+      r.differing_count ? t.importDiffer.replace('{n}', String(r.differing_count)) : '',
+      r.not_in_source_count
+        ? t.importNotInFile.replace('{n}', String(r.not_in_source_count))
+        : '',
+      r.left_out_count ? t.importLeftOut.replace('{n}', String(r.left_out_count)) : '',
+    ]
+      .filter(Boolean)
+      .join(t.listComma);
+
   return (
     <div className="card">
       <h3 style={{ marginTop: 0, marginBottom: 6 }}>{t.quickImportTitle}</h3>
@@ -53,6 +67,7 @@ export function ImportWidget({ onImported }: { onImported: () => Promise<void> }
           placeholder={t.optionalTitlePlaceholder}
         />
       </div>
+      <p style={{ color: 'var(--text-muted)', fontSize: 13, marginTop: 0 }}>{t.importAdvice}</p>
       <div
         className={`dropzone ${isDragging ? 'dragging' : ''}`}
         onDragOver={(e) => {
@@ -74,7 +89,7 @@ export function ImportWidget({ onImported }: { onImported: () => Promise<void> }
         <input
           ref={fileInputRef}
           type="file"
-          accept=".txt,text/plain"
+          accept=".txt,.json,text/plain,application/json"
           multiple
           style={{ display: 'none' }}
           onChange={(e) => {
@@ -103,10 +118,11 @@ export function ImportWidget({ onImported }: { onImported: () => Promise<void> }
               }}
             >
               <div>
-                <strong>{r.chat_title}</strong> — {t.parsedLabel} {r.parsed_count} ·{' '}
-                {t.appendedLabel} <strong>{r.appended_count}</strong> · {t.dupLabel}{' '}
-                {r.duplicate_count}
-                {r.backfilled_count > 0 && ` · ${t.backfilledLabel} ${r.backfilled_count}`}
+                <strong>{r.chat_title}</strong> — {outcome(r)}
+                <div style={{ color: 'var(--text-muted)', marginTop: 2 }}>
+                  {t.parsedLabel} {r.parsed_count} · {t.dupLabel} {r.duplicate_count}
+                  {r.backfilled_count > 0 && ` · ${t.backfilledLabel} ${r.backfilled_count}`}
+                </div>
               </div>
               <button
                 className="btn btn-sm"

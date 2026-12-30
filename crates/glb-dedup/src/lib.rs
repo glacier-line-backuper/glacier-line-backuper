@@ -13,12 +13,15 @@
 
 mod anchor;
 mod fingerprint;
+mod leftovers;
+mod people;
 mod txt_merge;
 
 use anchor::{detect_unsent_in_anchor, find_anchor_cut, tail_window};
 use chrono::{DateTime, FixedOffset};
-use fingerprint::{Fingerprint, OccurrenceMatch, fingerprint, minute_key};
+use fingerprint::{Fingerprint, OccurrenceMatch, content_key, fingerprint, minute_key};
 use glb_model::{MessageRecord, MessageSource, MessageType};
+pub use people::People;
 use std::collections::HashSet;
 
 /// What identifies a message whatever collector recorded it (its minute, sender and content),
@@ -45,6 +48,16 @@ pub struct DedupOutcome {
     pub duplicate_count: usize,
     /// `seq` numbers in `existing` that were previously backed up intact and later unsent in LINE.
     pub newly_unsent_seqs: Vec<u64>,
+    /// Incoming messages that are stored already, each with its index in `existing`: another
+    /// source may say something else of them.
+    pub matched: Vec<(MessageRecord, usize)>,
+    /// For each entry of `matched`, its index in the original `incoming` sequence.
+    pub matched_from: Vec<usize>,
+    /// Which names stand for one person.
+    pub people: People,
+    /// Incoming messages that were neither stored nor recognised, because the two sides do not
+    /// fit together at all. The user has to be told.
+    pub left_out: usize,
 }
 
 impl DedupOutcome {
@@ -120,6 +133,22 @@ pub fn has_anchor_overlap(existing: &[MessageRecord], incoming: &[MessageRecord]
     let tail_fps = fingerprints(tail);
     let has_unsent_notice = incoming.iter().any(is_unsent_system_notice);
     find_anchor_cut(&tail_fps, &fingerprints(incoming), has_unsent_notice).is_some()
+}
+
+/// Whether what a source read is of the chat that is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fit {
+    /// The two have messages in common, or most of their words though not at the same time (a
+    /// clock of another time zone).
+    Same,
+    /// They cover different times, or too little to tell.
+    Unknown,
+    /// They cover the same time with other messages.
+    Other,
+}
+
+pub fn fit(existing: &[MessageRecord], incoming: &[MessageRecord]) -> Fit {
+    txt_merge::fit(existing, incoming)
 }
 
 /// Verify that `incoming` (from a `.txt` import or deep-scroll retry) genuinely bridges a
@@ -205,7 +234,10 @@ pub fn align_and_dedup(existing: &[MessageRecord], incoming: Vec<MessageRecord>)
     // No overlap found: add everything newer than the history. Timestamps may only be precise to
     // the minute, so messages in the very last minute are compared by content instead of by time.
     let last_minute = existing.iter().map(minute_key).max().unwrap_or(i64::MIN);
-    let mut matches = OccurrenceMatch::new(existing, &incoming);
+    let matches = OccurrenceMatch::new(existing, &incoming);
+    let mut unmatched: Vec<usize> = (0..existing.len())
+        .filter(|&e| minute_key(&existing[e]) == last_minute && !matches.is_existing_matched(e))
+        .collect();
     let keep: Vec<bool> = incoming
         .iter()
         .enumerate()
@@ -215,11 +247,34 @@ pub fn align_and_dedup(existing: &[MessageRecord], incoming: Vec<MessageRecord>)
                 && (minute > last_minute
                     || (minute == last_minute
                         && matches.existing_for(idx).is_none()
-                        && !matches.take_equivalent(existing, m)))
+                        && !take_equivalent(&mut unmatched, &matches, existing, m)))
         })
         .collect();
     DedupOutcome::append_only(existing, incoming, |idx, _| keep[idx])
 }
 
+/// Consume an unmatched stored message from the same minute that is evidently the same message
+/// recorded differently: equal content under another name of the same sender (e.g. a renamed
+/// contact), or the same kind of non-text message.
+fn take_equivalent(
+    unmatched: &mut Vec<usize>,
+    matches: &OccurrenceMatch,
+    existing: &[MessageRecord],
+    msg: &MessageRecord,
+) -> bool {
+    let found = unmatched.iter().position(|&idx| {
+        let other = &existing[idx];
+        matches.may_be_same_sender(other, msg)
+            && (content_key(other) == content_key(msg)
+                || (msg.msg_type != MessageType::Text && other.msg_type == msg.msg_type))
+    });
+    if let Some(pos) = found {
+        unmatched.remove(pos);
+    }
+    found.is_some()
+}
+
+#[cfg(test)]
+mod sources_tests;
 #[cfg(test)]
 mod tests;

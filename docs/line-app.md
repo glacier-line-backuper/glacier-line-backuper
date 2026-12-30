@@ -105,7 +105,7 @@ adb -s 127.0.0.1:5556 install-multiple base.apk split_config.arm64_v8a.apk split
 
 以下是 `glb-line-reader` 指令列的用法。
 
-- **多種方法**：`--method export,screen,picture` 這樣用逗號寫幾種，同一個聊天就會用每種方法各讀一次，每一份是獨立的讀取結果，各自回報。可以一起用的是 `auto`、`export`、`screen`、`picture`。其中一種失敗不影響其他幾種。
+- **多種方法**：`--method export,screen,picture` 這樣用逗號寫幾種，同一個聊天就會用每種方法各讀一次，每一份是獨立的讀取結果，各自回報。可以一起用的是 `auto`、`export`、`screen`、`picture`，以及 Android 的 `files`。其中一種失敗不影響其他幾種。
 - **保留畫面**：加上 `--keep-screens`，讀取時的聊天畫面會存成 PNG，放在讀取結果旁邊的資料夾，每則訊息記著自己出現在哪幾張。這些圖就是看得懂的聊天內容，不需要時請刪除。以 LINE 自己匯出的文字檔備份的聊天沒有這些畫面。
 - **未讀的聊天**：預設不開啟，因為一打開 LINE 就會標成已讀；結束時會回報留下幾個。要連未讀的一起讀，加上 `--with-unread`。
 - **讀不到最前面時**：讀取結果會寫明讀回到哪一天，以及停下的原因（時間到、使用者停止、LINE 的記憶體快用完、聊天離開畫面……）；接不上的地方會記數，不會當成完整的聊天。`--chat-seconds` 限制每個聊天讀多久。

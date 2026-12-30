@@ -19,6 +19,7 @@ import {
   demoRemoteChats,
   SELF_NAMES,
 } from './data';
+import { sourcesDiffer } from '../lib/readings';
 
 const BACKUP_DIR = '~/Documents/GLB';
 const RETENTION_DAYS = 30;
@@ -128,6 +129,8 @@ function summary(chat: DemoChat): ChatSummary {
     message_count: shown.length,
     last_message_at: last?.timestamp ?? null,
     last_message_preview: last ? (last.text ?? `[${last.type}]`) : null,
+    differing_count: shown.filter(sourcesDiffer).length,
+    coverage: chat.coverage ?? null,
   };
 }
 
@@ -420,6 +423,9 @@ export function demoRequest(pathWithQuery: string, method: string, body: unknown
       if (data.stop_backup) collector.config.excluded_chat_titles.push(chat.info.title);
       return meta;
     }
+  }
+  if ((m = path.match(/^\/chats\/([^/]+)\/readings$/))) {
+    return { runs: [], differing: visible(find(m[1])).filter(sourcesDiffer) };
   }
   if ((m = path.match(/^\/chats\/([^/]+)\/messages$/)) && method === 'GET') {
     return window(visible(find(m[1])), query);

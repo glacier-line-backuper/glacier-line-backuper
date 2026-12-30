@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "kdf": "pbkdf2-hmac-sha256",
+  "iterations": 210000,
+  "salt_b64": "aYHMc7GUnvzPD0VkcEqoiQ==",
+  "verifier_b64": "R0xCRTFrVFUXKxNnZuuRbQUH5pqS8TVA2EQhf47A7x21zSr7zintS/ww92lQMplni0x+pIdM"
+}

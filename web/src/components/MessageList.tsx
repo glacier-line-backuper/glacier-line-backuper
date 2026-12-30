@@ -1,11 +1,27 @@
 import { FileText, Trash2 } from 'lucide-react';
 import { memo, ReactNode, useState } from 'react';
-import { buildAvatarUrl, buildMediaUrl, MediaAttachment, MessageRecord } from '../api';
+import {
+  buildAvatarUrl,
+  buildMediaUrl,
+  MediaAttachment,
+  MessageRecord,
+  ReadingGap,
+} from '../api';
 import { useApp } from '../AppContext';
 import { saveMedia } from '../lib/download';
-import { formatBytes, formatTimeOnly } from '../lib/format';
+import { formatBytes, formatTimeOnly, formatTimestamp } from '../lib/format';
 import { mediaFileName, toMediaRef } from '../lib/media';
+import {
+  asReadBy,
+  isSenderTold,
+  isTimeTold,
+  methodName,
+  methodsOf,
+  ReadingView,
+  sourcesDiffer,
+} from '../lib/readings';
 import { LinkifiedText } from './RichText';
+import { ScreensButton, Versions } from './Versions';
 
 const ATTACHABLE_TYPES = ['image', 'video', 'gif', 'audio', 'file'];
 
@@ -26,6 +42,9 @@ interface MessageListProps {
   /** Set while messages are being picked for deletion: a click on a message then ticks it. */
   selectedIds?: ReadonlySet<string> | null;
   onToggleSelect?: (messageId: string) => void;
+  view: ReadingView;
+  /** Where no source has read what lies between two messages. */
+  gaps: ReadingGap[];
 }
 
 export const MessageList = memo(function MessageList({
@@ -38,7 +57,10 @@ export const MessageList = memo(function MessageList({
   onJumpToReply,
   selectedIds,
   onToggleSelect,
+  view,
+  gaps,
 }: MessageListProps) {
+  const { t } = useApp();
   const self = selfName.trim();
   const byId = new Map(messages.map((m) => [m.id, m]));
   const rows: ReactNode[] = [];
@@ -50,7 +72,24 @@ export const MessageList = memo(function MessageList({
   };
 
   for (let idx = 0; idx < messages.length; idx++) {
-    const m = messages[idx];
+    const stored = messages[idx];
+    // What one source told, where only that one is asked for.
+    const single = view !== 'merge' && view !== 'side_by_side';
+    const reading = single
+      ? stored.readings?.find((r) => r.source.method === view)
+      : undefined;
+    const m = reading ? asReadBy(stored, reading) : stored;
+    const absent = single && !methodsOf(stored).includes(view);
+    const missing = prev && gapBetween(gaps, prev, stored);
+    if (missing) {
+      rows.push(
+        <div key={`gap-${m.seq}`} className="msg-gap" role="note">
+          {t.gapHere
+            .replace('{from}', formatTimestamp(missing.after))
+            .replace('{to}', formatTimestamp(missing.before))}
+        </div>
+      );
+    }
     const date = m.timestamp.slice(0, 10);
     if (date !== prev?.timestamp.slice(0, 10)) {
       rows.push(
@@ -64,14 +103,17 @@ export const MessageList = memo(function MessageList({
     const isGrouped =
       prev !== null &&
       prev.type !== 'system' &&
-      ((isSelf && prevIsSelf) || prev.sender.display_name === m.sender.display_name) &&
+      !missing &&
+      ((isSelf && prevIsSelf) || (isSenderTold(m) && prev.sender.display_name === m.sender.display_name)) &&
       prev.timestamp.slice(0, 16) === m.timestamp.slice(0, 16);
     prev = m;
 
     rows.push(
       m.type === 'system' ? (
         <div key={m.seq} id={`msg-seq-${m.seq}`} className="msg-system">
-          {formatTimeOnly(m.timestamp)} · {m.text}
+          {isTimeTold(m) && `${formatTimeOnly(m.timestamp)} · `}
+          {m.text}
+          <ScreensButton message={m} />
         </div>
       ) : (
         <MessageRow
@@ -87,12 +129,30 @@ export const MessageList = memo(function MessageList({
           onJumpToReply={onJumpToReply}
           selected={selectedIds ? selectedIds.has(m.id) : undefined}
           onToggleSelect={onToggleSelect}
+          sideBySide={view === 'side_by_side'}
+          absentFrom={absent ? methodName(view, t) : undefined}
         />
       )
     );
   }
   return rows;
 });
+
+/** The gap that lies between two messages that follow each other, if one does. */
+function gapBetween(
+  gaps: ReadingGap[],
+  earlier: MessageRecord,
+  later: MessageRecord
+): ReadingGap | undefined {
+  if (gaps.length === 0) return undefined;
+  const from = Date.parse(earlier.timestamp);
+  const to = Date.parse(later.timestamp);
+  return gaps.find((gap) => {
+    const after = Date.parse(gap.after);
+    const before = Date.parse(gap.before);
+    return from <= after && to >= before && (to > after || from < before || after === before);
+  });
+}
 
 interface ResolvedReply {
   quote: string;
@@ -177,10 +237,14 @@ interface MessageRowProps {
   /** `undefined` outside selection mode. */
   selected?: boolean;
   onToggleSelect?: (messageId: string) => void;
+  /** Show every version of a message the sources disagree on. */
+  sideBySide: boolean;
+  /** The one source that is shown does not have this message. */
+  absentFrom?: string;
 }
 
 function MessageRow({
-  message: m,
+  message: stored,
   reply,
   hasAvatar,
   isSelf,
@@ -191,8 +255,15 @@ function MessageRow({
   onJumpToReply,
   selected,
   onToggleSelect,
+  sideBySide,
+  absentFrom,
 }: MessageRowProps) {
   const { t } = useApp();
+  const [version, setVersion] = useState<number | null>(null);
+  const differs = sideBySide && sourcesDiffer(stored);
+  const chosen = differs && version !== null ? stored.readings?.[version] : undefined;
+  const m = chosen ? asReadBy(stored, chosen) : stored;
+  const senderName = isSenderTold(m) ? m.sender.display_name : t.unknownSender;
   const [avatarFailed, setAvatarFailed] = useState(false);
   const classes = ['msg-row'];
   if (isSelf) classes.push('self');
@@ -201,7 +272,8 @@ function MessageRow({
   const selecting = selected !== undefined;
   if (selecting) classes.push('selecting');
   if (selected) classes.push('selected');
-  const [initial = '?'] = m.sender.display_name.trim();
+  if (absentFrom) classes.push('absent');
+  const [initial = '?'] = isSenderTold(m) ? m.sender.display_name.trim() : '?';
 
   return (
     <div
@@ -243,7 +315,9 @@ function MessageRow({
         ))}
       <div className="msg-body-col">
         {!isSelf && !isGrouped && (
-          <div className="msg-sender-header">{m.sender.display_name}</div>
+          <div className={`msg-sender-header ${isSenderTold(m) ? '' : 'untold'}`}>
+            {senderName}
+          </div>
         )}
         <div className="bubble-line">
           <div className="msg-bubble">
@@ -278,9 +352,14 @@ function MessageRow({
             )}
           </div>
           <div className="msg-side-time">
-            <div>{formatTimeOnly(m.timestamp)}</div>
+            {isTimeTold(m) ? (
+              <div>{formatTimeOnly(m.timestamp)}</div>
+            ) : (
+              <div title={t.unknownTime}>--:--</div>
+            )}
             <div style={{ opacity: 0.65 }}>#{m.seq}</div>
           </div>
+          {!selecting && <ScreensButton message={stored} />}
           {!selecting && (
           <button
             type="button"
@@ -294,6 +373,10 @@ function MessageRow({
           )}
         </div>
         {m.unsent && <div className="unsent-pill">{t.unsentBadge}</div>}
+        {absentFrom && (
+          <div className="absent-note">{t.notInSource.replace('{source}', absentFrom)}</div>
+        )}
+        {differs && <Versions message={stored} shown={version} onShow={setVersion} />}
       </div>
     </div>
   );

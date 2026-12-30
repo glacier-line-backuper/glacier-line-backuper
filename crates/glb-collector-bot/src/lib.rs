@@ -313,6 +313,7 @@ fn convert_event(event: WebhookEvent) -> Option<(ChatInfo, IncomingMessage)> {
             || serde_json::json!({ "packageId": msg.package_id, "stickerId": msg.sticker_id }),
         ),
         deleted_at: None,
+        readings: Vec::new(),
     };
     let incoming = IncomingMessage {
         record,

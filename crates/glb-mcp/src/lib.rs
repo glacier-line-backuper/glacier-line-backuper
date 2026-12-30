@@ -7,7 +7,7 @@
 //! - **Streamable HTTP transport** (`POST /api/mcp`) authenticated by `glb-api` token.
 
 use anyhow::{Context, Result};
-use glb_model::MessageRecord;
+use glb_model::{ChatCoverage, MessageRecord};
 use glb_store::{BackupStore, MessageWindow, SearchFilter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -369,7 +369,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "list_chats",
-            "description": "List backed-up LINE chat rooms (1-on-1 friends and groups) ordered by most recent activity, optionally filtered by chat title.",
+            "description": "List backed-up LINE chat rooms (1-on-1 friends and groups) ordered by most recent activity, optionally filtered by chat title. Says of a chat that was not read whole how far back it goes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -415,7 +415,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "get_chat_messages",
-            "description": "Read chronological messages (oldest to newest) from a specific LINE chat room for summarization, translation, meeting notes, or context around a message sequence number.",
+            "description": "Read chronological messages (oldest to newest) from a specific LINE chat room for summarization, translation, meeting notes, or context around a message sequence number. Where the sources of the backup disagree on a message, the other versions follow it; `--:--` is an unknown time and 未知的傳送者 an unknown sender.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -517,9 +517,17 @@ fn call_tool(store: &BackupStore, name: &str, args: &Value) -> Result<String> {
                     .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
                     .unwrap_or_else(|| "-".to_string());
                 let preview = c.last_message_preview.unwrap_or_default();
+                let coverage = c.coverage.as_ref().and_then(coverage_note);
                 lines.push(format!(
-                    "- [{}] {} ({}, {} 人, {} 則訊息, 最後訊息: {}) — {}",
-                    c.chat_id, c.title, kind, c.member_count, c.message_count, last_ts, preview
+                    "- [{}] {} ({}, {} 人, {} 則訊息, 最後訊息: {}{}) — {}",
+                    c.chat_id,
+                    c.title,
+                    kind,
+                    c.member_count,
+                    c.message_count,
+                    last_ts,
+                    coverage.map(|note| format!(", {note}")).unwrap_or_default(),
+                    preview
                 ));
                 if lines.len() >= limit {
                     break;
@@ -635,8 +643,13 @@ fn call_tool(store: &BackupStore, name: &str, args: &Value) -> Result<String> {
                 .iter()
                 .map(|m| m.display_name.as_str())
                 .collect();
+            let coverage = ChatCoverage::of(&store.reading_runs(chat_id)?)
+                .as_ref()
+                .and_then(coverage_note)
+                .map(|note| format!("完整度：{note}\n"))
+                .unwrap_or_default();
             let header = format!(
-                "聊天室：{} ({})\n成員：{}\n訊息數：{} 則（依時間由舊到新排列）\n---",
+                "聊天室：{} ({})\n成員：{}\n{coverage}訊息數：{} 則（依時間由舊到新排列）\n---",
                 chat.title,
                 chat.chat_id,
                 members.join("、"),
@@ -735,12 +748,77 @@ fn call_tool(store: &BackupStore, name: &str, args: &Value) -> Result<String> {
     }
 }
 
+/// What is missing of a chat, or nothing where it was read whole.
+fn coverage_note(coverage: &ChatCoverage) -> Option<String> {
+    let mut notes = Vec::new();
+    if !coverage.whole {
+        notes.push(match coverage.read_back_to {
+            Some(day) => format!("不完整，只讀回到 {}", day.format("%Y-%m-%d")),
+            None => "不完整".to_string(),
+        });
+    }
+    let gaps = coverage.gaps.len() + coverage.gaps_elsewhere;
+    if gaps > 0 {
+        let places: Vec<String> = coverage
+            .gaps
+            .iter()
+            .take(5)
+            .map(|gap| {
+                format!(
+                    "{} → {}",
+                    gap.after.format("%Y-%m-%d %H:%M"),
+                    gap.before.format("%Y-%m-%d %H:%M")
+                )
+            })
+            .collect();
+        notes.push(
+            format!("可能有 {gaps} 處缺漏 {}", places.join("；"))
+                .trim_end()
+                .to_string(),
+        );
+    }
+    (!notes.is_empty()).then(|| notes.join("，"))
+}
+
+/// The versions of the sources that say something else than the message.
+fn other_versions(m: &MessageRecord) -> String {
+    let versions: Vec<String> = m
+        .readings
+        .iter()
+        .filter(|reading| reading.differs())
+        .map(|reading| {
+            let mut parts = Vec::new();
+            if let Some(at) = reading.timestamp {
+                parts.push(at.format("%H:%M").to_string());
+            }
+            if let Some(sender) = &reading.sender {
+                parts.push(sender.display_name.clone());
+            }
+            match (&reading.text, reading.msg_type) {
+                (Some(text), _) => parts.push(text.clone()),
+                (None, Some(kind)) => parts.push(format!("[{}]", kind.as_str())),
+                _ => {}
+            }
+            format!("{}：{}", reading.source.method.as_str(), parts.join(" "))
+        })
+        .collect();
+    if versions.is_empty() {
+        String::new()
+    } else {
+        format!(" [來源不同 {}]", versions.join("；"))
+    }
+}
+
 fn format_message_line(
     chat_title: Option<&str>,
     m: &MessageRecord,
     include_chat_id: bool,
 ) -> String {
-    let ts = m.timestamp.format("%Y-%m-%d %H:%M");
+    let ts = m.timestamp.format(if m.time_is_told() {
+        "%Y-%m-%d %H:%M"
+    } else {
+        "%Y-%m-%d --:--"
+    });
     let prefix = match (chat_title, include_chat_id) {
         (Some(title), true) => format!("[{} ({}) #{} {}]", title, m.chat_id, m.seq, ts),
         (Some(title), false) => format!("[{} #{} {}]", title, m.seq, ts),
@@ -761,9 +839,14 @@ fn format_message_line(
         .as_ref()
         .map(|att| format!(" [附件: {}]", att.path))
         .unwrap_or_default();
+    let sender = if m.sender_is_told() {
+        m.sender.display_name.as_str()
+    } else {
+        "未知的傳送者"
+    };
     format!(
-        "{prefix} {}{unsent}{reply}: {body}{media_note}",
-        m.sender.display_name
+        "{prefix} {sender}{unsent}{reply}: {body}{media_note}{}",
+        other_versions(m)
     )
 }
 
@@ -819,6 +902,7 @@ mod tests {
                     source: MessageSource::ChromeExt,
                     raw: None,
                     deleted_at: None,
+                    readings: Vec::new(),
                 }],
             )
             .unwrap();
@@ -896,6 +980,56 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(convo_text.contains("Alice: 下週二下午三點確認官網與 MCP 上線"));
+    }
+
+    #[test]
+    fn what_is_unknown_or_differs_is_said_so() {
+        use glb_model::{Reading, ReadingGap, ReadingMethod, UNKNOWN_SENDER_ID, Untold};
+        let at = |text: &str| chrono::DateTime::parse_from_rfc3339(text).unwrap();
+        let mut message: MessageRecord = serde_json::from_value(json!({
+            "format_version": 1, "id": "m", "chat_id": "c", "seq": 3,
+            "timestamp": "2026-03-14T07:01:00+08:00", "timestamp_precision": "minute",
+            "sender": { "id": "a", "display_name": "小安" }, "type": "text", "text": "到了",
+            "media": null, "reply_to": null, "unsent": false, "edited": false, "reactions": [],
+            "source": "txt-import"
+        }))
+        .unwrap();
+        assert_eq!(
+            format_message_line(None, &message, false),
+            "[#3 2026-03-14 07:01] 小安: 到了"
+        );
+        let mut seen = Reading::new(ReadingMethod::Recognition.into(), None);
+        seen.text = Some("到子".into());
+        message.readings = vec![Reading::new(ReadingMethod::TxtExport.into(), None), seen];
+        assert!(
+            format_message_line(None, &message, false)
+                .ends_with("到了 [來源不同 recognition：到子]")
+        );
+        let mut untold = Reading::new(ReadingMethod::UiTree.into(), None);
+        untold.untold = vec![Untold::Time, Untold::Sender];
+        message.readings = vec![untold];
+        message.sender = Sender {
+            id: UNKNOWN_SENDER_ID.into(),
+            display_name: String::new(),
+        };
+        assert_eq!(
+            format_message_line(None, &message, false),
+            "[#3 2026-03-14 --:--] 未知的傳送者: 到了"
+        );
+        let note = coverage_note(&ChatCoverage {
+            whole: false,
+            read_back_to: Some(at("2026-03-13T21:04:00+08:00")),
+            ended: None,
+            gaps: vec![ReadingGap {
+                after: at("2026-03-13T22:00:00+08:00"),
+                before: at("2026-03-14T07:00:00+08:00"),
+            }],
+            gaps_elsewhere: 1,
+        });
+        assert_eq!(
+            note.unwrap(),
+            "不完整，只讀回到 2026-03-13，可能有 2 處缺漏 2026-03-13 22:00 → 2026-03-14 07:00"
+        );
     }
 
     #[test]

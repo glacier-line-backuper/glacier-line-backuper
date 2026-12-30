@@ -1,6 +1,7 @@
 import {
   Archive,
   Download,
+  Layers,
   ListChecks,
   PanelRight,
   Paperclip,
@@ -8,12 +9,13 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import { api, ChatInfo, MessageRecord } from '../api';
+import { api, ChatInfo, MessageRecord, ReadingMethod } from '../api';
 import { useApp } from '../AppContext';
 import { SelfNames } from '../hooks/useSelfNames';
 import { ConfirmDialog } from './ConfirmDialog';
 import { DataExportMenu } from './DataExportMenu';
 import { saveChatZip, saveText } from '../lib/download';
+import { methodName, ReadingView } from '../lib/readings';
 
 interface ChatToolbarProps {
   info: ChatInfo;
@@ -29,6 +31,11 @@ interface ChatToolbarProps {
   /** Messages are being picked for deletion. */
   selecting: boolean;
   onToggleSelecting: () => void;
+  view: ReadingView;
+  onView: (view: ReadingView) => void;
+  /** The ways this chat was read; with one there is nothing to choose. */
+  methods: ReadingMethod[];
+  differing: number;
 }
 
 export function ChatToolbar({
@@ -43,6 +50,10 @@ export function ChatToolbar({
   onDelete,
   selecting,
   onToggleSelecting,
+  view,
+  onView,
+  methods,
+  differing,
 }: ChatToolbarProps) {
   const { t, download } = useApp();
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -108,6 +119,29 @@ export function ChatToolbar({
             ))}
           </select>
         </label>
+
+        {methods.length > 1 && (
+          <label className="self-select">
+            <Layers size={14} />
+            <span>{t.viewLabel}</span>
+            <select
+              className="select"
+              value={view}
+              onChange={(e) => onView(e.target.value as ReadingView)}
+            >
+              <option value="merge">{t.viewMerged}</option>
+              <option value="side_by_side">
+                {t.viewSideBySide}
+                {differing > 0 ? ` (${differing})` : ''}
+              </option>
+              {methods.map((method) => (
+                <option key={method} value={method}>
+                  {t.viewOnly.replace('{source}', methodName(method, t))}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
 
         {firstSeqByDate.length > 1 && (
           <select

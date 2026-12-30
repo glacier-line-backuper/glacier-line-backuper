@@ -1,5 +1,6 @@
 //! Chats, messages, search, import and export.
 
+use super::transcripts::{Origin, Transcript, store_transcript};
 use super::{SaveToDownloadsResponse, attachment_disposition, non_blank};
 use crate::error::ApiError;
 use crate::{AppState, blocking};
@@ -9,9 +10,12 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
-use chrono::NaiveDate;
+use chrono::{FixedOffset, Local, NaiveDate};
 use glb_collector_txt::{ParseOptions, parse_line_txt};
-use glb_model::{ChatInfo, ChatLinkItem, ChatSummary, ImportResult, MessageRecord, SearchHit};
+use glb_model::{
+    ChatInfo, ChatLinkItem, ChatSummary, ImportResult, MessageRecord, Reading, ReadingMethod,
+    ReadingRun, ReadingSource, SearchHit,
+};
 use glb_store::{BackupStore, DataExportFormat, DateRange, MessageWindow, SearchFilter};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -68,6 +72,30 @@ pub(crate) async fn messages(
         })
         .await?;
     Ok(Json(messages))
+}
+
+/// What is known of the readings of a chat: which source read it when and how far, and the
+/// messages the sources disagree on.
+#[derive(Serialize)]
+pub(crate) struct ChatReadings {
+    runs: Vec<ReadingRun>,
+    differing: Vec<MessageRecord>,
+}
+
+pub(crate) async fn readings(
+    State(state): State<AppState>,
+    Path(chat_id): Path<String>,
+) -> Result<Json<ChatReadings>, ApiError> {
+    Ok(Json(
+        state
+            .with_store(move |store| {
+                Ok(ChatReadings {
+                    runs: store.reading_runs(&chat_id)?,
+                    differing: store.differing_messages(&chat_id, 2000)?,
+                })
+            })
+            .await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -135,27 +163,93 @@ pub(crate) async fn import_txt(
     Ok(Json(import_transcript(&state, req).await?))
 }
 
-/// Take a chat transcript in one of LINE's text formats into the backup: only messages that are
-/// not there yet are added. Used for files the user imports and for what the reader of the LINE
-/// app hands over.
+/// Take a chat transcript into the backup, in one of LINE's text formats or in that of a program
+/// that reads the window: only messages that are not there yet are added, and of the others it
+/// is noted what this source says. Used for files the user imports and for what the reader of
+/// the LINE app hands over.
 pub(crate) async fn import_transcript(
     state: &AppState,
     req: ImportTxtRequest,
 ) -> Result<ImportResult, ApiError> {
+    let collector = state.collector();
+    if Transcript::is_one(&req.content) {
+        let own_name = non_blank(collector.status().config.self_display_name);
+        let transcript = Transcript::parse(&req.content)
+            .map_err(|error| ApiError::from(error).into_bad_request())?;
+        let origin = Origin {
+            own_name,
+            title: non_blank(req.chat_title),
+            clock: clock_of(req.utc_offset_minutes),
+            just_read: false,
+            screens: Vec::new(),
+        };
+        return state
+            .with_store(move |store| {
+                let (result, existing, records) = store_transcript(store, &transcript, origin)?;
+                collector.resolve_history_gaps_verified(&result.chat_id, &existing, &records);
+                Ok(result)
+            })
+            .await;
+    }
     let store = state.store();
-    let parsed = blocking(move || parse_import(&store, req))
+    let mut parsed = blocking(move || parse_import(&store, req))
         .await
         .map_err(ApiError::into_bad_request)?;
-    let collector = state.collector();
     state
         .with_store(move |store| {
+            let read_at = Local::now().fixed_offset();
+            let source: ReadingSource = if parsed.incomplete {
+                ReadingMethod::UiTree.into()
+            } else {
+                ReadingMethod::TxtExport.into()
+            };
+            if parsed.incomplete {
+                for message in &mut parsed.messages {
+                    message.readings = vec![Reading::new(source, Some(read_at))];
+                }
+            }
+            // A chat of the same name may be another one: those without members all have one.
+            let (chat_id, title) = store.chat_for_reading(&parsed.chat.title, &parsed.messages)?;
+            for message in &mut parsed.messages {
+                message.chat_id = chat_id.clone();
+            }
+            parsed.chat.chat_id = chat_id;
+            parsed.chat.title = title;
+
             let existing = store.read_messages_jsonl_on_disk(&parsed.chat.chat_id)?;
-            let imported_for_verify = parsed.messages.clone();
-            let res = store.ingest_chat_messages(parsed.chat, parsed.messages)?;
-            collector.resolve_history_gaps_verified(&res.chat_id, &existing, &imported_for_verify);
+            let records = parsed.messages.clone();
+            let mut res = store.ingest_chat_messages(parsed.chat, parsed.messages)?;
+            collector.resolve_history_gaps_verified(&res.chat_id, &existing, &records);
+            if let (Some(first), Some(last)) = (records.first(), records.last())
+                && res.left_out_count == 0
+            {
+                // Up to the day it was saved the file has everything.
+                let saved = parsed
+                    .saved_on
+                    .and_then(|day| day.and_hms_opt(0, 0, 0))
+                    .and_then(|at| at.and_local_timezone(*last.timestamp.offset()).single());
+                res.coverage = store.record_reading_run(
+                    &res.chat_id,
+                    ReadingRun {
+                        source,
+                        read_at,
+                        from: first.timestamp,
+                        to: saved.map_or(last.timestamp, |saved| saved.max(last.timestamp)),
+                        messages: records.len(),
+                        reached_start: parsed.incomplete.then_some(false),
+                        ended: None,
+                        gaps: Vec::new(),
+                        gaps_elsewhere: 0,
+                    },
+                )?;
+            }
             Ok(res)
         })
         .await
+}
+
+fn clock_of(minutes: Option<i32>) -> Option<FixedOffset> {
+    minutes.and_then(|minutes| FixedOffset::east_opt(minutes * 60))
 }
 
 fn parse_import(
@@ -164,9 +258,7 @@ fn parse_import(
 ) -> Result<glb_collector_txt::ParsedTxtChat> {
     let mut opts = ParseOptions {
         chat_title: non_blank(req.chat_title),
-        tz_offset: req
-            .utc_offset_minutes
-            .and_then(|minutes| chrono::FixedOffset::east_opt(minutes * 60)),
+        tz_offset: clock_of(req.utc_offset_minutes),
         ..Default::default()
     };
     let parsed = parse_line_txt(&req.content, req.filename.as_deref(), &opts)?;

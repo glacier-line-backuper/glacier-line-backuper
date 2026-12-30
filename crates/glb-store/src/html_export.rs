@@ -4,7 +4,10 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use glb_model::{ChatInfo, MediaAttachment, MessageRecord, MessageType, guess_mime_from_filename};
+use glb_model::{
+    ChatInfo, MediaAttachment, MessageRecord, MessageType, Reading, ReadingMethod, ReadingPlatform,
+    guess_mime_from_filename,
+};
 use std::fmt::Write;
 
 const MAX_INLINE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -194,6 +197,14 @@ main {{
   text-decoration: none;
   font-weight: 600;
 }}
+.readings {{
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 4px;
+  max-width: 82%;
+}}
+.readings summary {{ cursor: pointer; }}
+.readings div {{ white-space: pre-wrap; word-break: break-word; margin: 4px 0; }}
 .system-msg {{
   align-items: center;
   text-align: center;
@@ -227,9 +238,14 @@ main {{
             last_date = d;
         }
 
-        let time_str = match m.timestamp_precision {
-            glb_model::TimestampPrecision::Minute => m.timestamp.format("%H:%M").to_string(),
-            _ => m.timestamp.format("%H:%M:%S").to_string(),
+        let time_str = if !m.time_is_told() {
+            // No source said when.
+            "--:--".to_string()
+        } else {
+            match m.timestamp_precision {
+                glb_model::TimestampPrecision::Minute => m.timestamp.format("%H:%M").to_string(),
+                _ => m.timestamp.format("%H:%M:%S").to_string(),
+            }
         };
 
         let body_esc = escape_html(m.text.as_deref().unwrap_or(""));
@@ -245,7 +261,11 @@ main {{
 
         let trimmed_sender = m.sender.display_name.trim();
         let is_self = self_name.is_some_and(|me| me == trimmed_sender || trimmed_sender == "本人");
-        let sender_esc = escape_html(&m.sender.display_name);
+        let sender_esc = if m.sender_is_told() {
+            escape_html(&m.sender.display_name)
+        } else {
+            "未知的傳送者".to_string()
+        };
 
         let resolved_reply = m
             .reply_to
@@ -302,6 +322,7 @@ main {{
             ""
         };
 
+        let readings_html = render_readings(m);
         let search_blob = format!(
             "{} {} {}",
             m.sender.display_name.to_lowercase(),
@@ -323,7 +344,7 @@ main {{
 
         let _ = writeln!(
             html,
-            r#"<div class="msg{self_cls}" data-q="{q}"><div class="msg-header">{header_html}</div><div class="bubble">{reply_html}{media_html}{badge}{body_esc}</div></div>"#,
+            r#"<div class="msg{self_cls}" data-q="{q}"><div class="msg-header">{header_html}</div><div class="bubble">{reply_html}{media_html}{badge}{body_esc}</div>{readings_html}</div>"#,
             q = escape_attr(&search_blob),
         );
     }
@@ -350,6 +371,52 @@ function filterMsgs(q) {
     );
 
     html
+}
+
+/// The versions of a message whose sources disagree, folded away.
+fn render_readings(m: &MessageRecord) -> String {
+    if !m.readings_differ() {
+        return String::new();
+    }
+    let mut html = String::from(r#"<details class="readings"><summary>各來源不同</summary>"#);
+    for reading in &m.readings {
+        let sender = reading.sender.as_ref().unwrap_or(&m.sender);
+        let at = reading.timestamp.unwrap_or(m.timestamp);
+        let text = reading
+            .text
+            .as_deref()
+            .or(m.text.as_deref())
+            .unwrap_or_default();
+        let _ = write!(
+            html,
+            "<div><b>{}</b> {} {}\n{}</div>",
+            escape_html(&source_label(reading)),
+            escape_html(&sender.display_name),
+            at.format("%H:%M"),
+            escape_html(text)
+        );
+    }
+    html.push_str("</details>");
+    html
+}
+
+fn source_label(reading: &Reading) -> String {
+    let method = match reading.source.method {
+        ReadingMethod::TxtExport => "LINE 匯出檔",
+        ReadingMethod::UiTree => "畫面內容",
+        ReadingMethod::Recognition => "畫面辨識",
+        ReadingMethod::LineFiles => "LINE 檔案",
+        ReadingMethod::ChromeExt => "Chrome 擴充功能",
+        ReadingMethod::Bot => "官方帳號",
+        ReadingMethod::Other => "其他來源",
+    };
+    match reading.source.platform {
+        Some(ReadingPlatform::Windows) => format!("{method}（Windows）"),
+        Some(ReadingPlatform::Macos) => format!("{method}（Mac）"),
+        Some(ReadingPlatform::Android) => format!("{method}（Android）"),
+        Some(ReadingPlatform::Ios) => format!("{method}（iPhone）"),
+        _ => method.to_string(),
+    }
 }
 
 fn render_media_tag(

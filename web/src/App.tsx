@@ -158,7 +158,7 @@ export function App() {
   }, [vaultUnlocked, chats, onboarded]);
 
   const openChat = useCallback((chatId: string, seq?: number) => {
-    setChatTarget({ chatId, seq });
+    setChatTarget({ chatId, seq, asked: true });
     setTab('chats');
   }, []);
 
@@ -274,6 +274,7 @@ export function App() {
               encryption={encryption}
               collectorCtl={collectorCtl}
               onOpenAutoBackup={() => setTab('auto')}
+              chats={chatList}
             >
               {importWidget}
             </OverviewPage>
@@ -299,6 +300,7 @@ export function App() {
               onOpenImport={() => setTab('import')}
               refreshKey={refreshKey}
               selfNames={selfNames}
+              readingsMode={collector?.config.readings_mode ?? 'merge'}
               onMessageDeleted={refreshCoreData}
               onChatDeleted={async () => {
                 setChatTarget(null);
@@ -344,6 +346,7 @@ export function App() {
               onBackupDirChanged={handleBackupDirChanged}
               onIndexRebuilt={refreshCoreData}
               onOpenWizard={() => setWizardOpen(true)}
+              collectorCtl={collectorCtl}
             />
           )}
         </main>

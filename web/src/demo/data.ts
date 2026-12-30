@@ -2,7 +2,16 @@
  * Made-up chats for the demo build. Nothing here is a real person, group or conversation, and
  * the pictures are drawn by this file.
  */
-import { ChatInfo, MessageRecord, MessageType, RemoteChatEntry, Sender } from '../api';
+import {
+  ChatCoverage,
+  ChatInfo,
+  MessageRecord,
+  MessageType,
+  Reading,
+  ReadingMethod,
+  RemoteChatEntry,
+  Sender,
+} from '../api';
 
 /** The made-up owner of the backup, in each language. */
 export const SELF_NAMES = { 'zh-TW': '小安', en: 'Alex', ja: '悠', th: 'ปอนด์' } as const;
@@ -83,6 +92,7 @@ interface Extra {
 }
 
 export interface DemoChat {
+  coverage?: ChatCoverage;
   info: ChatInfo;
   messages: MessageRecord[];
 }
@@ -460,7 +470,63 @@ function specs(locale: DemoLocale): ChatSpec[] {
 
 export function buildDemoChats(locale: DemoLocale = 'zh-TW'): DemoChat[] {
   demoMedia.clear();
-  return specs(locale).map(([id, title, isGroup, lines]) => chat(id, title, isGroup, lines));
+  const chats = specs(locale).map(([id, title, isGroup, lines]) => chat(id, title, isGroup, lines));
+  addSources(chats);
+  return chats;
+}
+
+/** One chat that three sources read, and one that was not read whole. */
+function addSources(chats: DemoChat[]) {
+  const reading = (method: ReadingMethod, more: Partial<Reading> = {}): Reading => ({
+    source: { method, platform: 'windows' },
+    read_at: at(0, '03:00'),
+    ...more,
+  });
+  const reunion = chats.find((c) => c.info.chat_id === 'reunion');
+  reunion?.messages.forEach((m, index) => {
+    m.readings = [reading('txt-export'), reading('ui-tree')];
+    // The export was made before the last messages came.
+    if (index >= 11) m.readings.shift();
+    if (index === 2 && m.text) {
+      const path = 'screens/demo/0001.svg';
+      demoMedia.set(path, screenOf(m.sender.display_name, m.text));
+      m.readings.push(
+        reading('recognition', {
+          text: m.text.slice(0, -1),
+          sender: { id: 'u_misread', display_name: `${m.sender.display_name}.` },
+          certainty: 71,
+          screens: [path],
+        })
+      );
+    }
+    if (index === 3 && m.text) {
+      m.readings.push(reading('recognition', { text: m.text.slice(0, 5), cut: true }));
+    }
+  });
+  const landlord = chats.find((c) => c.info.chat_id === 'landlord');
+  if (landlord) {
+    const [first, last] = [landlord.messages[1], landlord.messages[2]];
+    landlord.messages.forEach((m) => (m.readings = [reading('ui-tree')]));
+    landlord.messages[0].readings = [reading('ui-tree', { untold: ['sender'] })];
+    landlord.messages[0].sender = { id: 'unknown', display_name: '' };
+    landlord.coverage = {
+      whole: false,
+      read_back_to: landlord.messages[0].timestamp,
+      ended: 'limit',
+      gaps: [{ after: first.timestamp, before: last.timestamp }],
+      gaps_elsewhere: 0,
+    };
+  }
+}
+
+function screenOf(sender: string, text: string): string {
+  return svgUrl(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="420">` +
+      `<rect width="640" height="420" fill="#8cabd8"/>` +
+      `<text x="40" y="150" font-size="18" fill="#1e293b">${sender}</text>` +
+      `<rect x="36" y="164" rx="16" width="${Math.min(560, 40 + text.length * 26)}" height="52" fill="#fff"/>` +
+      `<text x="54" y="197" font-size="22" fill="#111">${text}</text></svg>`
+  );
 }
 
 /** What the LINE chat list would offer to the automatic backup. */

@@ -77,6 +77,14 @@ impl BackupStore {
                 zip.write_all(&bytes)?;
             }
         }
+        let mut screens: Vec<&str> = crate::readings::screens_of(&messages).into_iter().collect();
+        screens.sort_unstable();
+        for path in screens {
+            if let Ok(Some(bytes)) = self.read_media_bytes(chat_id, path) {
+                zip.start_file(path, media_opts)?;
+                zip.write_all(&bytes)?;
+            }
+        }
         zip.finish()?;
         Ok(Some(format!("{}.zip", sanitize_path_segment(&chat.title))))
     }

@@ -1,29 +1,51 @@
-//! Whole-history merge for TXT imports.
+//! Whole-history merge for TXT imports and for chats read from the screen.
 //!
 //! A TXT export can start years before the first automatically collected message and can cover
 //! periods during which the collector was logged out, so its messages may belong anywhere.
 
 use crate::anchor::{detect_unsent_in_anchor, tail_window};
 use crate::fingerprint::{OccurrenceMatch, minute_key};
-use crate::{DedupOutcome, fingerprints, next_seq};
+use crate::leftovers::pair_leftovers;
+use crate::people::People;
+use crate::{DedupOutcome, Fit, fingerprints, is_unsent_system_notice, next_seq};
 use chrono::{DateTime, FixedOffset};
-use glb_model::MessageRecord;
+use glb_model::{MessageRecord, ReadingMethod};
+use std::collections::HashSet;
 
 const GAP_ANCHOR_WINDOW: usize = 15;
 
+/// Pair what the two sides have in common, first exactly, then on evidence.
+fn match_all(existing: &[MessageRecord], incoming: &[MessageRecord]) -> OccurrenceMatch {
+    let mut matches = OccurrenceMatch::new(existing, incoming);
+    pair_leftovers(existing, incoming, &mut matches);
+    matches
+}
+
 pub(crate) fn merge_txt(existing: &[MessageRecord], incoming: Vec<MessageRecord>) -> DedupOutcome {
     let newly_unsent_seqs = detect_unsent(existing, &incoming);
-    let mut matches = OccurrenceMatch::new(existing, &incoming);
-
+    let matches = match_all(existing, &incoming);
     let first_minute = existing.iter().map(minute_key).min().unwrap_or(i64::MAX);
     let last_minute = existing.iter().map(minute_key).max().unwrap_or(i64::MIN);
     let trusted = overlap_is_trusted(existing, &incoming, &matches);
-    let last_matched = (0..incoming.len())
-        .rev()
-        .find(|&i| matches.existing_for(i).is_some());
+    let people = People::learn((0..incoming.len()).filter_map(|i| {
+        let stored = &existing[matches.existing_for(i)?];
+        Some((&stored.sender, &incoming[i].sender))
+    }));
+
+    // For each incoming message, the place of the next one of the same minute that is stored.
+    let mut next_in_minute: Vec<Option<usize>> = vec![None; incoming.len()];
+    let mut next: Option<(i64, usize)> = None;
+    for idx in (0..incoming.len()).rev() {
+        let minute = minute_key(&incoming[idx]);
+        next_in_minute[idx] = next.filter(|(m, _)| *m == minute).map(|(_, pos)| pos);
+        if let Some(pos) = matches.existing_for(idx) {
+            next = Some((minute, pos));
+        }
+    }
 
     let mut out = DedupOutcome {
         newly_unsent_seqs,
+        people,
         ..DedupOutcome::default()
     };
     let mut backfills: Vec<(usize, usize, MessageRecord)> = Vec::new();
@@ -36,27 +58,22 @@ pub(crate) fn merge_txt(existing: &[MessageRecord], incoming: Vec<MessageRecord>
         if let Some(pos) = matches.existing_for(idx) {
             follow = Some((minute, pos + 1));
             out.duplicate_count += 1;
+            out.matched.push((msg, pos));
+            out.matched_from.push(idx);
             continue;
         }
-
         let outside_history = minute < first_minute || minute > last_minute;
-        let is_new = outside_history
-            || if last_matched.is_some_and(|last| idx > last) {
-                // After the last common message: only skip evident re-recordings.
-                !matches.take_equivalent(existing, &msg)
-            } else {
-                // Inside the common range a stored message of the same sender and minute
-                // without a counterpart is most likely this one, formatted differently.
-                trusted && !matches.take_any_in_minute(existing, &msg)
-            };
-        if !is_new {
-            out.duplicate_count += 1;
+        if !outside_history && !trusted {
+            out.left_out += 1;
             continue;
         }
 
         let position = match follow {
             Some((follow_minute, pos)) if follow_minute == minute => pos,
-            _ => existing.partition_point(|m| minute_key(m) <= minute),
+            // What has no time of its own stands where the source had it.
+            Some((_, pos)) if !msg.time_is_told() => pos,
+            _ => next_in_minute[idx]
+                .unwrap_or_else(|| existing.partition_point(|m| minute_key(m) <= minute)),
         };
         if position >= existing.len() {
             msg.seq = seq;
@@ -75,27 +92,78 @@ pub(crate) fn merge_txt(existing: &[MessageRecord], incoming: Vec<MessageRecord>
     out
 }
 
-/// If most stored messages inside the imported period have no counterpart, the two sources
-/// disagree systematically (another time zone, renamed members, ...). Filling "holes" would then
-/// duplicate the conversation, so only messages outside the stored period may be added.
+pub(crate) fn fit(existing: &[MessageRecord], incoming: &[MessageRecord]) -> Fit {
+    let matches = match_all(existing, incoming);
+    let matched = (0..incoming.len())
+        .filter(|&i| matches.existing_for(i).is_some())
+        .count();
+    if overlap_is_trusted(existing, incoming, &matches) {
+        return if matched > 0 { Fit::Same } else { Fit::Unknown };
+    }
+    let words = |messages: &[MessageRecord]| -> HashSet<String> {
+        messages
+            .iter()
+            .filter_map(|m| m.text.as_deref())
+            .map(glb_model::comparable_text)
+            .filter(|text| text.chars().count() >= 4)
+            .collect()
+    };
+    let (stored, read) = (words(existing), words(incoming));
+    let common = stored.intersection(&read).count();
+    if common * 2 >= stored.len().min(read.len()).max(1) {
+        Fit::Same
+    } else {
+        Fit::Other
+    }
+}
+
+/// If most messages both sources should have, by their time, are not the same, the two disagree
+/// systematically: another time zone, or another chat of the same name. Filling "holes" would
+/// then mix up or duplicate the conversation, so only messages outside the stored period may be
+/// added, and the user is told. A few messages prove nothing and are kept.
 fn overlap_is_trusted(
     existing: &[MessageRecord],
     incoming: &[MessageRecord],
     matches: &OccurrenceMatch,
 ) -> bool {
-    let from = incoming.iter().map(minute_key).min().unwrap_or(i64::MAX);
-    let to = incoming.iter().map(minute_key).max().unwrap_or(i64::MIN);
-    let (mut in_range, mut matched) = (0usize, 0usize);
-    for (idx, msg) in existing.iter().enumerate() {
-        if (from..=to).contains(&minute_key(msg)) {
-            in_range += 1;
-            matched += usize::from(matches.is_existing_matched(idx));
-        }
-    }
-    matched * 2 >= in_range
+    const FEW: usize = 5;
+    let range = |messages: &[MessageRecord]| {
+        let from = messages.iter().map(minute_key).min().unwrap_or(i64::MAX);
+        let to = messages.iter().map(minute_key).max().unwrap_or(i64::MIN);
+        from..=to
+    };
+    let (stored_range, incoming_range) = (range(existing), range(incoming));
+    let stored = existing
+        .iter()
+        .filter(|m| incoming_range.contains(&minute_key(m)))
+        .count();
+    let read = incoming
+        .iter()
+        .filter(|m| stored_range.contains(&minute_key(m)))
+        .count();
+    let matched = (0..incoming.len())
+        .filter(|&i| matches.existing_for(i).is_some())
+        .count();
+    let common = stored.min(read);
+    common < FEW || matched * 2 >= common
 }
 
 fn detect_unsent(existing: &[MessageRecord], incoming: &[MessageRecord]) -> Vec<u64> {
+    // What is read from the screen can have holes. A message is only taken for unsent there if
+    // LINE says that one was, and never from pictures, which are misread.
+    let from_screen = incoming.iter().any(|m| !m.readings.is_empty());
+    let recognized = incoming.iter().any(|m| {
+        m.readings
+            .iter()
+            .any(|r| r.source.method == ReadingMethod::Recognition)
+    });
+    let notices = incoming
+        .iter()
+        .filter(|m| is_unsent_system_notice(m))
+        .count();
+    if recognized || (from_screen && notices == 0) {
+        return Vec::new();
+    }
     let tail = tail_window(existing);
     let tail_start = tail.iter().map(minute_key).min().unwrap_or(i64::MAX);
     let from = incoming
@@ -103,7 +171,11 @@ fn detect_unsent(existing: &[MessageRecord], incoming: &[MessageRecord]) -> Vec<
         .position(|m| minute_key(m) >= tail_start)
         .unwrap_or(incoming.len());
     let recent = &incoming[from..];
-    detect_unsent_in_anchor(tail, &fingerprints(tail), recent, &fingerprints(recent))
+    let unsent = detect_unsent_in_anchor(tail, &fingerprints(tail), recent, &fingerprints(recent));
+    if from_screen && unsent.len() > notices {
+        return Vec::new();
+    }
+    unsent
 }
 
 /// Check whether `incoming` genuinely bridges a `HistoryGap` `(after_ts .. before_ts)` against
@@ -120,7 +192,7 @@ pub(crate) fn is_gap_bridged(
         return false;
     }
 
-    let matches = OccurrenceMatch::new(existing, incoming);
+    let matches = match_all(existing, incoming);
     if !overlap_is_trusted(existing, incoming, &matches) {
         return false;
     }

@@ -1,7 +1,8 @@
+import { CoverageCard } from "../components/CoverageCard";
 import { ServiceEndNotice } from "../components/ServiceEndNotice";
 import { RefreshCw } from "lucide-react";
 import { ReactNode } from "react";
-import { api, EncryptionStatus, SystemStatus } from "../api";
+import { api, ChatSummary, EncryptionStatus, SystemStatus } from "../api";
 import { useApp } from "../AppContext";
 import { CollectorController } from "../hooks/useCollector";
 import { formatBytes, formatTimestamp } from "../lib/format";
@@ -11,6 +12,7 @@ interface OverviewPageProps {
   encryption: EncryptionStatus | null;
   collectorCtl: CollectorController;
   onOpenAutoBackup: () => void;
+  chats: ChatSummary[];
   children: ReactNode;
 }
 
@@ -19,6 +21,7 @@ export function OverviewPage({
   encryption,
   collectorCtl: { collector, runAction },
   onOpenAutoBackup,
+  chats,
   children,
 }: OverviewPageProps) {
   const { t } = useApp();
@@ -207,6 +210,8 @@ export function OverviewPage({
           </button>
         </div>
       </div>
+
+      <CoverageCard chats={chats} />
 
       {children}
     </div>

@@ -11,6 +11,7 @@ mod index;
 mod integrity;
 mod media;
 mod query;
+mod readings;
 mod trash;
 
 pub use archive::{
@@ -30,12 +31,14 @@ use crypto::{ENCRYPTION_META_FILE, VaultCipher, build_new_vault_key};
 use glb_dedup::{DedupOutcome, align_and_dedup, merge_history_slice};
 use glb_model::{
     BackupManifest, ChatInfo, Edition, EncryptionStatus, FORMAT_VERSION, ImportResult,
-    MessageRecord, MessageType, Sender, StorageBreakdown, sniff_mime_from_bytes,
+    MessageRecord, MessageType, Sender, StorageBreakdown, TimestampPrecision,
+    sniff_mime_from_bytes,
 };
 use index::{
-    META_BACKUP_DIR, META_DIRTY, clear_all, clear_chat_messages, get_meta, init_schema,
-    insert_message_row, refresh_chat_aggregates, set_meta, upsert_chat_row,
+    META_BACKUP_DIR, META_DIRTY, clear_all, clear_chat_messages, delete_message_row, get_meta,
+    init_schema, insert_message_row, refresh_chat_aggregates, set_meta, upsert_chat_row,
 };
+use readings::{READINGS_FILE, SCREENS_DIR, index_coverage};
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -46,7 +49,7 @@ use tracing::{info, warn};
 
 /// Bump whenever one-time index/canonical normalization rules are upgraded.
 const META_NORMALIZE_VER: &str = "normalize_ver";
-const CURRENT_NORMALIZE_VER: &str = "2";
+const CURRENT_NORMALIZE_VER: &str = "3";
 
 pub struct BackupStore {
     backup_dir: RwLock<PathBuf>,
@@ -87,6 +90,8 @@ pub struct IngestOutcome {
     /// `(index in the incoming sequence, stored record)` for each newly stored message
     /// (covering both historical backfills and tail appends).
     pub appended: Vec<(usize, MessageRecord)>,
+    /// The id of the stored message each incoming one was recognised as.
+    pub matched_ids: Vec<(usize, String)>,
 }
 
 impl BackupStore {
@@ -441,7 +446,9 @@ impl BackupStore {
             for cdir in dirs {
                 b.jsonl_bytes += file_len(&cdir.join("chat.json"));
                 b.jsonl_bytes += file_len(&cdir.join("messages.jsonl"));
+                b.jsonl_bytes += file_len(&cdir.join(READINGS_FILE));
                 b.media_bytes += dir_bytes(&cdir.join("media"));
+                b.media_bytes += dir_bytes(&cdir.join(SCREENS_DIR));
             }
         }
 
@@ -612,6 +619,18 @@ impl BackupStore {
         };
         let mut log = MessageLog::load(&chat_dir, &self.cipher)?;
         let parsed_count = incoming_messages.len();
+        let read_at = Local::now().fixed_offset();
+        let minute = |m: &MessageRecord| m.timestamp.timestamp().div_euclid(60);
+        let incoming_range = incoming_messages
+            .iter()
+            .map(minute)
+            .min()
+            .unwrap_or(i64::MAX)
+            ..=incoming_messages
+                .iter()
+                .map(minute)
+                .max()
+                .unwrap_or(i64::MIN);
         let mut outcome = dedup_fn(&log.records, incoming_messages);
         trash::drop_purged(&chat_dir, &self.cipher, &mut outcome);
         let unsent_seqs = outcome.newly_unsent_seqs;
@@ -620,6 +639,45 @@ impl BackupStore {
         for m in &mut log.records {
             m.unsent |= unsent_seqs.contains(&m.seq);
         }
+
+        // What this source says of messages that are here already.
+        let people = outcome.people;
+        let mut enriched: Vec<usize> = Vec::new();
+        let mut matched_ids = Vec::with_capacity(outcome.matched.len());
+        let mut differing_count = 0usize;
+        let mut in_source: HashSet<usize> = HashSet::with_capacity(outcome.matched.len());
+        for (from_idx, (mut msg, idx)) in outcome.matched_from.iter().copied().zip(outcome.matched)
+        {
+            let record = &mut log.records[idx];
+            in_source.insert(idx);
+            matched_ids.push((from_idx, record.id.clone()));
+            if msg.readings.is_empty() {
+                msg.readings = msg.all_readings();
+                msg.readings[0].read_at = Some(read_at);
+            }
+            if record.add_readings_of(&msg, |a, b| people.is_same(a, b)) {
+                enriched.push(idx);
+            }
+            differing_count += usize::from(record.readings_differ());
+        }
+        let not_in_source_count = if in_source.is_empty() {
+            0
+        } else {
+            log.records
+                .iter()
+                .enumerate()
+                .filter(|(idx, m)| {
+                    m.deleted_at.is_none()
+                        && m.msg_type != MessageType::System
+                        && incoming_range.contains(&minute(m))
+                        && !in_source.contains(idx)
+                })
+                .count()
+        };
+        let enriched_ids: HashSet<String> = enriched
+            .iter()
+            .map(|&idx| log.records[idx].id.clone())
+            .collect();
 
         let mut existing_auth_ids: HashSet<String> = log
             .records
@@ -676,8 +734,11 @@ impl BackupStore {
             .records
             .last()
             .zip(appended.first())
-            .is_some_and(|(last, first_new)| first_new.timestamp < last.timestamp)
-            || appended.windows(2).any(|w| w[0].timestamp > w[1].timestamp);
+            .is_some_and(|(last, first_new)| is_before(first_new, last))
+            || appended.windows(2).any(|w| is_before(&w[1], &w[0]))
+            // Another source may have told a better time.
+            || (!enriched.is_empty()
+                && log.records.windows(2).any(|w| is_before(&w[1], &w[0])));
 
         let mut stored_mapping: Vec<(usize, MessageRecord)> = Vec::new();
         if tail_inverted {
@@ -690,7 +751,7 @@ impl BackupStore {
                 id_to_from.insert(rec.id.clone(), from_idx);
             }
             log.records.extend_from_slice(&appended);
-            log.records.sort_by_key(|m| m.timestamp);
+            sort_by_time(&mut log.records);
             for (idx, m) in log.records.iter_mut().enumerate() {
                 m.seq = idx as u64 + 1;
             }
@@ -715,7 +776,7 @@ impl BackupStore {
                 write_chat_info(&chat_dir, &chat, &cipher)?;
                 if tail_inverted {
                     log.rewrite(&cipher)?;
-                } else if renumbered || !unsent_seqs.is_empty() {
+                } else if renumbered || !unsent_seqs.is_empty() || !enriched_ids.is_empty() {
                     log.records.extend_from_slice(&appended);
                     log.rewrite(&cipher)?;
                 } else {
@@ -737,6 +798,14 @@ impl BackupStore {
                             params![&chat_id, *seq as i64],
                         )?;
                     }
+                    if !enriched_ids.is_empty() {
+                        for msg in &MessageLog::load(&chat_dir, &cipher)?.records {
+                            if enriched_ids.contains(&msg.id) {
+                                delete_message_row(tx, &chat_id, &msg.id)?;
+                                insert_message_row(tx, msg)?;
+                            }
+                        }
+                    }
                     for msg in &appended {
                         insert_message_row(tx, msg)?;
                     }
@@ -754,8 +823,13 @@ impl BackupStore {
                 backfilled_count,
                 duplicate_count: outcome.duplicate_count + extra_dups,
                 unsent_count: unsent_seqs.len(),
+                differing_count,
+                not_in_source_count,
+                left_out_count: outcome.left_out,
+                coverage: None,
             },
             appended: stored_mapping,
+            matched_ids,
         })
     }
 
@@ -894,6 +968,7 @@ fn index_chat_dir(
         insert_message_row(tx, msg)?;
     }
     refresh_chat_aggregates(tx, &chat.chat_id)?;
+    index_coverage(tx, &chat.chat_id, dir, &log.records, cipher)?;
     Ok(log
         .records
         .iter()
@@ -957,7 +1032,7 @@ fn repair_legacy_chat_records(
         }
     }
 
-    let has_inversion = records.windows(2).any(|w| w[0].timestamp > w[1].timestamp);
+    let has_inversion = records.windows(2).any(|w| is_before(&w[1], &w[0]));
     if has_inversion {
         // Reverse any contiguous descending run first so messages within the same minute inside a
         // reversed `column-reverse` capture also regain their original top-to-bottom order.
@@ -973,7 +1048,7 @@ fn repair_legacy_chat_records(
                 i += 1;
             }
         }
-        records.sort_by_key(|m| m.timestamp);
+        sort_by_time(records);
 
         // Collapse exact duplicate Text records or same-SHA256 media records created when a
         // reversed capture overlapped an earlier capture of the same minute:
@@ -1230,6 +1305,31 @@ fn insert_backfill(
     mapped
 }
 
+/// Whether a message was sent before another, as far as their times can tell: beside a time to
+/// the minute, the seconds of the other say nothing.
+fn is_before(a: &MessageRecord, b: &MessageRecord) -> bool {
+    if a.timestamp_precision == TimestampPrecision::Minute
+        || b.timestamp_precision == TimestampPrecision::Minute
+    {
+        a.timestamp.timestamp().div_euclid(60) < b.timestamp.timestamp().div_euclid(60)
+    } else {
+        a.timestamp < b.timestamp
+    }
+}
+
+/// Put messages in the order of their times, keeping the order of those that cannot be told
+/// apart.
+fn sort_by_time(records: &mut [MessageRecord]) {
+    let to_the_minute = records
+        .iter()
+        .any(|m| m.timestamp_precision == TimestampPrecision::Minute);
+    if to_the_minute {
+        records.sort_by_key(|m| m.timestamp.timestamp().div_euclid(60));
+    } else {
+        records.sort_by_key(|m| m.timestamp);
+    }
+}
+
 fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1256,5 +1356,7 @@ pub fn is_cloud_synced_path(path: &Path) -> bool {
         || lower.contains("googledrive")
 }
 
+#[cfg(test)]
+mod readings_tests;
 #[cfg(test)]
 mod tests;
