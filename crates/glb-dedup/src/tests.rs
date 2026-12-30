@@ -517,3 +517,40 @@ fn one_person_under_two_names_is_still_a_duplicate() {
     assert!(out.to_append.is_empty() && out.to_backfill.is_empty());
     assert_eq!(out.duplicate_count, 3);
 }
+
+#[test]
+fn a_notice_without_a_time_is_found_by_its_words_wherever_it_stands() {
+    use glb_model::{Reading, ReadingMethod, Untold};
+    let day = |time: &str| format!("2026-12-14T{time}:00+08:00");
+    let notice = |time: &str, text: &str, told: bool| {
+        let mut msg = mk_txt_msg(1, &day(time), "System", text);
+        msg.msg_type = MessageType::System;
+        if !told {
+            let mut reading = Reading::new(ReadingMethod::UiTree.into(), None);
+            reading.untold.push(Untold::Time);
+            msg.readings = vec![reading];
+        }
+        msg
+    };
+    let talk = |time: &str| mk_txt_msg(1, &day(time), "小安", &format!("到了嗎{time}"));
+    let export = vec![
+        talk("09:00"),
+        notice("09:30", "阿哲加入聊天", true),
+        talk("10:00"),
+        talk("11:00"),
+        notice("11:30", "小安已收回訊息", true),
+        notice("11:40", "小安已收回訊息", true),
+    ];
+    let window = vec![
+        talk("09:00"),
+        talk("10:00"),
+        talk("11:00"),
+        notice("11:00", "阿哲加入聊天", false),
+        notice("11:00", "群組名稱已變更", false),
+    ];
+    for (stored, incoming) in [(&export, &window), (&window, &export)] {
+        let out = merge_history_slice(stored, incoming.clone());
+        let new = out.to_append.len() + out.to_backfill.len();
+        assert_eq!(new, incoming.len() - 4);
+    }
+}

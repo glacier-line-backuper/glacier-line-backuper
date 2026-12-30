@@ -34,7 +34,12 @@ pub(crate) fn content_key(msg: &MessageRecord) -> String {
     if msg.msg_type == MessageType::File {
         return strip_file_size_suffix(text).to_string();
     }
-    text.to_string()
+    // A backup of version 0.2.0 has the quotation marks of the export around several lines.
+    text.strip_prefix('"')
+        .and_then(|bare| bare.strip_suffix('"'))
+        .filter(|bare| bare.contains('\n'))
+        .unwrap_or(text)
+        .to_string()
 }
 
 fn strip_system_time_prefix(text: &str) -> &str {

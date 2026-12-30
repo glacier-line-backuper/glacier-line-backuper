@@ -756,6 +756,15 @@ fn coverage_note(coverage: &ChatCoverage) -> Option<String> {
             Some(day) => format!("不完整，只讀回到 {}", day.format("%Y-%m-%d")),
             None => "不完整".to_string(),
         });
+    } else if let Some(platform) = coverage.beginning_of {
+        let day = coverage
+            .read_back_to
+            .map(|day| format!("（{}）", day.format("%Y-%m-%d")))
+            .unwrap_or_default();
+        notes.push(format!(
+            "讀到 {} 上的 LINE 所存的最早一則{day}，手機上可能有更早的",
+            platform.as_str()
+        ));
     }
     let gaps = coverage.gaps.len() + coverage.gaps_elsewhere;
     if gaps > 0 {
@@ -1018,6 +1027,7 @@ mod tests {
         );
         let note = coverage_note(&ChatCoverage {
             whole: false,
+            beginning_of: None,
             read_back_to: Some(at("2026-03-13T21:04:00+08:00")),
             ended: None,
             gaps: vec![ReadingGap {

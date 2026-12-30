@@ -100,7 +100,16 @@ struct TranscriptMedia {
     preview: bool,
 }
 
+/// What readers write in place of something they saw but could not tell.
+const UNTOLD_MEDIA: [&str; 2] = ["[照片、貼圖或檔案]", "[未能讀出的內容]"];
+
 impl Transcript {
+    /// Whether the times of notices are times LINE showed. The first form of the file gave
+    /// each line a time, for a notice that of the line before it.
+    fn notices_have_times(&self) -> bool {
+        !self.format.ends_with("-transcript/1")
+    }
+
     /// Whether a file the user gave is one of these, and not a text export.
     pub(super) fn is_one(content: &str) -> bool {
         content
@@ -158,9 +167,12 @@ impl Transcript {
         let mut records = Vec::with_capacity(self.lines.len());
         for line in &self.lines {
             let mut reading = Reading::new(source, Some(read_at));
+            let notice = !line.sender_unknown
+                && (line.kind.as_deref() == Some("notice") || line.sender.is_none());
             let time = line
                 .time
                 .as_deref()
+                .filter(|_| !notice || self.notices_have_times())
                 .and_then(|time| NaiveTime::parse_from_str(time.trim(), "%H:%M").ok());
             let timestamp = match time {
                 Some(time) => at(line.date, time, clock),
@@ -174,8 +186,6 @@ impl Transcript {
             };
             before = Some(timestamp);
 
-            let notice = !line.sender_unknown
-                && (line.kind.as_deref() == Some("notice") || line.sender.is_none());
             let mut msg_type = line
                 .media
                 .as_ref()
@@ -188,6 +198,14 @@ impl Transcript {
                 Some("sticker") => msg_type = MessageType::Sticker,
                 Some("file") => msg_type = MessageType::File,
                 Some("media") if line.media.is_none() => {
+                    msg_type = MessageType::Unknown;
+                    reading.untold.push(Untold::Kind);
+                }
+                // A line that says nothing at all is a picture LINE has no word for.
+                _ if line.media.is_none()
+                    && (line.text.trim().is_empty()
+                        || UNTOLD_MEDIA.contains(&line.text.trim())) =>
+                {
                     msg_type = MessageType::Unknown;
                     reading.untold.push(Untold::Kind);
                 }
@@ -255,7 +273,7 @@ impl Transcript {
                 timestamp_precision: TimestampPrecision::Minute,
                 sender,
                 msg_type,
-                text: (!line.text.is_empty()).then(|| line.text.clone()),
+                text: (!line.text.is_empty()).then(|| line.text.replace('\u{fffc}', "(emoji)")),
                 media: None,
                 reply_to: None,
                 unsent: false,
@@ -971,6 +989,35 @@ mod tests {
         // The same reading twice names its messages the same.
         let again = transcript.records("c", None, clock, now, &HashMap::new());
         assert_eq!(records[3].id, again[3].id);
+    }
+
+    #[test]
+    fn words_that_stand_for_something_unknown_are_no_text() {
+        let lines = r#""lines":[
+            {"date":"2026-03-13","time":"21:04","sender":"小安","text":"[照片、貼圖或檔案]"},
+            {"date":"2026-03-13","time":"21:05","sender":"小安","text":""},
+            {"date":"2026-03-13","time":"21:06","sender":"小安","text":"好\ufffc"},
+            {"date":"2026-03-13","time":"21:06","text":"阿哲加入聊天"}]}"#;
+        let read = |format: &str| {
+            Transcript::parse(&format!(r#"{{"format":"{format}","title":"a",{lines}"#))
+                .unwrap()
+                .records(
+                    "c",
+                    None,
+                    None,
+                    Local::now().fixed_offset(),
+                    &HashMap::new(),
+                )
+        };
+        let records = read("aletsch-transcript/2");
+        for record in &records[..2] {
+            assert_eq!(record.msg_type, MessageType::Unknown);
+            assert_eq!(record.readings[0].untold, [Untold::Kind]);
+        }
+        assert_eq!(records[2].text.as_deref(), Some("好(emoji)"));
+        assert!(records[3].time_is_told());
+        // The first form gave a notice the time of the line before it.
+        assert!(!read("aletsch-transcript/1")[3].time_is_told());
     }
 
     #[test]

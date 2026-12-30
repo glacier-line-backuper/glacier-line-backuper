@@ -112,6 +112,21 @@ impl From<ReadingMethod> for ReadingSource {
     }
 }
 
+impl ReadingSource {
+    /// Of two devices read the same way, the one that tells more: LINE on a phone names the
+    /// small pictures in a text, LINE for Windows says that there are some, LINE on a Mac
+    /// shows a mark.
+    fn certainty_of_device(self) -> u8 {
+        match self.platform {
+            Some(ReadingPlatform::Android) => 4,
+            Some(ReadingPlatform::Ios) => 3,
+            Some(ReadingPlatform::Windows) => 2,
+            Some(ReadingPlatform::Macos) => 1,
+            _ => 0,
+        }
+    }
+}
+
 /// What a source did not tell. The message then holds a guess in its place, or what another
 /// source told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +227,48 @@ pub fn comparable_text(text: &str) -> String {
         .collect()
 }
 
+/// What stands in a text for a small picture the source could not name: the object mark of a
+/// screen reader and the word LINE for Windows has for all of them.
+const NAMELESS_PICTURES: [&str; 2] = ["\u{fffc}", "(emoji)"];
+
+/// The same text with one sign for each small picture in it, named or not, where at least one
+/// of the two texts does not name them; `None` where both do. LINE's export writes `(happy)`,
+/// other sources only that there is something.
+pub fn without_picture_names(a: &str, b: &str) -> Option<(String, String)> {
+    let nameless = |text: &str| NAMELESS_PICTURES.iter().any(|mark| text.contains(mark));
+    (nameless(a) || nameless(b)).then(|| (one_sign_each(a), one_sign_each(b)))
+}
+
+fn one_sign_each(text: &str) -> String {
+    /// No name of a small picture is longer.
+    const LONGEST: usize = 40;
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < chars.len() {
+        if chars[at] == '(' {
+            let name = chars[at + 1..]
+                .iter()
+                .take(LONGEST)
+                .position(|c| matches!(c, '(' | ')'))
+                .filter(|&len| len > 0 && chars[at + 1 + len] == ')');
+            if let Some(len) = name {
+                out.push('\u{fffc}');
+                at += len + 2;
+                continue;
+            }
+        }
+        out.push(chars[at]);
+        at += 1;
+    }
+    out
+}
+
+/// Whether two contents (of [`comparable_content`]) say the same.
+fn same_words(a: &str, b: &str) -> bool {
+    a == b || without_picture_names(a, b).is_some_and(|(a, b)| a == b)
+}
+
 /// What a message says, for comparing: its kind where it is not text, otherwise its text.
 pub fn comparable_content(msg_type: MessageType, text: Option<&str>) -> String {
     let text = text.unwrap_or("").trim();
@@ -221,7 +278,9 @@ pub fn comparable_content(msg_type: MessageType, text: Option<&str>) -> String {
     if let Some(kind) = MessageType::from_placeholder(text) {
         return format!("\u{1}{}", kind.as_str());
     }
-    if text.is_empty() || matches!(msg_type, MessageType::Sticker) {
+    // Something whose kind is not known has at most a word in place of it, no text.
+    let stand_in = msg_type == MessageType::Unknown && text.starts_with('[') && text.ends_with(']');
+    if text.is_empty() || stand_in || msg_type == MessageType::Sticker {
         return format!("\u{1}{}", msg_type.as_str());
     }
     comparable_text(strip_file_size_suffix(text))
@@ -245,13 +304,12 @@ impl Said {
 /// Whether two readings say the same, as far as each of them can tell.
 fn same_content(a: &Reading, a_said: &Said, b: &Reading, b_said: &Said) -> bool {
     let (a_content, b_content) = (a_said.content(), b_said.content());
-    let not_text = |content: &str| content.starts_with('\u{1}');
-    a_content == b_content
+    same_words(&a_content, &b_content)
         || (a.cut && !a_content.is_empty() && b_content.starts_with(&a_content))
         || (b.cut && !b_content.is_empty() && a_content.starts_with(&b_content))
-        || ((!a.tells(Untold::Kind) || !b.tells(Untold::Kind))
-            && not_text(&a_content)
-            && not_text(&b_content))
+        // Who saw something without being able to tell what agrees with everybody.
+        || !a.tells(Untold::Kind)
+        || !b.tells(Untold::Kind)
 }
 
 impl MessageRecord {
@@ -338,6 +396,15 @@ impl MessageRecord {
                     && reading.untold.len() <= have.untold.len()
                     && have.cut == reading.cut
                     && reading.certainty > have.certainty);
+            // Versions up to 0.2.0 kept the quotation marks LINE's export puts around a text of
+            // several lines.
+            let quoted = have_said.text.as_deref().zip(said.text.as_deref());
+            if quoted.is_some_and(|(have, new)| {
+                have.contains('\n')
+                    && have.strip_prefix('"').and_then(|t| t.strip_suffix('"')) == Some(new)
+            }) {
+                have_said.text = said.text.clone();
+            }
             if fuller {
                 let mut screens = std::mem::take(&mut have.screens);
                 screens.extend(reading.screens.iter().cloned());
@@ -379,53 +446,67 @@ impl MessageRecord {
         };
         // The text and the kind go together: a photo of one source and the words of another
         // are not one message's content.
-        let best = |rank: &dyn Fn(&Reading, &Said) -> (u8, u8, u8)| {
-            let mut best = 0;
-            for (index, (reading, said)) in held.iter().enumerate() {
-                let (top, top_said) = &held[best];
-                if rank(reading, said) > rank(top, top_said) {
-                    best = index;
-                }
-            }
-            best
+        // What is shown must not depend on which source came first: of equals, always the same.
+        let best = |rank: &dyn Fn(&Reading, &Said) -> (u8, u8), last: &dyn Fn(&Said) -> String| {
+            let order = |(reading, said): &(Reading, Said)| {
+                let source = reading.source;
+                (
+                    rank(reading, said),
+                    source.certainty_of_device(),
+                    last(said),
+                )
+            };
+            (0..held.len())
+                .rev()
+                .max_by_key(|&index| order(&held[index]))
+                .unwrap_or(0)
         };
-        let content = best(&|reading, said| {
-            (
-                u8::from(!reading.cut) + u8::from(specific(said, reading)),
-                reading.source.method.trust(),
-                0,
-            )
-        });
-        let sender = best(&|reading, said| {
-            (
-                u8::from(reading.tells(Untold::Sender) && said.sender.id != UNKNOWN_SENDER_ID),
-                reading.source.method.trust(),
-                0,
-            )
-        });
-        let time = best(&|reading, _| {
-            (
-                u8::from(reading.tells(Untold::Time)),
-                reading.source.method.trust(),
-                0,
-            )
-        });
+        let content = best(
+            &|reading, said| {
+                (
+                    u8::from(!reading.cut) + u8::from(specific(said, reading)),
+                    reading.source.method.trust(),
+                )
+            },
+            &|said| {
+                let text = said.text.as_deref().unwrap_or("");
+                format!("{:08}{text}", text.chars().count())
+            },
+        );
+        let sender = best(
+            &|reading, said| {
+                (
+                    u8::from(reading.tells(Untold::Sender) && said.sender.id != UNKNOWN_SENDER_ID),
+                    reading.source.method.trust(),
+                )
+            },
+            &|said| said.sender.display_name.clone(),
+        );
+        let time = best(
+            &|reading, _| {
+                (
+                    u8::from(reading.tells(Untold::Time)),
+                    reading.source.method.trust(),
+                )
+            },
+            &|said| format!("{:020}", minute(said.timestamp)),
+        );
 
         let said_now = |m: &Self| comparable_content(m.msg_type, m.text.as_deref());
         let chosen = &held[content].1;
-        // What only differs in how it is written stays as it is.
-        if chosen.content() != said_now(self) {
-            // A file that is attached decides the kind, whatever a text says of it.
-            if self.media.is_none() {
-                self.msg_type = chosen.msg_type;
-            }
-            self.text = chosen.text.clone();
+        // A file that is attached decides the kind, whatever a text says of it.
+        if self.media.is_none() {
+            self.msg_type = chosen.msg_type;
         }
+        self.text = chosen.text.clone();
+        // A placeholder for the user wins over the user's name: it says that the message is
+        // the user's own.
         let chosen = &held[sender].1.sender;
-        // A placeholder for the user is kept: it says that the message is the user's own.
-        if !same_person(&self.sender, chosen) || !self.sender_is_told() {
-            self.sender = chosen.clone();
-        }
+        let own = held
+            .iter()
+            .map(|(_, said)| &said.sender)
+            .find(|name| is_own_placeholder(&name.display_name) && same_person(name, chosen));
+        self.sender = own.unwrap_or(chosen).clone();
         if minute(held[time].1.timestamp) != minute(self.timestamp) {
             self.timestamp = held[time].1.timestamp;
         }
@@ -435,9 +516,9 @@ impl MessageRecord {
             .into_iter()
             .map(|(mut reading, said)| {
                 let content = said.content();
-                let same_content = content == now
-                    // Something whose kind the source could not tell, where another could.
-                    || (!specific(&said, &reading) && self.msg_type != MessageType::Text)
+                let same_content = same_words(&content, &now)
+                    // A source that saw something and could not tell what contradicts nobody.
+                    || !specific(&said, &reading)
                     || (reading.cut && !content.is_empty() && now.starts_with(&content));
                 reading.text = (!same_content).then(|| said.text.unwrap_or_default());
                 reading.msg_type =
@@ -504,7 +585,11 @@ fn is_zero(value: &usize) -> bool {
 pub struct ChatCoverage {
     /// Whether some reading came to the beginning of the chat, or LINE itself wrote all it has.
     pub whole: bool,
-    /// Where nothing older than this was read.
+    /// The beginning was only found on a computer, on this kind. LINE on a computer that was
+    /// signed in lately holds a part of the chat, so this is the beginning of what it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beginning_of: Option<ReadingPlatform>,
+    /// Nothing older than this was read; `None` where the beginning of the chat was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_back_to: Option<DateTime<FixedOffset>>,
     /// Why the reading that went back furthest stopped there.
@@ -519,10 +604,27 @@ impl ChatCoverage {
     /// and older backups wrote none of this down.
     pub fn of(runs: &[ReadingRun]) -> Option<Self> {
         let furthest = runs.iter().min_by_key(|run| run.from)?;
-        let whole = runs.iter().any(|run| {
-            run.reached_start == Some(true)
+        let on_computer = |run: &ReadingRun| {
+            matches!(
+                run.source.platform,
+                Some(ReadingPlatform::Windows | ReadingPlatform::Macos)
+            )
+        };
+        let certain = runs.iter().any(|run| {
+            (run.reached_start == Some(true) && !on_computer(run))
                 || (run.source.method == ReadingMethod::TxtExport && run.reached_start.is_none())
         });
+        // The beginning a computer has is none where any other reading went back further.
+        let beginning_of = runs
+            .iter()
+            .find(|run| {
+                !certain
+                    && run.reached_start == Some(true)
+                    && on_computer(run)
+                    && minute(run.from) <= minute(furthest.from)
+            })
+            .and_then(|run| run.source.platform);
+        let whole = certain || beginning_of.is_some();
         let mut gaps: Vec<ReadingGap> = runs.iter().flat_map(|run| run.gaps.clone()).collect();
         // What a gapless reading of any source covers is no gap.
         gaps.retain(|gap| {
@@ -567,7 +669,8 @@ impl ChatCoverage {
             .unwrap_or(0);
         Some(Self {
             whole,
-            read_back_to: (!whole).then_some(furthest.from),
+            beginning_of,
+            read_back_to: (!certain).then_some(furthest.from),
             ended: (!whole).then(|| furthest.ended.clone()).flatten(),
             gaps,
             gaps_elsewhere,
@@ -588,4 +691,20 @@ pub enum ReadingsMode {
     Merge,
     /// The same, with a mark on messages that differ and a switch between their versions.
     SideBySide,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_without_a_name_is_the_same_as_one_with() {
+        assert!(same_words("好(happy)(sad)嗎", "好\u{fffc}(emoji)嗎"));
+        assert!(!same_words("好(happy)嗎", "好\u{fffc}啊"));
+        assert!(!same_words("好嗎", "好\u{fffc}嗎"));
+        // Where both sources name them, or it is no picture at all, words are words.
+        assert!(!same_words("好(happy)", "好(sad)"));
+        assert_eq!(one_sign_each("a(b(c)d"), "a(b\u{fffc}d");
+        assert_eq!(one_sign_each("()("), "()(");
+    }
 }
