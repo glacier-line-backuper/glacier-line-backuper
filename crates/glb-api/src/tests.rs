@@ -1035,7 +1035,11 @@ chat() {
     "$1" "$(line '"time":"21:04","sender":"Alice","text":"see you"')" "$(line '"text":"Alice left","kind":"notice"')" > "$out/$1.json"
   printf '{"event":"chat","kind":"transcript","file":"%s.json","title":"T1","method":"%s"}\n' "$1" "$1"
 }
-if [ -f HERE/finish ]; then cat HERE/finish; exit 0; fi
+if [ -f HERE/finish ]; then
+  cp HERE/t3.json "$out/t3.json"; cp HERE/t3.json "$out/t3-again.json"
+  echo known > "$state"
+  cat HERE/finish; exit 0
+fi
 case "$all" in *"--chat T3"*)
   cp HERE/t3.json "$out/t3.json"
   echo '{"event":"chat","kind":"transcript","file":"t3.json","title":"T3","method":"screen"}'
@@ -1162,61 +1166,75 @@ exit 1
     assert_eq!(anyway["error"], Value::Null);
     assert_eq!(anyway["version_check"], Value::Null);
 
-    // The backup that follows looks back to the last one that read everything, not to one that
-    // left chats out.
-    let finish = |said: &str| std::fs::write(folder.join("finish"), said).unwrap();
-    let days_of_the_next = async || {
-        std::fs::write(folder.join("asked"), "").unwrap();
-        let resp = app.post("/api/line-app/restart", json!({})).await;
-        assert!(resp.status().is_success());
-        for _ in 0..200 {
-            let status: Value = parse(app.get("/api/line-app/status").await).await;
-            if status["running"] == false {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        let asked = std::fs::read_to_string(folder.join("asked")).unwrap();
-        let (_, days) = asked.split_once("--days ")?;
-        Some(days.split_whitespace().next()?.to_string())
+    // How far each chat is read back is for the reader to know, by its file.
+    let since = |lines: &[Value]| {
+        json!({
+            "format": "glb-line-transcript/2", "source": "line-mac", "title": "T3",
+            "ended": "since", "reached_start": false, "read_back_to": "2026-12-20", "lines": lines,
+        })
+        .to_string()
     };
-    for left_out in [
-        r#"{"event":"finished","chats":3,"left_unread":2}"#,
-        r#"{"event":"finished","chats":3,"line_is_full":true}"#,
-        r#"{"event":"finished","chats":3,"not_reached":1}"#,
-        r#"{"event":"finished","chats":3,"not_told_apart":1}"#,
-        r#"{"event":"finished","chats":3,"whole_list":false}"#,
-        r#"{"event":"finished","chats":3,"ended":"stopped"}"#,
-        r#"{"event":"finished","chats":3,"failed":1}"#,
-        r#"{"event":"chat_failed","title":"T2","text":"its background"}"#,
-        r#"{"event":"chat","kind":"transcript","file":"gone.json","title":"T1"}"#,
-    ] {
-        finish(left_out);
-        assert_eq!(
-            run_with(json!({ "unchecked": true })).await["error"],
-            Value::Null
-        );
-        assert_eq!(days_of_the_next().await, None, "{left_out}");
-    }
-    finish(r#"{"event":"finished","chats":3,"ended":"done","whole_list":true}"#);
-    run_with(json!({ "max_chats": 1 })).await;
-    finish(r#"{"event":"finished","chats":3,"left_unread":2}"#);
-    assert_eq!(days_of_the_next().await, None);
-    finish(r#"{"event":"finished","chats":3}"#);
-    run_with(json!({ "days": 1 })).await;
-    assert_eq!(days_of_the_next().await, None);
-    // That one read everything.
-    assert_eq!(days_of_the_next().await.as_deref(), Some("1"));
-    // Other chats are wanted: of them nothing was read yet.
-    let mut config = serde_json::to_value(app.collector.status().config).unwrap();
-    config["excluded_chat_titles"] = json!(["T9"]);
-    app.post("/api/collector/config", config.clone()).await;
-    assert_eq!(days_of_the_next().await, None);
-    // Chats asked for by name are searched for: the list is not gone through, nor need it be.
-    config["select_all_chats"] = json!(false);
-    config["selected_chat_titles"] = json!(["T1"]);
-    app.post("/api/collector/config", config).await;
-    finish(r#"{"event":"finished","chats":1,"whole_list":false,"not_reached":0}"#);
-    assert_eq!(days_of_the_next().await, None);
-    assert_eq!(days_of_the_next().await.as_deref(), Some("1"));
+    let chat = |file: &str| {
+        format!(r#"{{"event":"chat","kind":"transcript","file":"{file}.json","title":"T3"}}"#)
+    };
+    // One chat handed over twice in a run is stored once.
+    let finished = format!(
+        "{}\n{}\n{}\n",
+        chat("t3"),
+        chat("t3-again"),
+        r#"{"event":"finished","chats":2,"not_reached":1,"not_told_apart":2,"not_joined":1,"whole_list":false}"#
+    );
+    std::fs::write(folder.join("finish"), finished).unwrap();
+    let t3 = async || -> u64 {
+        let chats: Vec<Value> = parse(app.get("/api/chats").await).await;
+        let chat = chats.iter().find(|chat| chat["title"] == "T3");
+        chat.map_or(0, |chat| chat["message_count"].as_u64().unwrap())
+    };
+    let mut more = lines.clone();
+    more.push(json!({ "date": "2026-12-20", "time": "10:09", "sender": "小安", "text": "到家了" }));
+    std::fs::write(folder.join("t3.json"), since(&more[2..])).unwrap();
+    std::fs::write(folder.join("asked"), "").unwrap();
+    let known = folder.join("line-app-known.json");
+    let next = run_with(json!({ "unchecked": true })).await;
+    assert_eq!(next["error"], Value::Null);
+    assert_eq!((&next["messages_added"], t3().await), (&json!(1), 7));
+    assert_eq!(next["chats_not_reached"], 3);
+    let asked = std::fs::read_to_string(folder.join("asked")).unwrap();
+    assert!(
+        asked.contains("--state") && !asked.contains("--days"),
+        "{asked}"
+    );
+    assert!(known.exists());
+    // It has a beginning by the export it was imported from, and stays whole.
+    let chats: Vec<Value> = parse(app.get("/api/chats").await).await;
+    let of_t3 = chats.iter().find(|chat| chat["title"] == "T3").unwrap();
+    assert_eq!(of_t3["coverage"]["whole"], true, "{}", of_t3["coverage"]);
+
+    let remove = async |id: &str| {
+        let uri = format!("/api/chats/{id}");
+        let gone = app
+            .send("DELETE", &uri, &[("X-GLB-Token", TOKEN)], None)
+            .await;
+        assert!(gone.status().is_success());
+    };
+    // The chat was removed here: its newest days alone are not the chat, so that the next run
+    // has to read all of it again.
+    remove(id).await;
+    let next = run_with(json!({ "unchecked": true })).await;
+    assert_eq!((next["error"].clone(), t3().await), (Value::Null, 5));
+    assert!(!known.exists());
+    // A limit of days that the user gave says nothing of the kind.
+    let chats: Vec<Value> = parse(app.get("/api/chats").await).await;
+    let of_t3 = chats.iter().find(|chat| chat["title"] == "T3").unwrap();
+    remove(of_t3["chat_id"].as_str().unwrap()).await;
+    run_with(json!({ "unchecked": true, "days": 1 })).await;
+    assert!(known.exists());
+
+    // Another folder for the backup has nothing of what was read.
+    let elsewhere = folder.join("elsewhere");
+    let moved = app
+        .post("/api/system/backup-dir", json!({ "backup_dir": elsewhere }))
+        .await;
+    assert_eq!(moved.status(), StatusCode::OK);
+    assert!(!known.exists());
 }

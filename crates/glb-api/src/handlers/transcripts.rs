@@ -701,19 +701,8 @@ pub(super) struct Taken {
     pub(super) files: usize,
     /// Messages that fit nowhere into the chat and were not stored.
     pub(super) left_out: usize,
-    /// The reading broke off, and what is between it and what was read before is not known.
-    pub(super) cut_short: bool,
-}
-
-/// Whether a reading that ended so has to be done again before anything counts as read. Where
-/// it came to a limit, reading again would end there again: that matters only where it did not
-/// come to what the backup has already.
-fn cut_short(ended: Option<&str>, had_messages: bool, met_known_ones: bool) -> bool {
-    match ended {
-        Some("stopped" | "memory" | "left" | "failed" | "lost_app" | "unreadable") => true,
-        Some("time" | "limit" | "lines" | "stuck" | "words") => had_messages && !met_known_ones,
-        _ => false,
-    }
+    /// The chat was read back to where it was read before, and none of that is in the backup.
+    pub(super) not_met: bool,
 }
 
 /// The pictures of the screen that the lines of a transcript name, from its folder.
@@ -803,10 +792,7 @@ pub(super) async fn take_in(
                 })
                 .await
                 .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-            let Some(Stored {
-                result, existing, ..
-            }) = stored
-            else {
+            let Some(Stored { result, .. }) = stored else {
                 return Ok(Taken::default());
             };
             *latest = Some((title_of(&transcript.title), result.chat_id.clone()));
@@ -822,11 +808,8 @@ pub(super) async fn take_in(
                 messages: result.appended_count,
                 files,
                 left_out: result.left_out_count,
-                cut_short: cut_short(
-                    transcript.ended.as_deref(),
-                    !existing.is_empty(),
-                    result.duplicate_count > 0,
-                ),
+                not_met: transcript.ended.as_deref() == Some("since")
+                    && result.duplicate_count == 0,
             })
         }
         // Pictures of the photos of the chat that was handed over just before: nothing to
@@ -851,19 +834,6 @@ pub(super) async fn take_in(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_reading_that_broke_off_is_done_again() {
-        assert!(cut_short(Some("memory"), false, false));
-        assert!(cut_short(Some("stopped"), true, true));
-        // The time for a chat was up: only where it leaves something out in between.
-        assert!(cut_short(Some("time"), true, false));
-        assert!(!cut_short(Some("time"), true, true));
-        assert!(!cut_short(Some("time"), false, false));
-        assert!(!cut_short(Some("beginning"), true, false));
-        assert!(!cut_short(Some("since"), true, false));
-        assert!(!cut_short(None, true, false));
-    }
 
     #[test]
     fn a_kept_file_becomes_a_second_name_of_the_stored_one() {

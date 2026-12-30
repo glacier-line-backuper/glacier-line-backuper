@@ -48,12 +48,6 @@ pub(crate) struct Run {
     pub line_was_full: bool,
     /// Chats that were to be read and were not come to, or could not be told from another.
     pub chats_not_reached: usize,
-    /// There were chats further down the list that were not looked at.
-    pub list_cut_short: bool,
-    /// Chats whose reading broke off before it met what was read of them earlier.
-    pub chats_cut_short: usize,
-    /// The user ended the run.
-    pub stopped: bool,
     /// Messages that were read and not stored, because they fit nowhere into the chat.
     pub messages_left_out: usize,
     /// What came of trying out a version of LINE that is new here, where there was one.
@@ -77,53 +71,6 @@ pub(crate) struct Status {
     pub run: Option<Run>,
     /// When the last run that ended without an error ended.
     pub last_success: Option<DateTime<FixedOffset>>,
-    /// The last run after which nothing was left unread.
-    #[serde(skip)]
-    whole: Option<WholeRun>,
-}
-
-/// A run that read all there was since the one before it. The next one has to look back no
-/// further than to when it began.
-#[derive(Debug, Clone)]
-struct WholeRun {
-    began: DateTime<FixedOffset>,
-    /// What was asked for: of other chats, or read another way, nothing is known.
-    asked: String,
-}
-
-impl Run {
-    /// Whether every chat that was asked for was read and taken in.
-    fn read_everything(&self) -> bool {
-        self.error.is_none()
-            && !self.stopped
-            && !self.line_was_full
-            && !self.list_cut_short
-            && self.chats_not_reached == 0
-            && self.failed_chats + self.chats_not_read + self.chats_unread + self.chats_cut_short
-                == 0
-    }
-}
-
-/// Whether a run of these limits, begun then, leaves nothing unread that `before` did not
-/// read either.
-fn covers(limits: Limits, began: DateTime<FixedOffset>, before: Option<&WholeRun>) -> bool {
-    limits.max_chats.is_none()
-        && limits.days.is_none_or(|days| {
-            let back_to = began - chrono::Duration::days(i64::from(days.min(100_000)));
-            before.is_some_and(|before| back_to <= before.began)
-        })
-}
-
-/// What a backup by this configuration is asked to read.
-fn asked_for(config: &CollectorConfig) -> String {
-    let arguments = config
-        .line_app_devices_in_use()
-        .into_iter()
-        .flat_map(|device| {
-            let config = config_of(config, device);
-            reader_arguments(&config, Path::new(""), Limits::default(), None, None)
-        });
-    arguments.collect::<Vec<_>>().join("\n")
 }
 
 /// The configuration for one of the devices that are read.
@@ -227,9 +174,6 @@ pub(super) struct Event {
     /// that was read already.
     #[serde(default)]
     not_told_apart: usize,
-    /// With `finished`: whether the list of chats was looked at to its end.
-    #[serde(default)]
-    whole_list: Option<bool>,
     /// With `finished`: what ended the run (`done`, `enough`, `stopped`, `full`).
     #[serde(default)]
     ended: Option<String>,
@@ -378,6 +322,13 @@ fn known_path(state: &AppState, device: LineAppDevice) -> PathBuf {
     })
 }
 
+/// The next run reads every chat, and all of it: what was read before went elsewhere.
+pub(super) async fn forget_what_was_read(state: &AppState) {
+    for device in [LineAppDevice::Computer, LineAppDevice::Android] {
+        let _ = tokio::fs::remove_file(known_path(state, device)).await;
+    }
+}
+
 /// Read every LINE app that is set up, one after the other. One that fails does not keep the
 /// next from being read; the first failure is what the run reports.
 async fn run_reader(state: &AppState, line_app: &LineApp, limits: Limits) -> Result<()> {
@@ -393,7 +344,6 @@ async fn run_reader(state: &AppState, line_app: &LineApp, limits: Limits) -> Res
             .stopped
             .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
-            line_app.lock().run.get_or_insert_default().stopped = true;
             break;
         }
     }
@@ -468,6 +418,7 @@ async fn run_device(
 
     // Whether everything the reader handed over was taken up, however the reader ended.
     let mut heard_out = false;
+    let mut not_met = false;
     let outcome = async {
         let mut child = tokio::process::Command::new(&reader)
             .args(reader_arguments(
@@ -567,10 +518,7 @@ async fn run_device(
                         run.chats_unread += event.left_unread;
                         run.line_was_full |=
                             event.line_is_full || event.ended.as_deref() == Some("full");
-                        run.stopped |= event.ended.as_deref() == Some("stopped");
                         run.chats_not_reached += event.not_reached + event.not_told_apart;
-                        run.list_cut_short |=
-                            config.select_all_chats && event.whole_list == Some(false);
                         // Those that were told of one by one are among them.
                         run.chats_not_read = run.chats_not_read.max(failed_then + event.failed);
                     }
@@ -603,7 +551,7 @@ async fn run_device(
                     run.messages_added += taken.messages;
                     run.files_added += taken.files;
                     run.messages_left_out += taken.left_out;
-                    run.chats_cut_short += usize::from(taken.cut_short);
+                    not_met |= taken.not_met && limits.days.is_none();
                 }
                 Err(error) => {
                     run.failed_chats += 1;
@@ -641,7 +589,9 @@ async fn run_device(
         .run
         .as_ref()
         .is_some_and(|run| run.failed_chats > failed_before);
-    if failed || !heard_out {
+    // So is one that was only read back to where the reader knew it, and of which nothing up to
+    // there is in this backup: it was removed here, or the backup is another one.
+    if failed || not_met || !heard_out {
         let _ = tokio::fs::remove_file(known_path(state, device)).await;
     }
     // Chats were read to the end of the run and all taken in: this LINE can be read.
@@ -662,7 +612,6 @@ async fn run_device(
 fn start(state: &AppState, limits: Limits) -> bool {
     let line_app = Arc::clone(&state.line_app);
     let began = Local::now().fixed_offset();
-    let asked = asked_for(&state.collector().status().config);
     {
         let mut status = line_app.lock();
         if status.running {
@@ -705,12 +654,6 @@ fn start(state: &AppState, limits: Limits) -> bool {
                 run.messages_left_out
             );
         }
-        let before = status.whole.take_if(|whole| whole.asked == asked);
-        status.whole = if run.read_everything() && covers(limits, began, before.as_ref()) {
-            Some(WholeRun { began, asked })
-        } else {
-            before
-        };
         drop(guard);
         if line_app
             .again
@@ -720,23 +663,6 @@ fn start(state: &AppState, limits: Limits) -> bool {
         }
     });
     true
-}
-
-/// How many days back a run looks that the user gave no days for: to the last one that left
-/// nothing unread, with a day to spare; everything where there was none.
-fn look_back(status: &Status, config: &CollectorConfig, now: DateTime<FixedOffset>) -> Option<u32> {
-    let whole = status.whole.as_ref()?;
-    (whole.asked == asked_for(config)).then_some(())?;
-    days_since(Some(whole.began), now)
-}
-
-fn days_since(
-    last_whole_run: Option<DateTime<FixedOffset>>,
-    now: DateTime<FixedOffset>,
-) -> Option<u32> {
-    let last = last_whole_run?;
-    let days = (now - last).num_days().max(0) + 1;
-    Some(u32::try_from(days).unwrap_or(u32::MAX))
 }
 
 /// Start a backup from the LINE app whenever the schedule says so and that source is chosen.
@@ -751,27 +677,18 @@ pub(crate) async fn schedule(state: AppState) {
         {
             continue;
         }
-        let (due, days) = {
+        let due = {
             let status = state.line_app.lock();
             let last_try = status
                 .run
                 .as_ref()
                 .and_then(|run| run.finished_at.or(run.started_at));
             let interval = chrono::Duration::minutes(i64::from(config.interval_minutes.max(5)));
-            (
-                !status.running && last_try.is_none_or(|at| now - at >= interval),
-                look_back(&status, &config, now),
-            )
+            !status.running && last_try.is_none_or(|at| now - at >= interval)
         };
         if due && reader_path().is_some() {
-            start(
-                &state,
-                Limits {
-                    days,
-                    max_chats: None,
-                    unchecked: false,
-                },
-            );
+            // The reader knows of each chat how far it has to look back.
+            start(&state, Limits::default());
         }
     }
 }
@@ -807,9 +724,7 @@ pub(crate) async fn sync(
         .into_bad_request());
     }
     if req.full && !state.line_app.lock().running {
-        for device in [LineAppDevice::Computer, LineAppDevice::Android] {
-            let _ = tokio::fs::remove_file(known_path(&state, device)).await;
-        }
+        forget_what_was_read(&state).await;
     }
     start(
         &state,
@@ -842,12 +757,7 @@ pub(crate) async fn restart(State(state): State<AppState>) -> Result<Json<Status
         ))
         .into_bad_request());
     }
-    let config = state.collector().status().config;
-    let (running, days) = {
-        let status = state.line_app.lock();
-        let days = look_back(&status, &config, Local::now().fixed_offset());
-        (status.running, days)
-    };
+    let running = state.line_app.lock().running;
     if running {
         state
             .line_app
@@ -855,14 +765,7 @@ pub(crate) async fn restart(State(state): State<AppState>) -> Result<Json<Status
             .store(true, std::sync::atomic::Ordering::SeqCst);
         state.line_app.wake.notify_one();
     } else {
-        start(
-            &state,
-            Limits {
-                days,
-                max_chats: None,
-                unchecked: false,
-            },
-        );
+        start(&state, Limits::default());
     }
     Ok(Json(state.line_app.snapshot()))
 }
@@ -980,19 +883,5 @@ mod tests {
         config.line_app_device = LineAppDevice::Computer;
         config.line_app_methods = vec![LineAppMethod::Files];
         assert!(!told(&config).contains("--method"));
-    }
-
-    #[test]
-    fn a_scheduled_run_looks_back_to_the_last_one() {
-        let now = Local::now().fixed_offset();
-        assert_eq!(days_since(None, now), None);
-        assert_eq!(
-            days_since(Some(now - chrono::Duration::hours(3)), now),
-            Some(1)
-        );
-        assert_eq!(
-            days_since(Some(now - chrono::Duration::days(4)), now),
-            Some(5)
-        );
     }
 }

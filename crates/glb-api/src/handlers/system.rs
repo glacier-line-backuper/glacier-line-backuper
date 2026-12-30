@@ -274,6 +274,7 @@ pub(crate) async fn set_backup_dir(
         .map_err(ApiError::into_bad_request)?;
     if store.backup_dir() != previous_dir {
         collector.on_backup_dir_changed();
+        super::line_app::forget_what_was_read(&state).await;
     }
     state.accounts.update_active_backup_dir(&dir);
     if state.accounts.active_account_id() == crate::accounts::DEFAULT_ACCOUNT_ID {
