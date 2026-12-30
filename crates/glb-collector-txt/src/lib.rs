@@ -25,6 +25,9 @@ pub struct ParsedTxtChat {
     /// A line in the head says that the chat was not read whole: the file is not LINE's own but
     /// of a program that reads the window and writes the same format.
     pub incomplete: bool,
+    /// Only LINE for a computer puts blanks between time, name and text; that of a phone puts
+    /// tabs there.
+    pub from_a_computer: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -153,6 +156,9 @@ pub fn parse_line_txt(
         .find_map(save_date);
     let incomplete = head.clone().any(is_incomplete_line);
 
+    let mut with_blanks = false;
+    let mut with_tabs = false;
+
     // Pass 2: Build messages sequentially
     let mut current_date: Option<NaiveDate> = None;
     let mut draft_messages: Vec<(NaiveDateTime, String, String, bool)> = Vec::new(); // (dt, sender, body, is_system)
@@ -182,8 +188,12 @@ pub fn parse_line_txt(
         if let Some(date) = current_date {
             if let Some((time, sep, rest)) = parse_time_prefix(line) {
                 if sep == "\t" {
+                    with_tabs = true;
                     let dt = NaiveDateTime::new(date, time);
-                    if let Some((sender, body)) = rest.split_once('\t') {
+                    if let Some((sender, body)) = rest
+                        .split_once('\t')
+                        .filter(|(sender, _)| !sender.trim().is_empty())
+                    {
                         draft_messages.push((
                             dt,
                             sender.trim().to_string(),
@@ -191,7 +201,8 @@ pub fn parse_line_txt(
                             false,
                         ));
                     } else {
-                        // System message (e.g., "13:05\t王小明已收回訊息")
+                        // System message (e.g., "13:05\t王小明已收回訊息"; some exports leave the
+                        // place of the name empty: "13:05\t\t王小明已收回訊息")
                         draft_messages.push((
                             dt,
                             "System".to_string(),
@@ -203,6 +214,7 @@ pub fn parse_line_txt(
                 } else if let Some((sender, body)) =
                     split_space_sender(rest, &known_senders, &hints)
                 {
+                    with_blanks = true;
                     let dt = NaiveDateTime::new(date, time);
                     draft_messages.push((dt, sender, body, false));
                     continue;
@@ -322,6 +334,7 @@ pub fn parse_line_txt(
         messages,
         saved_on,
         incomplete,
+        from_a_computer: with_blanks && !with_tabs,
     })
 }
 
@@ -566,6 +579,18 @@ mod tests {
             "17:34"
         );
         assert_eq!(parsed.messages[2].msg_type, MessageType::System);
+    }
+
+    #[test]
+    fn a_line_with_an_empty_name_is_a_notice() {
+        // This is how exports of the phone and of the Mac write some of them.
+        let sample = "[LINE] 與小安的聊天記錄\n儲存日期：2026/12/15 17:30\n\n2026/12/15（二）\n09:05\t小安\t早安\n09:06\t\t小安已收回訊息\n09:07\t小安\t好\n";
+        let parsed = parse_line_txt(sample, None, &ParseOptions::default()).unwrap();
+        let notice = &parsed.messages[1];
+        assert_eq!(notice.msg_type, MessageType::System);
+        assert_eq!(notice.sender.display_name, "System");
+        assert_eq!(notice.text.as_deref(), Some("小安已收回訊息"));
+        assert_eq!(parsed.chat.members.len(), 1);
     }
 
     #[test]

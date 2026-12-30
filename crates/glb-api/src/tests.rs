@@ -993,6 +993,25 @@ async fn chats_that_share_a_name_are_told_apart() {
     assert_eq!(left["appended_count"], 0);
 }
 
+/// What LINE for a computer wrote into a file ends where that computer has no more.
+#[tokio::test]
+async fn an_export_of_a_computer_is_not_the_whole_chat() {
+    let app = TestApp::new(None, None);
+    let import = async |title: &str, content: &str| -> Value {
+        let request = json!({ "content": content, "chat_title": title });
+        parse(app.post("/api/import/txt", request).await).await
+    };
+    let computer = import("T1", "2026.10.13 星期二\n13:01 小安 您好\n13:02 阿哲 好").await;
+    assert_eq!(computer["coverage"]["whole"], false);
+    assert_eq!(computer["coverage"]["ended"], "this_computer");
+    let phone = import(
+        "T2",
+        "[LINE] T2的聊天記錄\n\n2026/10/13（二）\n13:01\t小安\t您好\n13:02\t阿哲\t好",
+    )
+    .await;
+    assert_eq!(phone["coverage"]["whole"], true);
+}
+
 /// A run of the LINE app's reader, played by a script that says what the reader says: two
 /// readings of one chat, one chat that failed, and the end of the run in the middle of it.
 #[cfg(unix)]
@@ -1016,6 +1035,7 @@ chat() {
     "$1" "$(line '"time":"21:04","sender":"Alice","text":"see you"')" "$(line '"text":"Alice left","kind":"notice"')" > "$out/$1.json"
   printf '{"event":"chat","kind":"transcript","file":"%s.json","title":"T1","method":"%s"}\n' "$1" "$1"
 }
+if [ -f HERE/finish ]; then cat HERE/finish; exit 0; fi
 case "$all" in *"--chat T3"*)
   cp HERE/t3.json "$out/t3.json"
   echo '{"event":"chat","kind":"transcript","file":"t3.json","title":"T3","method":"screen"}'
@@ -1141,4 +1161,62 @@ exit 1
     let anyway = run_with(json!({ "unchecked": true })).await;
     assert_eq!(anyway["error"], Value::Null);
     assert_eq!(anyway["version_check"], Value::Null);
+
+    // The backup that follows looks back to the last one that read everything, not to one that
+    // left chats out.
+    let finish = |said: &str| std::fs::write(folder.join("finish"), said).unwrap();
+    let days_of_the_next = async || {
+        std::fs::write(folder.join("asked"), "").unwrap();
+        let resp = app.post("/api/line-app/restart", json!({})).await;
+        assert!(resp.status().is_success());
+        for _ in 0..200 {
+            let status: Value = parse(app.get("/api/line-app/status").await).await;
+            if status["running"] == false {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let asked = std::fs::read_to_string(folder.join("asked")).unwrap();
+        let (_, days) = asked.split_once("--days ")?;
+        Some(days.split_whitespace().next()?.to_string())
+    };
+    for left_out in [
+        r#"{"event":"finished","chats":3,"left_unread":2}"#,
+        r#"{"event":"finished","chats":3,"line_is_full":true}"#,
+        r#"{"event":"finished","chats":3,"not_reached":1}"#,
+        r#"{"event":"finished","chats":3,"not_told_apart":1}"#,
+        r#"{"event":"finished","chats":3,"whole_list":false}"#,
+        r#"{"event":"finished","chats":3,"ended":"stopped"}"#,
+        r#"{"event":"finished","chats":3,"failed":1}"#,
+        r#"{"event":"chat_failed","title":"T2","text":"its background"}"#,
+        r#"{"event":"chat","kind":"transcript","file":"gone.json","title":"T1"}"#,
+    ] {
+        finish(left_out);
+        assert_eq!(
+            run_with(json!({ "unchecked": true })).await["error"],
+            Value::Null
+        );
+        assert_eq!(days_of_the_next().await, None, "{left_out}");
+    }
+    finish(r#"{"event":"finished","chats":3,"ended":"done","whole_list":true}"#);
+    run_with(json!({ "max_chats": 1 })).await;
+    finish(r#"{"event":"finished","chats":3,"left_unread":2}"#);
+    assert_eq!(days_of_the_next().await, None);
+    finish(r#"{"event":"finished","chats":3}"#);
+    run_with(json!({ "days": 1 })).await;
+    assert_eq!(days_of_the_next().await, None);
+    // That one read everything.
+    assert_eq!(days_of_the_next().await.as_deref(), Some("1"));
+    // Other chats are wanted: of them nothing was read yet.
+    let mut config = serde_json::to_value(app.collector.status().config).unwrap();
+    config["excluded_chat_titles"] = json!(["T9"]);
+    app.post("/api/collector/config", config.clone()).await;
+    assert_eq!(days_of_the_next().await, None);
+    // Chats asked for by name are searched for: the list is not gone through, nor need it be.
+    config["select_all_chats"] = json!(false);
+    config["selected_chat_titles"] = json!(["T1"]);
+    app.post("/api/collector/config", config).await;
+    finish(r#"{"event":"finished","chats":1,"whole_list":false,"not_reached":0}"#);
+    assert_eq!(days_of_the_next().await, None);
+    assert_eq!(days_of_the_next().await.as_deref(), Some("1"));
 }

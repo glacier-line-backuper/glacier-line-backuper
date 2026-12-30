@@ -14,7 +14,7 @@ use chrono::{FixedOffset, Local, NaiveDate};
 use glb_collector_txt::{ParseOptions, parse_line_txt};
 use glb_model::{
     ChatInfo, ChatLinkItem, ChatSummary, ImportResult, MessageRecord, Reading, ReadingMethod,
-    ReadingRun, ReadingSource, SearchHit,
+    ReadingPlatform, ReadingRun, ReadingSource, SearchHit,
 };
 use glb_store::{BackupStore, DataExportFormat, DateRange, MessageWindow, SearchFilter};
 use serde::{Deserialize, Serialize};
@@ -154,6 +154,9 @@ pub(crate) struct ImportTxtRequest {
     /// that is not this computer's.
     #[serde(default)]
     pub(crate) utc_offset_minutes: Option<i32>,
+    /// The LINE that wrote it, where the reader had it written.
+    #[serde(skip)]
+    pub(crate) read_on: Option<ReadingPlatform>,
 }
 
 pub(crate) async fn import_txt(
@@ -203,6 +206,7 @@ pub(crate) async fn take_transcript(
             .await;
     }
     let store = state.store();
+    let read_on = req.read_on;
     let mut parsed = blocking(move || parse_import(&store, req))
         .await
         .map_err(ApiError::into_bad_request)?;
@@ -220,7 +224,8 @@ pub(crate) async fn take_transcript(
                 }
             }
             // A chat of the same name may be another one: those without members all have one.
-            let (chat_id, title) = store.chat_for_reading(&parsed.chat.title, &parsed.messages)?;
+            let found = store.match_chat(&parsed.chat.title, &parsed.messages)?;
+            let (chat_id, title, by_name_only) = (found.chat_id, found.title, found.by_name_only);
             if excluded.contains(&title) {
                 return Ok(None);
             }
@@ -242,18 +247,24 @@ pub(crate) async fn take_transcript(
                     .saved_on
                     .and_then(|day| day.and_hms_opt(0, 0, 0))
                     .and_then(|at| at.and_local_timezone(*last.timestamp.offset()).single());
+                // A computer writes what LINE has there, which may be less than the phone has.
+                let is_of_some_computer = parsed.from_a_computer && read_on.is_none();
                 res.coverage = store.record_reading_run(
                     &res.chat_id,
                     ReadingRun {
-                        source,
+                        source: ReadingSource {
+                            platform: read_on.or(source.platform),
+                            ..source
+                        },
                         read_at,
                         from: first.timestamp,
                         to: saved.map_or(last.timestamp, |saved| saved.max(last.timestamp)),
                         messages: records.len(),
-                        reached_start: parsed.incomplete.then_some(false),
-                        ended: None,
+                        reached_start: (parsed.incomplete || is_of_some_computer).then_some(false),
+                        ended: is_of_some_computer.then(|| "this_computer".to_string()),
                         gaps: Vec::new(),
                         gaps_elsewhere: 0,
+                        by_name_only,
                     },
                 )?;
             }

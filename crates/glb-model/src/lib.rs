@@ -11,8 +11,8 @@ pub use media::{
 
 pub use readings::{
     ChatCoverage, OWN_PLACEHOLDERS, Reading, ReadingGap, ReadingMethod, ReadingPlatform,
-    ReadingRun, ReadingSource, ReadingsMode, UNKNOWN_SENDER_ID, Untold, comparable_content,
-    comparable_text, is_own_placeholder, without_picture_names,
+    ReadingRun, ReadingSource, ReadingsMode, Said, UNKNOWN_SENDER_ID, Untold, comparable_content,
+    comparable_text, is_own_placeholder, with_one_sign_each, without_picture_names,
 };
 
 pub const FORMAT_VERSION: u32 = 1;
@@ -318,9 +318,13 @@ pub struct ImportResult {
     #[serde(default)]
     pub not_in_source_count: usize,
     /// Messages that were not added because the source agrees with the backup on so little: it
-    /// is of another time zone, or of another chat of the same name.
+    /// is of another chat of the same name, or its times are wrong and the messages are there.
     #[serde(default)]
     pub left_out_count: usize,
+    /// How many minutes the clock of this source was ahead of the backup's; the messages were
+    /// taken with the time put right.
+    #[serde(default)]
+    pub clock_off_minutes: i64,
     /// How whole the chat is now, where that is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<ChatCoverage>,

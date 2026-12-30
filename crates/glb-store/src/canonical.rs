@@ -3,7 +3,8 @@
 use crate::crypto::VaultCipher;
 use anyhow::{Context, Result};
 use chrono::Local;
-use glb_model::{ChatInfo, MessageRecord};
+use glb_model::{ChatInfo, MessageRecord, MessageSource, MessageType};
+use serde::{Serialize, de::DeserializeOwned};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Cursor, Write};
@@ -77,6 +78,43 @@ fn preserve_damaged_copy(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Read one of the notes beside the messages of a chat. The outer error is a file that is there
+/// and cannot be reached, the inner one a damaged file, with what can be read of it.
+pub(crate) fn read_note<T: DeserializeOwned + Default>(
+    path: &Path,
+    cipher: &VaultCipher,
+) -> Result<std::result::Result<T, String>> {
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Ok(T::default())),
+        Err(err) => return Err(err).with_context(|| format!("無法讀取 {}", path.display())),
+    };
+    let bytes = match cipher.decrypt_bytes(&raw) {
+        Ok(bytes) => bytes,
+        Err(err) if cipher.is_locked() => return Err(err),
+        Err(err) => {
+            warn!("Ignoring damaged {}: {err}", path.display());
+            return Ok(Err(String::new()));
+        }
+    };
+    Ok(serde_json::from_slice(&bytes).map_err(|err| {
+        warn!("Ignoring damaged {}: {err}", path.display());
+        String::from_utf8_lossy(&bytes).into_owned()
+    }))
+}
+
+/// Write such a note. A damaged one is kept beside it.
+pub(crate) fn write_note<T: Serialize + DeserializeOwned + Default>(
+    path: &Path,
+    note: &T,
+    cipher: &VaultCipher,
+) -> Result<()> {
+    if read_note::<T>(path, cipher)?.is_err() {
+        preserve_damaged_copy(path)?;
+    }
+    cipher.write_file(path, serde_json::to_string_pretty(note)?.as_bytes())
+}
+
 /// Read `chat.json` (decrypting transparently when vault encryption is enabled).
 pub(crate) fn read_chat_info(chat_dir: &Path, cipher: &VaultCipher) -> Result<Option<ChatInfo>> {
     let path = chat_dir.join("chat.json");
@@ -115,6 +153,23 @@ pub(crate) struct MessageLog {
     ends_with_newline: bool,
 }
 
+/// Exports leave the place of the name empty for a notice, and until 0.2.0 such a line was stored
+/// as something nobody had said.
+fn put_notice_right(record: &mut MessageRecord) {
+    let told = |r: &glb_model::Reading| !r.untold.contains(&glb_model::Untold::Sender);
+    if record.source == MessageSource::TxtImport
+        && record.msg_type == MessageType::Text
+        && record.sender.display_name.trim().is_empty()
+        && record.readings.iter().all(told)
+    {
+        record.msg_type = MessageType::System;
+        record.sender = glb_model::Sender {
+            id: "system".into(),
+            display_name: "System".into(),
+        };
+    }
+}
+
 impl MessageLog {
     /// Malformed lines (disk errors, a write interrupted by power loss) are skipped and recorded
     /// instead of making the whole chat unreadable.
@@ -144,6 +199,7 @@ impl MessageLog {
             }
             match serde_json::from_slice::<MessageRecord>(trimmed) {
                 Ok(mut record) => {
+                    put_notice_right(&mut record);
                     // Normalize pre-existing duplicate IDs from older backups deterministically so
                     // canonical records, SQLite UNIQUE(chat_id, id), and media attachment by ID
                     // always agree 1-to-1 on every message.

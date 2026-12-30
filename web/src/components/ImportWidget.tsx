@@ -47,6 +47,9 @@ export function ImportWidget({ onImported }: { onImported: () => Promise<void> }
       r.not_in_source_count
         ? t.importNotInFile.replace('{n}', String(r.not_in_source_count))
         : '',
+      r.clock_off_minutes
+        ? t.importClockOff.replace('{n}', String(Math.abs(r.clock_off_minutes) / 60))
+        : '',
       r.left_out_count ? t.importLeftOut.replace('{n}', String(r.left_out_count)) : '',
     ]
       .filter(Boolean)

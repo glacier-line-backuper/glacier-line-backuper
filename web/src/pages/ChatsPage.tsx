@@ -422,6 +422,7 @@ export function ChatsPage({
                 </button>
               </div>
             )}
+            {coverage?.by_name_only && <div className="gap-strip">{t.coverageByName}</div>}
             {chatHistoryGaps.map((g) => (
               <div
                 key={`${g.chat_id}-${g.after_timestamp}`}

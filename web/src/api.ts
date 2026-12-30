@@ -227,6 +227,8 @@ export interface ChatCoverage {
   gaps: ReadingGap[];
   /** Gaps whose place is not known. */
   gaps_elsewhere: number;
+  /** Something is only here because of the name of the chat: no message proves it. */
+  by_name_only?: boolean;
 }
 
 /** What is shown where sources disagree: the most trustworthy one, or all of them. */
@@ -319,6 +321,8 @@ export interface ImportResult {
   not_in_source_count?: number;
   /** Messages that were not taken in, because the file does not fit the chat. */
   left_out_count?: number;
+  /** How many minutes the clock of the file was ahead; the messages have the right time. */
+  clock_off_minutes?: number;
   coverage?: ChatCoverage | null;
 }
 
@@ -393,6 +397,10 @@ export interface LineAppRun {
   chats_unread?: number;
   /** The run ended early because LINE's memory was nearly used up. */
   line_was_full?: boolean;
+  /** Messages that were read and not stored, because they fit nowhere into the chat. */
+  messages_left_out?: number;
+  /** Chats that were not come to, or could not be told from another. */
+  chats_not_reached?: number;
   /** What came of trying out a version of LINE that is new here. */
   version_check?: {
     version: string;
@@ -735,7 +743,7 @@ export const api = {
       method: 'DELETE',
     }),
   importArchive: (file: string, password?: string) =>
-    apiFetch<{ chats: number; messages_added: number }>('/api/archive/import', {
+    apiFetch<{ chats: number; messages_added: number; beside?: number }>('/api/archive/import', {
       method: 'POST',
       body: JSON.stringify({ file, password }),
     }),

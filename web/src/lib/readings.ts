@@ -103,6 +103,8 @@ export function endedReason(ended: string | undefined, t: MessageDict): string {
     case 'limit':
     case 'time':
       return t.endedLimit;
+    case 'this_computer':
+      return t.endedComputer;
     case 'memory':
       return t.endedMemory;
     case 'stopped':

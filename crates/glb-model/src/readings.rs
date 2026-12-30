@@ -239,6 +239,12 @@ pub fn without_picture_names(a: &str, b: &str) -> Option<(String, String)> {
     (nameless(a) || nameless(b)).then(|| (one_sign_each(a), one_sign_each(b)))
 }
 
+/// A text with one sign for each small picture, and whether one in it has no name.
+pub fn with_one_sign_each(text: &str) -> (String, bool) {
+    let nameless = NAMELESS_PICTURES.iter().any(|mark| text.contains(mark));
+    (one_sign_each(text), nameless)
+}
+
 fn one_sign_each(text: &str) -> String {
     /// No name of a small picture is longer.
     const LONGEST: usize = 40;
@@ -288,11 +294,11 @@ pub fn comparable_content(msg_type: MessageType, text: Option<&str>) -> String {
 
 /// Everything one source said of a message, without gaps.
 #[derive(Debug, Clone)]
-struct Said {
-    timestamp: DateTime<FixedOffset>,
-    sender: Sender,
-    msg_type: MessageType,
-    text: Option<String>,
+pub struct Said {
+    pub timestamp: DateTime<FixedOffset>,
+    pub sender: Sender,
+    pub msg_type: MessageType,
+    pub text: Option<String>,
 }
 
 impl Said {
@@ -335,6 +341,17 @@ impl MessageRecord {
         }
     }
 
+    /// What each source said of this message, in full.
+    pub fn said_by_all(&self) -> Vec<(Reading, Said)> {
+        self.all_readings()
+            .into_iter()
+            .map(|reading| {
+                let said = self.said_by(&reading);
+                (reading, said)
+            })
+            .collect()
+    }
+
     /// Whether the sources of this message disagree on what it is.
     pub fn readings_differ(&self) -> bool {
         self.readings.iter().any(Reading::differs)
@@ -369,14 +386,7 @@ impl MessageRecord {
         same_person: impl Fn(&Sender, &Sender) -> bool,
     ) -> bool {
         let before = self.clone();
-        let mut held: Vec<(Reading, Said)> = self
-            .all_readings()
-            .into_iter()
-            .map(|reading| {
-                let said = self.said_by(&reading);
-                (reading, said)
-            })
-            .collect();
+        let mut held = self.said_by_all();
         for reading in other.all_readings() {
             let said = other.said_by(&reading);
             let twin = held.iter_mut().find(|(have, have_said)| {
@@ -574,6 +584,10 @@ pub struct ReadingRun {
     /// Gaps the reader counted without saying where they are.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub gaps_elsewhere: usize,
+    /// Only the name of the chat says that this was read of it: no message was in the backup
+    /// before, and two chats can have one name.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub by_name_only: bool,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -597,6 +611,10 @@ pub struct ChatCoverage {
     pub ended: Option<String>,
     pub gaps: Vec<ReadingGap>,
     pub gaps_elsewhere: usize,
+    /// Something in here was only put here because of the name of the chat, see
+    /// [`ReadingRun::by_name_only`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub by_name_only: bool,
 }
 
 impl ChatCoverage {
@@ -610,19 +628,31 @@ impl ChatCoverage {
                 Some(ReadingPlatform::Windows | ReadingPlatform::Macos)
             )
         };
+        // An export is whole, but one a computer wrote holds only what LINE has there. Where it
+        // does not say so, it shows by beginning where that computer's window does.
+        let is_export = |run: &ReadingRun| {
+            run.source.method == ReadingMethod::TxtExport && run.reached_start.is_none()
+        };
+        // Found where the list of LINE on a computer ends.
+        let at_its_end = |run: &ReadingRun| {
+            on_computer(run)
+                && (run.reached_start == Some(true)
+                    || run.ended.as_deref() == Some("this_computer")
+                    || is_export(run))
+        };
+        let begins_like_a_computer = |run: &ReadingRun| {
+            runs.iter()
+                .any(|other| at_its_end(other) && minute(other.from) == minute(run.from))
+        };
         let certain = runs.iter().any(|run| {
-            (run.reached_start == Some(true) && !on_computer(run))
-                || (run.source.method == ReadingMethod::TxtExport && run.reached_start.is_none())
+            !on_computer(run)
+                && (run.reached_start == Some(true)
+                    || (is_export(run) && !begins_like_a_computer(run)))
         });
         // The beginning a computer has is none where any other reading went back further.
         let beginning_of = runs
             .iter()
-            .find(|run| {
-                !certain
-                    && run.reached_start == Some(true)
-                    && on_computer(run)
-                    && minute(run.from) <= minute(furthest.from)
-            })
+            .find(|run| !certain && at_its_end(run) && minute(run.from) <= minute(furthest.from))
             .and_then(|run| run.source.platform);
         let whole = certain || beginning_of.is_some();
         let mut gaps: Vec<ReadingGap> = runs.iter().flat_map(|run| run.gaps.clone()).collect();
@@ -674,6 +704,7 @@ impl ChatCoverage {
             ended: (!whole).then(|| furthest.ended.clone()).flatten(),
             gaps,
             gaps_elsewhere,
+            by_name_only: runs.iter().any(|run| run.by_name_only),
         })
     }
 

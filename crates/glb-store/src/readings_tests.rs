@@ -7,21 +7,27 @@ use glb_model::{
     ReadingSource, UNKNOWN_SENDER_ID, Untold,
 };
 
-const CHAT: &str = "chat_txt_5dbcf8c0aaae8477";
-const PASSWORD: &str = "correct horse";
+pub(super) const CHAT: &str = "chat_txt_5dbcf8c0aaae8477";
+pub(super) const PASSWORD: &str = "correct horse";
 
-fn at(time: &str) -> DateTime<FixedOffset> {
+pub(super) fn at(time: &str) -> DateTime<FixedOffset> {
     DateTime::parse_from_rfc3339(&format!("{time}:00+08:00")).unwrap()
 }
 
-fn window() -> ReadingSource {
+pub(super) fn window() -> ReadingSource {
     ReadingSource {
         method: ReadingMethod::UiTree,
         platform: Some(ReadingPlatform::Android),
     }
 }
 
-fn read(id: usize, time: &str, sender: &str, text: &str, source: ReadingSource) -> MessageRecord {
+pub(super) fn read(
+    id: usize,
+    time: &str,
+    sender: &str,
+    text: &str,
+    source: ReadingSource,
+) -> MessageRecord {
     let kind = MessageType::from_placeholder(text).unwrap_or(MessageType::Text);
     MessageRecord {
         format_version: FORMAT_VERSION,
@@ -50,7 +56,7 @@ fn read(id: usize, time: &str, sender: &str, text: &str, source: ReadingSource) 
 
 /// The same chat as in the stored backups, as the window shows it: one word differs, a photo
 /// and a newer message more, and one message of a sender LINE does not tell.
-fn from_the_window() -> Vec<MessageRecord> {
+pub(super) fn from_the_window() -> Vec<MessageRecord> {
     let say = |id, time, sender, text| read(id, time, sender, text, window());
     let mut notice = say(7, "2026-03-14T06:58", "System", "小安已收回訊息");
     notice.msg_type = MessageType::System;
@@ -85,7 +91,7 @@ fn from_the_window() -> Vec<MessageRecord> {
     ]
 }
 
-fn info() -> ChatInfo {
+pub(super) fn info() -> ChatInfo {
     ChatInfo {
         chat_id: CHAT.into(),
         title: "週末爬山小隊".into(),
@@ -97,7 +103,7 @@ fn info() -> ChatInfo {
 }
 
 /// A copy of a backup written by version 0.2.0, opened by this one.
-fn old_backup(name: &str) -> (tempfile::TempDir, BackupStore) {
+pub(super) fn old_backup(name: &str) -> (tempfile::TempDir, BackupStore) {
     let dir = tempfile::tempdir().unwrap();
     let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/v0.2.0");
     copy_all(&from.join(name), &dir.path().join("backup"));
@@ -240,7 +246,7 @@ fn an_index_of_version_0_2_0_is_brought_up_to_date() {
     assert_eq!(all(&store).len(), 9);
 }
 
-fn run(from: &str, to: &str) -> ReadingRun {
+pub(super) fn run(from: &str, to: &str) -> ReadingRun {
     ReadingRun {
         source: window(),
         read_at: at("2026-03-20T09:00"),
@@ -251,6 +257,7 @@ fn run(from: &str, to: &str) -> ReadingRun {
         ended: Some("time".into()),
         gaps: vec![],
         gaps_elsewhere: 0,
+        by_name_only: false,
     }
 }
 

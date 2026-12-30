@@ -15,6 +15,7 @@ mod anchor;
 mod fingerprint;
 mod leftovers;
 mod people;
+mod purged;
 mod txt_merge;
 
 use anchor::{detect_unsent_in_anchor, find_anchor_cut, tail_window};
@@ -22,6 +23,7 @@ use chrono::{DateTime, FixedOffset};
 use fingerprint::{Fingerprint, OccurrenceMatch, content_key, fingerprint, minute_key};
 use glb_model::{MessageRecord, MessageSource, MessageType};
 pub use people::People;
+pub use purged::Purged;
 use std::collections::HashSet;
 
 /// What identifies a message whatever collector recorded it (its minute, sender and content),
@@ -58,6 +60,9 @@ pub struct DedupOutcome {
     /// Incoming messages that were neither stored nor recognised, because the two sides do not
     /// fit together at all. The user has to be told.
     pub left_out: usize,
+    /// How many minutes the clock of the source was ahead of the one the chat is kept by. The
+    /// messages in here have the right time already.
+    pub clock_off_minutes: i64,
 }
 
 impl DedupOutcome {
@@ -145,6 +150,11 @@ pub enum Fit {
     Unknown,
     /// They cover the same time with other messages.
     Other,
+}
+
+/// How many of these messages are stored.
+pub fn messages_in_common(existing: &[MessageRecord], incoming: &[MessageRecord]) -> usize {
+    txt_merge::in_common(existing, incoming)
 }
 
 pub fn fit(existing: &[MessageRecord], incoming: &[MessageRecord]) -> Fit {

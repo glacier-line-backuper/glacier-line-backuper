@@ -128,7 +128,10 @@ export function SourceCard({
     return own.filter((m) => offered[which].includes(m));
   };
   const choose = (which: LineAppDevice, next: LineAppMethod[]) => {
-    const methods = next.length > 0 ? next : (['auto'] as LineAppMethod[]);
+    // Reading everything from pictures is only there alone: the last choice counts.
+    const alone = next.includes('ocr') && next[next.length - 1] === 'ocr';
+    const allowed = next.filter((m) => next.length === 1 || (m === 'ocr') === alone);
+    const methods = allowed.length > 0 ? allowed : (['auto'] as LineAppMethod[]);
     void updateConfig(
       which === 'computer'
         ? {
@@ -271,6 +274,11 @@ export function SourceCard({
                   }
                 }}
               />
+              {!recognizer.trim() && (
+                <span role="alert" style={{ color: 'var(--danger, #c0392b)', fontSize: 13 }}>
+                  {t.recognizerMissing}
+                </span>
+              )}
             </div>
           )}
           <div style={row}>
@@ -364,6 +372,12 @@ export function SourceCard({
                   ? ` ${t.sourceUnreadLeft.replace('{n}', String(run.chats_unread))}`
                   : ''}
                 {run.line_was_full ? ` ${t.sourceLineFull}` : ''}
+                {run.chats_not_reached
+                  ? ` ${t.sourceNotReached.replace('{n}', String(run.chats_not_reached))}`
+                  : ''}
+                {run.messages_left_out
+                  ? ` ${t.sourceLeftOut.replace('{n}', String(run.messages_left_out))}`
+                  : ''}
                 {run.failed_chats > 0
                   ? ` ${t.sourceFailedChats.replace('{n}', String(run.failed_chats))}`
                   : ''}

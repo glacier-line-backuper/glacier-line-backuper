@@ -2,6 +2,7 @@
 //! Pool, Sender Avatars & Rebuildable SQLite FTS5 Index (`glb-store`).
 
 mod archive;
+mod bring_back;
 mod canonical;
 mod crypto;
 mod data_export;
@@ -22,7 +23,8 @@ pub use canonical::{atomic_write, sanitize_filename, sanitize_path_segment};
 pub use data_export::{DataExportFormat, DateRange};
 pub use media::MediaUpload;
 pub use query::{MessageWindow, SearchFilter};
-pub use trash::{TRASH_RETENTION_DAYS, TrashListing, TrashedChat, TrashedMessage};
+pub use readings::ChatMatch;
+pub use trash::{LINE_SAVED_DIR, TRASH_RETENTION_DAYS, TrashListing, TrashedChat, TrashedMessage};
 
 use anyhow::{Context, Result, bail};
 use canonical::{MessageLog, read_chat_info, write_chat_info};
@@ -31,7 +33,7 @@ use crypto::{ENCRYPTION_META_FILE, VaultCipher, build_new_vault_key};
 use glb_dedup::{DedupOutcome, align_and_dedup, merge_history_slice};
 use glb_model::{
     BackupManifest, ChatInfo, Edition, EncryptionStatus, FORMAT_VERSION, ImportResult,
-    MessageRecord, MessageType, Sender, StorageBreakdown, TimestampPrecision,
+    MessageRecord, MessageSource, MessageType, Sender, StorageBreakdown, TimestampPrecision,
     sniff_mime_from_bytes,
 };
 use index::{
@@ -179,6 +181,11 @@ impl BackupStore {
         if self.cipher.conversion_pending() {
             info!("Finishing an interrupted encryption of the backup folder");
             self.finish_encryption(&dir)?;
+        } else {
+            // Versions up to 0.2.0 left the trash and the archive settings readable.
+            for file in files_left_readable(&dir)? {
+                self.encrypt_file(&file)?;
+            }
         }
         let mem_conn = Connection::open_in_memory()?;
         init_schema(&mem_conn)?;
@@ -225,18 +232,23 @@ impl BackupStore {
     /// Safe to run again after an interruption: files that are already encrypted are left alone.
     fn finish_encryption(&self, backup_dir: &Path) -> Result<()> {
         for file in collect_encryptable_files(backup_dir)? {
-            // Left over from an interrupted write: a plaintext copy nobody reads any more.
-            if is_temporary_file(&file) {
-                fs::remove_file(&file)?;
-                continue;
-            }
-            let raw = fs::read(&file)?;
-            let encrypted = self.cipher.encrypt_bytes(&raw)?;
-            if encrypted != raw {
-                atomic_write(&file, &encrypted)?;
-            }
+            self.encrypt_file(&file)?;
         }
         self.cipher.set_conversion_pending(backup_dir, false)
+    }
+
+    fn encrypt_file(&self, file: &Path) -> Result<()> {
+        // Left over from an interrupted write: a plaintext copy nobody reads any more.
+        if is_temporary_file(file) {
+            fs::remove_file(file)?;
+            return Ok(());
+        }
+        let raw = fs::read(file)?;
+        let encrypted = self.cipher.encrypt_bytes(&raw)?;
+        if encrypted != raw {
+            write_as_it_was(file, &encrypted)?;
+        }
+        Ok(())
     }
 
     /// Decrypt the entire backup directory back to open plaintext JSONL + media files on disk and
@@ -260,9 +272,18 @@ impl BackupStore {
                 continue;
             }
             let raw = fs::read(&file)?;
-            let plain = self.cipher.decrypt_bytes(&raw)?;
+            let plain = match self.cipher.decrypt_bytes(&raw) {
+                Ok(plain) => plain,
+                // Versions up to 0.2.0 left what was in the trash behind when the encryption
+                // was turned off, and nothing opens it any more. It must not stop this.
+                Err(err) if file.starts_with(backup_dir.join(trash::TRASH_DIR)) => {
+                    warn!("Left {} as it is: {err}", file.display());
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             if plain != raw {
-                atomic_write(&file, &plain)?;
+                write_as_it_was(&file, &plain)?;
             }
         }
         let meta_path = backup_dir.join(ENCRYPTION_META_FILE);
@@ -608,6 +629,16 @@ impl BackupStore {
         dedup_fn: impl FnOnce(&[MessageRecord], Vec<MessageRecord>) -> DedupOutcome,
     ) -> Result<IngestOutcome> {
         let _write = self.write_guard();
+        self.ingest_locked(incoming_chat, incoming_messages, dedup_fn)
+    }
+
+    /// The same for a caller that holds the write lock.
+    pub(crate) fn ingest_locked(
+        &self,
+        incoming_chat: ChatInfo,
+        incoming_messages: Vec<MessageRecord>,
+        dedup_fn: impl FnOnce(&[MessageRecord], Vec<MessageRecord>) -> DedupOutcome,
+    ) -> Result<IngestOutcome> {
         self.ensure_unlocked()?;
         let chat_id = incoming_chat.chat_id.clone();
         let chat_dir = self.chat_dir(&chat_id);
@@ -632,7 +663,13 @@ impl BackupStore {
                 .max()
                 .unwrap_or(i64::MIN);
         let mut outcome = dedup_fn(&log.records, incoming_messages);
-        trash::drop_purged(&chat_dir, &self.cipher, &mut outcome);
+        trash::drop_purged(
+            &chat_dir,
+            &self.cipher,
+            &mut outcome,
+            &log.records,
+            &chat.members,
+        )?;
         let unsent_seqs = outcome.newly_unsent_seqs;
         let appended = outcome.to_append;
 
@@ -669,7 +706,7 @@ impl BackupStore {
                 .filter(|(idx, m)| {
                     m.deleted_at.is_none()
                         && m.msg_type != MessageType::System
-                        && incoming_range.contains(&minute(m))
+                        && incoming_range.contains(&(minute(m) + outcome.clock_off_minutes))
                         && !in_source.contains(idx)
                 })
                 .count()
@@ -826,6 +863,7 @@ impl BackupStore {
                 differing_count,
                 not_in_source_count,
                 left_out_count: outcome.left_out,
+                clock_off_minutes: outcome.clock_off_minutes,
                 coverage: None,
             },
             appended: stored_mapping,
@@ -1033,6 +1071,18 @@ fn repair_legacy_chat_records(
     }
 
     let has_inversion = records.windows(2).any(|w| is_before(&w[1], &w[0]));
+    // Only the Chrome extension ever stored a chat upside down or a part of it twice. What other
+    // sources read twice in one minute was said twice.
+    let is_of_the_extension = records
+        .iter()
+        .all(|m| m.source == MessageSource::ChromeExt && m.readings.is_empty());
+    if has_inversion && !is_of_the_extension {
+        sort_by_time(records);
+        for (idx, m) in records.iter_mut().enumerate() {
+            m.seq = idx as u64 + 1;
+        }
+        return true;
+    }
     if has_inversion {
         // Reverse any contiguous descending run first so messages within the same minute inside a
         // reversed `column-reverse` capture also regain their original top-to-bottom order.
@@ -1095,8 +1145,27 @@ fn repair_legacy_chat_records(
     changed
 }
 
-fn collect_encryptable_files(backup_dir: &Path) -> Result<Vec<PathBuf>> {
+/// Replace the content of a file, for the same readers.
+fn write_as_it_was(path: &Path, bytes: &[u8]) -> Result<()> {
+    let permissions = fs::metadata(path)?.permissions();
+    atomic_write(path, bytes)?;
+    fs::set_permissions(path, permissions)?;
+    Ok(())
+}
+
+/// What earlier versions wrote through no cipher or left out when they encrypted the rest.
+fn files_left_readable(backup_dir: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
+    let settings = backup_dir.join(archive::STATE_FILE);
+    if settings.is_file() {
+        out.push(settings);
+    }
+    walk_files(&backup_dir.join(trash::TRASH_DIR), &mut out)?;
+    Ok(out)
+}
+
+fn collect_encryptable_files(backup_dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = files_left_readable(backup_dir)?;
     for top in ["manifest.json", "history_gaps.json"] {
         let p = backup_dir.join(top);
         if p.is_file() {
@@ -1106,8 +1175,7 @@ fn collect_encryptable_files(backup_dir: &Path) -> Result<Vec<PathBuf>> {
     walk_files(&backup_dir.join("stickers"), &mut out)?;
     walk_files(&backup_dir.join("avatars"), &mut out)?;
     walk_files(&backup_dir.join("chats"), &mut out)?;
-    // What LINE for Windows saved itself and the backup kept under LINE's name for it.
-    walk_files(&backup_dir.join("line-saved"), &mut out)?;
+    walk_files(&backup_dir.join(trash::LINE_SAVED_DIR), &mut out)?;
     Ok(out)
 }
 
@@ -1356,6 +1424,8 @@ pub fn is_cloud_synced_path(path: &Path) -> bool {
         || lower.contains("googledrive")
 }
 
+#[cfg(test)]
+mod keeping_tests;
 #[cfg(test)]
 mod readings_tests;
 #[cfg(test)]
