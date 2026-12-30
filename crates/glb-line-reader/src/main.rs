@@ -957,6 +957,7 @@ fn sync(args: SyncArgs) -> Result<()> {
             "method": ways.name,
             "resumed": known,
             "device": screen.describe(),
+            "line_version": screen.line_version(),
         }),
     );
     clock.set(screen.utc_offset_minutes());

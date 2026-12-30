@@ -1449,6 +1449,26 @@ impl Screen for MacLine {
         )))
     }
 
+    fn line_version(&self) -> Option<String> {
+        let told = |program: &str, arguments: &[&str]| {
+            let out = Command::new(program).args(arguments).output().ok()?;
+            Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        // …/LINE.app/Contents/MacOS/LINE
+        let program = told("/bin/ps", &["-o", "comm=", "-p", &self.pid.to_string()])?;
+        let contents = std::path::Path::new(&program).parent()?.parent()?;
+        let plist = contents.join("Info.plist");
+        crate::version_in(&told(
+            "/usr/bin/plutil",
+            &[
+                "-extract",
+                "CFBundleShortVersionString",
+                "raw",
+                plist.to_str()?,
+            ],
+        )?)
+    }
+
     fn describe(&self) -> String {
         format!("LINE for Mac (process {})", self.pid)
     }

@@ -959,6 +959,11 @@ const VIEWER: &str = "linemediaplayer.exe";
 
 /// Whether a process is LINE's viewer of photos and videos.
 fn is_viewer(process: u32) -> bool {
+    program_of(process).is_some_and(|path| path.to_lowercase().ends_with(VIEWER))
+}
+
+/// The path of the program a process runs.
+fn program_of(process: u32) -> Option<String> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -967,7 +972,7 @@ fn is_viewer(process: u32) -> bool {
     // SAFETY: the handle is closed again; the buffer outlives the call that fills it.
     unsafe {
         let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) else {
-            return false;
+            return None;
         };
         let mut path = [0u16; 1024];
         let mut length = path.len() as u32;
@@ -978,10 +983,46 @@ fn is_viewer(process: u32) -> bool {
             &mut length,
         );
         let _ = CloseHandle(handle);
-        told.is_ok()
-            && String::from_utf16_lossy(&path[..length as usize])
-                .to_lowercase()
-                .ends_with(VIEWER)
+        told.ok()?;
+        Some(String::from_utf16_lossy(&path[..length as usize]))
+    }
+}
+
+/// The version a program file says it is.
+fn version_of_file(path: &str) -> Option<String> {
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+    };
+    let path = windows::core::HSTRING::from(path);
+    // SAFETY: the buffer is as long as it was asked to be and outlives what points into it;
+    // the block is read only where it is as long as what is read.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(&path, None);
+        if size == 0 {
+            return None;
+        }
+        let mut told = vec![0u8; size as usize];
+        GetFileVersionInfoW(&path, None, size, told.as_mut_ptr().cast()).ok()?;
+        let mut block = std::ptr::null_mut();
+        let mut length = 0;
+        let found = VerQueryValueW(
+            told.as_ptr().cast(),
+            windows::core::w!("\\"),
+            &mut block,
+            &mut length,
+        );
+        if !found.as_bool() || (length as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>() {
+            return None;
+        }
+        let info = block.cast::<VS_FIXEDFILEINFO>().read_unaligned();
+        let (high, low) = (info.dwFileVersionMS, info.dwFileVersionLS);
+        Some(format!(
+            "{}.{}.{}.{}",
+            high >> 16,
+            high & 0xffff,
+            low >> 16,
+            low & 0xffff
+        ))
     }
 }
 
@@ -1512,6 +1553,11 @@ impl Screen for WinLine {
             top,
             picture.scale,
         )))
+    }
+
+    fn line_version(&self) -> Option<String> {
+        let program = program_of(self.process)?;
+        crate::version_in(&program).or_else(|| version_of_file(&program))
     }
 
     fn describe(&self) -> String {

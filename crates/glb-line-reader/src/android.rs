@@ -1089,6 +1089,15 @@ impl Screen for AndroidLine {
         Ok(true)
     }
 
+    fn line_version(&self) -> Option<String> {
+        let told = self
+            .shell(&format!(
+                "dumpsys package {LINE_PACKAGE} | grep -m1 versionName"
+            ))
+            .ok()?;
+        crate::version_in(told.trim().strip_prefix("versionName=")?)
+    }
+
     fn describe(&self) -> String {
         let model = self
             .shell("getprop ro.product.model")

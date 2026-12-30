@@ -779,6 +779,10 @@ impl Screen for RecognizedPhone {
         self.phone.reading_chat(title);
     }
 
+    fn line_version(&self) -> Option<String> {
+        self.phone.line_version()
+    }
+
     fn describe(&self) -> String {
         format!(
             "{}, read by {}",
@@ -1209,6 +1213,10 @@ impl Screen for HybridPhone {
 
     fn reading_chat(&mut self, title: &str) {
         self.phone.reading_chat(title);
+    }
+
+    fn line_version(&self) -> Option<String> {
+        self.phone.line_version()
     }
 
     fn describe(&self) -> String {
