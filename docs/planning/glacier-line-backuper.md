@@ -86,7 +86,7 @@ LINE 沒有良好的聊天備份 / 匯出機制：
 | Windows VM（如 `dockur/windows`） | 需 4GB+ RAM 與 Windows 授權，過重（可作為進階選項） |
 | macOS VM | 授權與技術問題 |
 | Android 容器（Waydroid / redroid） | LINE Android 會佔用「主手機」位置，會踢掉使用者的手機 |
-| iPad 自動化 | iPadOS 無程式化控制介面 |
+| iPad 自動化 | 需接上裝有 Xcode 的 Mac 才能讀取（已驗證可行），不適合一般使用者 |
 
 > Wine 方案（原列於此）改列為實驗性採集器 E。原排除理由「仍需 OCR」不成立——PC 版可匯出 txt 並批次下載媒體；真正的難點是 Wine 內缺乏 UI Automation 與 LINE 強制更新。
 
