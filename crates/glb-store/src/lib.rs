@@ -10,6 +10,7 @@ mod export;
 mod html_export;
 mod index;
 mod integrity;
+mod keepsakes;
 mod media;
 mod query;
 mod readings;
@@ -21,6 +22,7 @@ pub use archive::{
 };
 pub use canonical::{atomic_write, sanitize_filename, sanitize_path_segment};
 pub use data_export::{DataExportFormat, DateRange};
+pub use keepsakes::{AlbumRead, KeepsakeFile, NoteRead};
 pub use media::MediaUpload;
 pub use query::{MessageWindow, SearchFilter};
 pub use readings::ChatMatch;
@@ -468,6 +470,7 @@ impl BackupStore {
                 b.jsonl_bytes += file_len(&cdir.join("chat.json"));
                 b.jsonl_bytes += file_len(&cdir.join("messages.jsonl"));
                 b.jsonl_bytes += file_len(&cdir.join(READINGS_FILE));
+                b.jsonl_bytes += file_len(&cdir.join(keepsakes::KEEPSAKES_FILE));
                 b.media_bytes += dir_bytes(&cdir.join("media"));
                 b.media_bytes += dir_bytes(&cdir.join(SCREENS_DIR));
             }
@@ -1426,6 +1429,8 @@ pub fn is_cloud_synced_path(path: &Path) -> bool {
 
 #[cfg(test)]
 mod keeping_tests;
+#[cfg(test)]
+mod keepsakes_tests;
 #[cfg(test)]
 mod readings_tests;
 #[cfg(test)]

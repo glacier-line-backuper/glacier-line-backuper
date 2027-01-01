@@ -1,6 +1,8 @@
 use super::*;
 use axum::body::{Body, Bytes};
 use axum::http::{Request, Response, StatusCode};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use glb_model::{CollectorStatus, Edition, HistoryGap, IntegrityReport, MessageRecord, SearchHit};
 use http_body_util::BodyExt;
 use serde::de::DeserializeOwned;
@@ -1247,4 +1249,69 @@ exit 1
         .await;
     assert_eq!(moved.status(), StatusCode::OK);
     assert!(!known.exists());
+}
+
+#[tokio::test]
+async fn an_album_is_brought_in_file_by_file_and_served_encrypted_too() {
+    let app = TestApp::new(Some(TOKEN), None);
+    let chat_id = app.import("2026.12.24 星期四\n10:30 王小明 哈囉\n").await;
+    let uri = format!("/api/chats/{chat_id}/keepsakes");
+    let kept: Value = parse(app.get(&uri).await).await;
+    assert_eq!(kept, json!({ "albums": [], "notes": [] }));
+
+    let add = |name: &str, filename: &str, data: &[u8]| json!({ "name": name, "filename": filename, "data_base64": BASE64.encode(data) });
+    let albums = format!("{uri}/albums");
+    let picture = b"\x89PNG\r\n\x1a\n0123456789";
+    let clip = b"\x00\x00\x00\x18ftypmp420123456789";
+    for (filename, data, added, items) in [
+        ("1.png", picture.as_slice(), true, 1),
+        ("2.mp4", clip.as_slice(), true, 2),
+        ("again.png", picture.as_slice(), false, 2),
+    ] {
+        let resp = app.post(&albums, add("旅行", filename, data)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let done: Value = parse(resp).await;
+        assert_eq!(
+            (&done["added"], &done["items"]),
+            (&json!(added), &json!(items))
+        );
+    }
+
+    for (name, filename, data, told) in [
+        (" ", "1.png", picture.as_slice(), "相簿名稱"),
+        ("旅行", "a.html", b"<h1>".as_slice(), "不是照片或影片"),
+        ("旅行", "a.png", b"".as_slice(), "空的檔案"),
+    ] {
+        let resp = app.post(&albums, add(name, filename, data)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let error: Value = parse(resp).await;
+        assert!(error["error"].as_str().unwrap().contains(told), "{error}");
+    }
+    let resp = app.get("/api/chats/missing/keepsakes").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let missing = "/api/chats/missing/keepsakes/albums";
+    let resp = app.post(missing, add("旅行", "1.png", picture)).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    let kept: Value = parse(app.get(&uri).await).await;
+    assert_eq!(kept["albums"].as_array().unwrap().len(), 1);
+    let path_of = |n: usize| {
+        let path = kept["albums"][0]["items"][n]["path"].as_str().unwrap();
+        format!("/api/chats/{chat_id}/{path}")
+    };
+    for encrypted in [false, true] {
+        if encrypted {
+            let body = json!({ "password": "correct horse battery" });
+            let resp = app.post("/api/encryption/enable", body).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        let resp = app.get(&path_of(0)).await;
+        assert_eq!(resp.headers()["content-type"], "image/png");
+        assert_eq!(bytes(resp).await, picture.as_slice());
+        let headers = [("X-GLB-Token", TOKEN), ("Range", "bytes=12-14")];
+        let resp = app.send("GET", &path_of(1), &headers, None).await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(bytes(resp).await, "012");
+        assert_eq!(parse::<Value>(app.get(&uri).await).await, kept);
+    }
 }

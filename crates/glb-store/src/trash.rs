@@ -338,6 +338,7 @@ impl BackupStore {
             })?;
             let dest = self.chat_dir(&restored.chat_id);
             copy_missing_files(&src.join("media"), &dest.join("media"))?;
+            self.merge_keepsakes(&dest, &src)?;
             fs::remove_dir_all(&src)?;
             info!(
                 "Restored trashed chat {trash_id} into {}, beside or into the one backed up again",

@@ -1,11 +1,12 @@
 //! Verification of all canonical files and media checksums (supporting encrypted vaults and
 //! shared cross-chat `stickers/` pool).
 
-use crate::canonical::{MessageLog, read_chat_info};
+use crate::canonical::{MessageLog, read_chat_info, read_note};
 use crate::crypto::VaultCipher;
+use crate::keepsakes::{KEEPSAKES_FILE, files_of};
 use crate::{BackupStore, chat_dirs, to_hex};
 use anyhow::Result;
-use glb_model::IntegrityReport;
+use glb_model::{IntegrityReport, Keepsakes};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
@@ -56,21 +57,30 @@ fn verify_chat(
 
     // Several messages may share one file; hash it only once.
     let mut digests: HashMap<String, Option<String>> = HashMap::new();
-    for att in log.records.iter().filter_map(|m| m.media.as_ref()) {
-        let label = format!("{name}/{}", att.path);
-        if !is_safe_relative_media_path(&att.path) {
+    let kept = read_note(&dir.join(KEEPSAKES_FILE), cipher)?.unwrap_or_else(|_| {
+        report
+            .malformed_lines
+            .push(format!("{name}/{KEEPSAKES_FILE}"));
+        Keepsakes::default()
+    });
+    let of_messages = (log.records.iter().filter_map(|m| m.media.as_ref()))
+        .map(|att| (&att.path, att.sha256.as_ref()));
+    let beside = files_of(&kept).map(|item| (&item.path, Some(&item.sha256)));
+    for (path, sha256) in of_messages.chain(beside) {
+        let label = format!("{name}/{path}");
+        if !is_safe_relative_media_path(path) {
             report.malformed_lines.push(label);
             continue;
         }
-        let target_file = if att.path.starts_with("stickers/") {
-            backup_dir.join(&att.path)
+        let target_file = if path.starts_with("stickers/") {
+            backup_dir.join(path)
         } else {
-            dir.join(&att.path)
+            dir.join(path)
         };
         let digest = digests
-            .entry(att.path.clone())
+            .entry(path.clone())
             .or_insert_with(|| hash_decrypted_file(&target_file, cipher));
-        match (digest, &att.sha256) {
+        match (digest, sha256) {
             (None, _) => report.media_missing.push(label),
             (Some(actual), Some(expected)) if actual != expected => {
                 report.media_hash_mismatch.push(label);

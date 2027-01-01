@@ -5,6 +5,7 @@
 import {
   ChatCoverage,
   ChatInfo,
+  Keepsakes,
   MessageRecord,
   MessageType,
   Reading,
@@ -95,6 +96,7 @@ export interface DemoChat {
   coverage?: ChatCoverage;
   info: ChatInfo;
   messages: MessageRecord[];
+  keepsakes?: Keepsakes;
 }
 
 type Line = [daysAgo: number, time: string, sender: string, text: string | null, extra?: Extra];
@@ -472,7 +474,92 @@ export function buildDemoChats(locale: DemoLocale = 'zh-TW'): DemoChat[] {
   demoMedia.clear();
   const chats = specs(locale).map(([id, title, isGroup, lines]) => chat(id, title, isGroup, lines));
   addSources(chats);
+  addKeepsakes(chats, locale);
   return chats;
+}
+
+const KEEPSAKES: Record<DemoLocale, Record<'trip' | 'party' | 'plan' | 'before' | 'reply', string>> = {
+  'zh-TW': {
+    trip: '山上兩天一夜',
+    party: '阿嬤生日',
+    plan: '週日 12:00 在家吃飯\n要帶：水果、飲料、蛋糕',
+    before: '週日 11:30 在家吃飯\n要帶：水果、飲料',
+    reply: '收到，我帶水果',
+  },
+  en: {
+    trip: 'Two days in the mountains',
+    party: 'Grandma\'s birthday',
+    plan: 'Sunday lunch at home, 12:00\nTo bring: fruit, drinks, cake',
+    before: 'Sunday lunch at home, 11:30\nTo bring: fruit, drinks',
+    reply: 'OK, I will bring the fruit',
+  },
+  ja: {
+    trip: '山で一泊二日',
+    party: 'おばあちゃんの誕生日',
+    plan: '日曜 12:00 家でお昼ごはん\n持ち物：果物、飲み物、ケーキ',
+    before: '日曜 11:30 家でお昼ごはん\n持ち物：果物、飲み物',
+    reply: '了解、果物を持っていくね',
+  },
+  th: {
+    trip: 'เที่ยวภูเขาสองวัน',
+    party: 'วันเกิดคุณยาย',
+    plan: 'วันอาทิตย์ 12:00 กินข้าวที่บ้าน\nของที่ต้องเอามา: ผลไม้ เครื่องดื่ม เค้ก',
+    before: 'วันอาทิตย์ 11:30 กินข้าวที่บ้าน\nของที่ต้องเอามา: ผลไม้ เครื่องดื่ม',
+    reply: 'โอเค เดี๋ยวเอาผลไม้ไป',
+  },
+};
+
+/** Two albums and a note of the family. */
+function addKeepsakes(chats: DemoChat[], locale: DemoLocale) {
+  const family = chats.find((c) => c.info.chat_id === 'family');
+  if (!family) return;
+  const text = KEEPSAKES[locale];
+  const items = (folder: string, seeds: number[], goneAt?: number) =>
+    seeds.map((seed, index) => {
+      const path = `media/${folder}/${seed}.svg`;
+      demoMedia.set(path, photo(seed));
+      return {
+        path,
+        mime: 'image/svg+xml',
+        size: 240_000 + seed * 9_137,
+        sha256: `demo-${folder}-${seed}`,
+        since: at(4, '03:00'),
+        ...(index === goneAt ? { gone_since: at(1, '03:00') } : {}),
+      };
+    });
+  const [first, second] = family.info.members.map((m) => m.display_name);
+  family.keepsakes = {
+    albums: [
+      {
+        id: 'trip',
+        name: text.trip,
+        items: items('albums/trip', [0, 1, 2, 3, 5], 3),
+        told: 4,
+        whole: true,
+        read_at: at(0, '03:00'),
+      },
+      {
+        id: 'party',
+        name: text.party,
+        items: items('albums/party', [4, 9]),
+        told: 6,
+        whole: false,
+        read_at: at(0, '03:00'),
+      },
+    ],
+    notes: [
+      {
+        id: 'lunch',
+        author: first,
+        at: at(3, '19:30'),
+        text: text.plan,
+        earlier_texts: [text.before],
+        items: items('notes/lunch', [10]),
+        comments: [{ author: second, at: at(3, '19:42'), text: text.reply }],
+        read_at: at(0, '03:00'),
+      },
+    ],
+  };
 }
 
 /** One chat that three sources read, and one that was not read whole. */

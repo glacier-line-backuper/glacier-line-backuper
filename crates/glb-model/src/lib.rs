@@ -2,9 +2,11 @@ use chrono::{DateTime, Duration, FixedOffset, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod keepsakes;
 mod media;
 mod readings;
 
+pub use keepsakes::{Album, Keepsakes, KeptItem, Note, NoteComment};
 pub use media::{
     ext_for_mime, guess_mime_from_filename, sniff_mime_from_bytes, strip_file_size_suffix,
 };

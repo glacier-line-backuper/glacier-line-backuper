@@ -193,6 +193,27 @@ function search(query: URLSearchParams): SearchHit[] {
     .slice(0, 200);
 }
 
+/** Add a file to an album, as the backend does. */
+function addToAlbum(chat: DemoChat, name: string, filename: string, base64: string) {
+  const now = new Date().toISOString();
+  const kept = (chat.keepsakes ??= { albums: [], notes: [] });
+  let album = kept.albums.find((a) => a.name === name);
+  if (!album) {
+    album = { id: `demo-${Date.now()}`, name, items: [], whole: false, read_at: now };
+    kept.albums.push(album);
+  }
+  const added = !album.items.some((item) => item.sha256 === base64);
+  if (added) {
+    const path = `media/albums/${album.id}/${album.items.length}-${filename}`;
+    const isVideo = /\.(mp4|mov|webm)$/i.test(filename);
+    const mime = isVideo ? 'video/mp4' : 'image/jpeg';
+    demoMedia.set(path, `data:${mime};base64,${base64}`);
+    // (The content stands in for its checksum.)
+    album.items.push({ path, mime, size: base64.length * 0.75, sha256: base64, since: now });
+  }
+  return { album_id: album.id, added, items: album.items.length };
+}
+
 function links(chat: DemoChat): ChatLinkItem[] {
   return visible(chat).flatMap((m) =>
     Array.from((m.text ?? '').matchAll(/https?:\/\/\S+/g), ([url]) => ({
@@ -426,6 +447,13 @@ export function demoRequest(pathWithQuery: string, method: string, body: unknown
   }
   if ((m = path.match(/^\/chats\/([^/]+)\/readings$/))) {
     return { runs: [], differing: visible(find(m[1])).filter(sourcesDiffer) };
+  }
+  if ((m = path.match(/^\/chats\/([^/]+)\/keepsakes$/))) {
+    return structuredClone(find(m[1]).keepsakes ?? { albums: [], notes: [] });
+  }
+  if ((m = path.match(/^\/chats\/([^/]+)\/keepsakes\/albums$/))) {
+    const [name, filename, base64] = [data.name, data.filename, data.data_base64].map(String);
+    return addToAlbum(find(m[1]), name, filename, base64);
   }
   if ((m = path.match(/^\/chats\/([^/]+)\/messages$/)) && method === 'GET') {
     return window(visible(find(m[1])), query);

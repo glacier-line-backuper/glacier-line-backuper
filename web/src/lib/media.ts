@@ -1,11 +1,11 @@
-import { MediaAttachment, MediaItem, MessageRecord, MessageType } from '../api';
+import { KeptItem, MediaAttachment, MediaItem, MessageRecord, MessageType } from '../api';
 
 export type MediaKind = 'image' | 'video' | 'audio' | 'file';
 
-/** A stored media file together with the message it belongs to. */
+/** A stored media file together with the message it belongs to, if it belongs to one. */
 export interface MediaRef {
   chatId: string;
-  seq: number;
+  seq?: number;
   title: string;
   path: string;
   kind: MediaKind;
@@ -35,6 +35,12 @@ export function toMediaRef(
     path: media.path,
     kind: mediaKind(message.type, media),
   };
+}
+
+/** A file of an album or a note. */
+export function keptItemRef(chatId: string, title: string, item: KeptItem): MediaRef {
+  const media = { ...item, mime: item.mime ?? null };
+  return { chatId, title, path: item.path, kind: mediaKind('file', media) };
 }
 
 export function mediaFileName(path: string): string {
