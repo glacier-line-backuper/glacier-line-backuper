@@ -112,6 +112,27 @@ pub enum Kept {
     Went(f64),
 }
 
+/// What came of opening a photo in the app's own viewer.
+pub enum Opened {
+    Photo(crate::vlm::Picture),
+    /// The photo is so high that buttons of the viewer lie over it.
+    Covered,
+    /// It is not where it was seen: nothing was touched.
+    Moved,
+    /// It did not come up.
+    NotHad,
+}
+
+/// A sticker, a photo or a video as a row of the list shows it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InView {
+    /// `sticker`, `image` or `video`.
+    pub kind: &'static str,
+    pub frame: Frame,
+    /// Whether it is one photo, which the app's viewer shows.
+    pub opens: bool,
+}
+
 /// The LINE app on one device.
 pub trait Screen {
     /// Make LINE readable for a while: on a computer this brings its window to the front.
@@ -317,6 +338,24 @@ pub trait Screen {
     /// Nothing where LINE's own window or screen cannot be had without anything else in it.
     fn shown(&mut self, _list: Frame) -> Result<Option<crate::keep::Shown>> {
         Ok(None)
+    }
+
+    /// The stickers, photos and videos in the latest look at the rows, where the app tells which
+    /// element of a row is the picture itself.
+    fn pictures_in_view(&self) -> Vec<InView> {
+        Vec::new()
+    }
+
+    /// Whether [`Screen::pictures_in_view`] can tell anything here.
+    fn tells_pictures(&self) -> bool {
+        false
+    }
+
+    /// The photo that is at this place of the list, as large as the app's own viewer shows it:
+    /// it is opened there, pictured, and the viewer left again by going back, so that the list
+    /// stands where it stood. An error where no further one is to be tried.
+    fn photo_opened(&mut self, _place: Frame) -> Result<Opened> {
+        Ok(Opened::NotHad)
     }
 
     /// What lay over the list in the latest look at its rows, where the device tells that.

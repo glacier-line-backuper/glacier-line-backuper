@@ -5,7 +5,8 @@
 //! is asked of Android's own layout dump; taps and swipes go through `adb shell input`. Nothing
 //! is installed on the device.
 
-use crate::ui::{Frame, Node, Role, Screen};
+use crate::ui::{Frame, InView, Node, Opened, Role, Screen};
+use crate::vlm::Picture;
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use std::process::Command;
@@ -139,6 +140,14 @@ pub struct AndroidLine {
     dragged: std::cell::Cell<bool>,
     /// What lay over the list whose rows were last handed out.
     covers: Vec<Frame>,
+    /// The stickers, photos and videos among those rows.
+    in_view: Vec<InView>,
+    /// The picture of the screen, as long as nothing was done to it and it was not looked at
+    /// again since.
+    pictured: Option<Picture>,
+    /// How many times as high as wide a photo may be at most so that none of the viewer's buttons
+    /// lies over it, once that was seen.
+    viewer: Option<f64>,
     /// The covers already named in the trace.
     named: std::collections::HashSet<String>,
     /// Whether the picture of the screen comes sooner as its bare dots than as a PNG, once
@@ -203,6 +212,7 @@ impl AndroidLine {
                 // It draws itself anew for the other screen.
                 std::thread::sleep(std::time::Duration::from_millis(1000));
                 self.latest = None;
+                self.pictured = None;
                 return Ok(());
             }
         }
@@ -246,6 +256,9 @@ impl AndroidLine {
             frames: Vec::new(),
             latest: None,
             covers: Vec::new(),
+            in_view: Vec::new(),
+            pictured: None,
+            viewer: None,
             named: std::collections::HashSet::new(),
             bare: std::cell::Cell::new(None),
             heap_limit: None,
@@ -396,6 +409,7 @@ impl AndroidLine {
     /// The key that goes back.
     pub fn press_back(&mut self) -> Result<()> {
         self.latest = None;
+        self.pictured = None;
         self.shell(&format!("{} keyevent KEYCODE_BACK", self.input()))
             .map(drop)
     }
@@ -403,8 +417,110 @@ impl AndroidLine {
     /// Touch the screen at one place.
     pub fn tap(&mut self, x: f64, y: f64) -> Result<()> {
         self.latest = None;
+        self.pictured = None;
         self.shell(&format!("{} tap {x:.0} {y:.0}", self.input()))
             .map(drop)
+    }
+
+    /// Touch the screen at one place, at once: the helper on the device does it sooner than a
+    /// command that has to be started.
+    fn touch(&mut self, x: f64, y: f64) -> Result<()> {
+        self.latest = None;
+        self.pictured = None;
+        match self.helped(&format!("drag {x:.0} {y:.0} {x:.0} {y:.0} 24 0")) {
+            Some(_) => Ok(()),
+            None => self.tap(x, y),
+        }
+    }
+
+    /// The photo LINE's viewer shows after one was touched in the chat, `high` times as high as
+    /// wide there. Nothing where the viewer did not come, or something lies over the photo.
+    fn photo_in_viewer(&mut self, high: f64) -> Result<Opened> {
+        const MOMENT: std::time::Duration = std::time::Duration::from_millis(150);
+        let trace = std::env::var_os("GLB_READER_TRACE").is_some();
+        let began = std::time::Instant::now();
+        while !self.front()?.contains(VIEWER) {
+            if began.elapsed() > std::time::Duration::from_secs(3) {
+                if trace {
+                    eprintln!("android: no viewer came up for the photo");
+                }
+                return Ok(Opened::NotHad);
+            }
+            std::thread::sleep(MOMENT);
+        }
+        // Until the photo is there and stands still.
+        let mut before: Option<Picture> = None;
+        while began.elapsed() < std::time::Duration::from_secs(12) {
+            std::thread::sleep(MOMENT);
+            let root = self.read()?;
+            let Some(room) = room_in_viewer(&root) else {
+                continue;
+            };
+            if high > room.high {
+                self.viewer = Some(room.high);
+                if trace {
+                    eprintln!("android: the viewer's buttons lie over a photo of this height");
+                }
+                return Ok(Opened::Covered);
+            }
+            let waits = root
+                .walk()
+                .iter()
+                .any(|n| n.native_role.contains("ProgressBar"));
+            let screen = AndroidLine::picture(self)?;
+            let dot = |length: f64| length.max(0.0) as u32;
+            let room = room.frame;
+            let part = (dot(room.x), dot(room.y), dot(room.width), dot(room.height));
+            let (pixels, width, height) = screen.cut(part);
+            let now = Picture {
+                width,
+                height,
+                pixels,
+            };
+            if !waits && before.as_ref().is_some_and(|b| b.pixels == now.pixels) {
+                let photo = on_black(&now);
+                if trace {
+                    let size = photo.as_ref().map(|p| (p.width, p.height));
+                    eprintln!(
+                        "android: a photo in the viewer, {size:?}, {} ms",
+                        began.elapsed().as_millis()
+                    );
+                }
+                return Ok(match photo {
+                    // One that fills the room goes on under the buttons.
+                    Some(photo) if photo.height >= now.height => Opened::Covered,
+                    Some(photo) => Opened::Photo(photo),
+                    None => Opened::NotHad,
+                });
+            }
+            before = Some(now);
+        }
+        if trace {
+            eprintln!("android: a photo in the viewer did not come to rest");
+        }
+        Ok(Opened::NotHad)
+    }
+
+    /// Back to the chat, by the key that goes back alone, and only as long as it is not there.
+    fn leave_viewer(&mut self) -> Result<()> {
+        let mut pressed = false;
+        for _ in 0..4 {
+            // It takes a moment to go: pressed twice, the key would leave the chat as well.
+            let began = std::time::Instant::now();
+            while began.elapsed() < std::time::Duration::from_secs(2) {
+                if self.shows_chat() && part(&self.read()?, MESSAGES).is_some() {
+                    return Ok(());
+                }
+                if self.front()?.contains(VIEWER) && !pressed {
+                    pressed = true;
+                    self.press_back()?;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            pressed = true;
+            self.press_back()?;
+        }
+        bail!("LINE did not come back to the chat from a photo")
     }
 
     /// How a command is to be worded so that it may read an app's private folder, if the
@@ -551,6 +667,7 @@ impl AndroidLine {
             };
             let y = week.bottom() + week.height * 2.0;
             self.latest = None;
+            self.pictured = None;
             self.shell(&format!("input swipe {from:.0} {y:.0} {to:.0} {y:.0} 200"))?;
             std::thread::sleep(CALENDAR_RESTS);
         }
@@ -887,6 +1004,79 @@ fn display_of_line(told: &str) -> Option<i32> {
     None
 }
 
+/// A photo in the list of messages, and that list.
+pub(crate) const PHOTO: &str = "chat_ui_row_image";
+const MESSAGES: &str = "chathistory_message_list";
+
+/// LINE's viewer of photos, as Android names it.
+const VIEWER: &str = "ChatVisualEndPageActivity";
+
+/// The room LINE's viewer shows a photo in that none of its own parts lies over.
+struct Room {
+    frame: Frame,
+    /// How many times as high as wide a photo in its middle may be.
+    high: f64,
+}
+
+/// That room: the buttons stand in rows over and under the middle. Nothing where no photo is
+/// shown.
+fn room_in_viewer(root: &Node) -> Option<Room> {
+    let all = root.walk();
+    let at = all
+        .iter()
+        .position(|node| node.id() == "zoom_image_view" && node.frame.height > 0.0)?;
+    let photo = all[at].frame;
+    let middle = photo.y + photo.height / 2.0;
+    let (mut top, mut bottom) = (photo.y, photo.bottom());
+    for node in &all[at + 1..] {
+        let over = node.frame;
+        // (The shade under the lower buttons lets the photo through.)
+        if node.id().contains("dim_background") || !overlap(&over, &photo) {
+            continue;
+        }
+        if over.y > middle {
+            bottom = bottom.min(over.y);
+        } else if over.bottom() < middle {
+            top = top.max(over.bottom());
+        } else if node.children.is_empty() {
+            return None;
+        }
+    }
+    Some(Room {
+        frame: Frame {
+            y: top,
+            height: bottom - top,
+            ..photo
+        },
+        high: 2.0 * (middle - top).min(bottom - middle) / photo.width,
+    })
+}
+
+/// The photo on a picture of the viewer: all of it but the black around.
+fn on_black(shown: &Picture) -> Option<Picture> {
+    let wide = shown.width as usize;
+    let dots = shown.pixels.as_chunks::<3>().0;
+    let (mut left, mut right, mut top, mut bottom) = (usize::MAX, 0, usize::MAX, 0);
+    for (at, dot) in dots.iter().enumerate() {
+        if dot.iter().any(|colour| *colour > 6) {
+            let (x, y) = (at % wide, at / wide);
+            (left, right) = (left.min(x), right.max(x + 1));
+            (top, bottom) = (top.min(y), bottom.max(y + 1));
+        }
+    }
+    if right <= left {
+        return None;
+    }
+    let part = (left, top, right - left, bottom - top);
+    let part = (part.0 as u32, part.1 as u32, part.2 as u32, part.3 as u32);
+    let (pixels, width, height) = shown.cut(part);
+    Some(Picture {
+        width,
+        height,
+        pixels,
+    })
+}
+
 const LINE_PACKAGE: &str = "jp.naver.line.android";
 
 /// Where LINE writes the text file of a chat before it offers to share it.
@@ -1077,12 +1267,45 @@ impl Screen for AndroidLine {
     }
 
     fn shown(&mut self, list: Frame) -> Result<Option<crate::keep::Shown>> {
-        // (As bare dots or packed, whichever this device is quicker with.)
-        let dots = crate::keep::Dots::Plain(AndroidLine::picture(self)?);
-        // Something else may have come in front since the rows were read.
-        Ok(self
-            .shows_chat()
-            .then(|| crate::keep::Shown::of(dots, list, 0.0, 0.0, 1.0)))
+        if self.pictured.is_none() {
+            // (As bare dots or packed, whichever this device is quicker with.)
+            let picture = AndroidLine::picture(self)?;
+            // Something else may have come in front since the rows were read.
+            if !self.shows_chat() {
+                return Ok(None);
+            }
+            self.pictured = Some(picture);
+        }
+        let dots = self.pictured.clone().map(crate::keep::Dots::Plain);
+        Ok(dots.map(|dots| crate::keep::Shown::of(dots, list, 0.0, 0.0, 1.0)))
+    }
+
+    fn pictures_in_view(&self) -> Vec<InView> {
+        self.in_view.clone()
+    }
+
+    fn tells_pictures(&self) -> bool {
+        true
+    }
+
+    fn photo_opened(&mut self, place: Frame) -> Result<Opened> {
+        let high = place.height / place.width;
+        if self.viewer.is_some_and(|room| high > room) {
+            return Ok(Opened::Covered);
+        }
+        // The list may have moved since it was looked at: what is touched has to be the photo.
+        let root = self.read()?;
+        let there = root
+            .walk()
+            .iter()
+            .any(|node| node.id() == PHOTO && node.frame == place);
+        if !there || !self.shows_chat() {
+            return Ok(Opened::Moved);
+        }
+        self.touch(place.x + place.width / 2.0, place.y + place.height / 2.0)?;
+        let photo = self.photo_in_viewer(high);
+        self.leave_viewer()?;
+        photo
     }
 
     fn covered(&self) -> &[Frame] {
@@ -1104,6 +1327,7 @@ impl Screen for AndroidLine {
         };
         // Whoever looks next wants to see what the screen has become.
         self.latest = None;
+        self.pictured = None;
         let near = |frame: &Frame| (frame.x - list.x).abs() + (frame.y - list.y).abs();
         let found = root
             .walk()
@@ -1113,6 +1337,11 @@ impl Screen for AndroidLine {
             .rev()
             .min_by(|a, b| near(&a.frame).total_cmp(&near(&b.frame)));
         self.covers = found.map(|list| covers_of(&root, list)).unwrap_or_default();
+        self.in_view = (found.iter())
+            .flat_map(|list| &list.children)
+            .flat_map(crate::line::phone::pictures)
+            .collect();
+        self.pictured = None;
         if std::env::var_os("GLB_READER_TRACE").is_some() {
             // Each kind of cover is named once, with where it was first seen.
             for node in root.walk() {
@@ -1151,6 +1380,7 @@ impl Screen for AndroidLine {
         let (from, to) = finger(list, &self.covers, distance);
         let distance = to - from;
         self.latest = None;
+        self.pictured = None;
         // A finger that rests before it lifts: lifted in motion, it would fling the list on by
         // an unknown amount.
         if self
@@ -1277,6 +1507,7 @@ impl Screen for AndroidLine {
             AndroidLine::back(self)?;
         }
         self.latest = None;
+        self.pictured = None;
         let _ = run(self, &format!("rm -f {EXPORTS}/*.txt"));
         outcome
     }
@@ -1285,6 +1516,7 @@ impl Screen for AndroidLine {
     /// of it by itself. Ended and started again it stands at its chat list; nothing is lost.
     fn start_anew(&mut self) -> Result<bool> {
         self.latest = None;
+        self.pictured = None;
         self.shell(&format!("am force-stop {LINE_PACKAGE}"))?;
         std::thread::sleep(std::time::Duration::from_secs(1));
         Screen::begin(self)?;
@@ -1305,6 +1537,7 @@ impl Screen for AndroidLine {
 
     fn back(&mut self) -> Result<bool> {
         self.latest = None;
+        self.pictured = None;
         AndroidLine::back(self)?;
         Ok(true)
     }
@@ -1330,6 +1563,85 @@ impl Screen for AndroidLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// LINE's viewer with a photo in it, by the places its elements were seen at.
+    #[test]
+    fn a_photo_in_the_viewer_is_taken_where_no_button_lies_over_it() {
+        let node = |id: &str, bounds: &str, inner: &str| {
+            format!(
+                r#"<node text="" resource-id="jp.naver.line.android:id/{id}" class="android.widget.ImageView" content-desc="" bounds="{bounds}">{inner}</node>"#
+            )
+        };
+        let viewer = |tooltip: &str| {
+            let xml = format!(
+                "<hierarchy>{}</hierarchy>",
+                node(
+                    "chat_gallery_root",
+                    "[0,0][1080,2400]",
+                    &[
+                        node("zoom_image_view", "[3,128][1077,2400]", ""),
+                        node(
+                            "chat_gallery_header",
+                            "[0,128][1080,254]",
+                            &node("chat_gallery_back", "[0,128][116,254]", ""),
+                        ),
+                        tooltip.to_string(),
+                        node(
+                            "chat_gallery_reaction_dim_background_view",
+                            "[0,1838][1080,2203]",
+                            ""
+                        ),
+                        node(
+                            "chat_gallery_image_edit_button",
+                            "[964,2095][1056,2187]",
+                            ""
+                        ),
+                        node("chat_media_content_action_bar", "[0,2203][1080,2400]", ""),
+                    ]
+                    .concat(),
+                )
+            );
+            room_in_viewer(&parse_dump(&xml, &mut Vec::new()))
+        };
+        let room = viewer("").expect("a photo");
+        assert_eq!((room.frame.y, room.frame.bottom()), (254.0, 2095.0));
+        // A photo of 3 by 4 is clear of them, one of 9 by 16 is not.
+        assert!(room.high > 4.0 / 3.0 && room.high < 16.0 / 9.0);
+        let tooltip = node("tooltip", "[85,236][781,455]", "");
+        assert_eq!(viewer(&tooltip).unwrap().frame.y, 455.0);
+        let nothing = parse_dump("<hierarchy></hierarchy>", &mut Vec::new());
+        assert!(room_in_viewer(&nothing).is_none());
+    }
+
+    #[test]
+    fn a_photo_is_cut_out_of_the_black_around_it() {
+        let shown = Picture {
+            width: 40,
+            height: 60,
+            pixels: (0..40 * 60)
+                .flat_map(|dot| {
+                    let (x, y) = (dot % 40, dot / 40);
+                    let on = (2..38).contains(&x) && (10..45).contains(&y);
+                    if on { [120, 7, 0] } else { [0; 3] }
+                })
+                .collect(),
+        };
+        let photo = on_black(&shown).unwrap();
+        assert_eq!((photo.width, photo.height), (36, 35));
+        assert!(
+            photo
+                .pixels
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .all(|dot| dot[0] == 120)
+        );
+        let black = Picture {
+            pixels: vec![0; 40 * 60 * 3],
+            ..shown
+        };
+        assert!(on_black(&black).is_none());
+    }
 
     #[test]
     fn the_finger_is_put_down_under_the_banners() {

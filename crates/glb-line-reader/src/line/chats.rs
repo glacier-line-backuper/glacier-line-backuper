@@ -361,6 +361,14 @@ const MOST_TURNS_TO_FIRST: usize = 200;
 
 const PHOTOS_PER_CHAT: usize = 40;
 
+/// How many photos of one chat are opened in the viewer of a phone.
+fn photos_opened() -> usize {
+    std::env::var("GLB_READER_PHOTOS")
+        .ok()
+        .and_then(|most| most.trim().parse().ok())
+        .unwrap_or(PHOTOS_PER_CHAT)
+}
+
 /// What a line of a chat LINE saved as text stands for, where that is a file: LINE writes a
 /// word in place of the photo, video, sticker or file.
 pub(crate) fn stands_for(text: &str) -> Option<&'static str> {
@@ -2040,6 +2048,9 @@ impl<'a> Chats<'a> {
         }
         if self.options.screens {
             reader = reader.keep_screens(Keeper::new(&self.options.folder, name));
+        }
+        if self.options.photos {
+            reader = reader.take_pictures(&self.options.folder, name, photos_opened());
         }
         finished(&mut reader, true)
     }

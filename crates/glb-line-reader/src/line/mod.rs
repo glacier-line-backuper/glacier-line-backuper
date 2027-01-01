@@ -4,6 +4,7 @@
 pub mod chats;
 pub mod parse;
 pub mod phone;
+mod pictures;
 mod runs;
 
 pub use chats::*;
@@ -14,6 +15,7 @@ use crate::ui::{Frame, Kept, Node, Older, Role, Screen};
 use anyhow::{Context, Result};
 use chrono::{NaiveDate, NaiveTime};
 use parse::{Item, Sender};
+use pictures::Pictures;
 use regex::Regex;
 use serde::Serialize;
 use std::sync::{Arc, LazyLock};
@@ -2243,6 +2245,8 @@ pub struct Reader<'a> {
     window: Box<dyn FnMut(Frame, Frame) + 'a>,
     /// Keeps the screens beside the transcript, where that is wanted.
     keeper: Option<Keeper>,
+    /// Gathers the stickers, photos and videos the screen shows, where that is wanted.
+    pictures: Option<Pictures>,
     beside: Option<Box<dyn Beside>>,
     memory_asked: Option<Instant>,
     /// What broke a reading off that is kept all the same.
@@ -2271,6 +2275,7 @@ impl<'a> Reader<'a> {
             told: Progress::default(),
             window: Box::new(|_, _| {}),
             keeper: None,
+            pictures: None,
             beside: None,
             memory_asked: None,
             trouble: None,
@@ -2348,6 +2353,15 @@ impl<'a> Reader<'a> {
     /// Keep the screens the chat is read from.
     pub fn keep_screens(mut self, keeper: Keeper) -> Self {
         self.keeper = Some(keeper);
+        self
+    }
+
+    /// Bring the stickers, photos and videos along as the screen shows them, in `folder`, each
+    /// file called by `name`; of the photos so many as the app's viewer shows them.
+    pub fn take_pictures(mut self, folder: &std::path::Path, name: &str, opened: usize) -> Self {
+        if self.screen.tells_pictures() {
+            self.pictures = Some(Pictures::new(folder, name, opened));
+        }
         self
     }
 
@@ -2558,7 +2572,13 @@ impl<'a> Reader<'a> {
                 line.seen = mark;
             }
         }
-        if let (Some(keeper), Some((shots, rows))) = (&mut self.keeper, self.placed.take()) {
+        let placed = self.placed.take();
+        if let (Some(mut pictures), Some((_, rows))) = (self.pictures.take(), &placed) {
+            pictures.hand_over(&mut transcript.lines, rows);
+        }
+        if let (Some(keeper), Some((shots, rows))) = (&mut self.keeper, placed) {
+            // Where the app tells which part of a row is the picture, none is guessed.
+            keeper.cuts(!self.screen.tells_pictures());
             keeper.name_in(&mut transcript, shots, &rows, self.options.since.is_some());
         }
         for line in &mut transcript.lines {
@@ -2701,8 +2721,13 @@ impl<'a> Reader<'a> {
         let started = Instant::now();
         let limit = self.options.limit;
         let control = Arc::clone(&self.control);
-        let ending =
-            move || control.stopping() || limit.is_some_and(|limit| started.elapsed() > limit);
+        // Nor is what the pictures of the chat take.
+        let pictured = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
+        let taking = std::rc::Rc::clone(&pictured);
+        let ending = move || {
+            control.stopping()
+                || limit.is_some_and(|limit| started.elapsed() > limit + taking.get())
+        };
         let mut went_on = false;
 
         // A list that tells all its rows, in view or not, is not gone through screen by
@@ -2918,6 +2943,8 @@ impl<'a> Reader<'a> {
             touch: self.screen.rows_touch(),
             ..Strip::default()
         };
+        // Where the first look stood.
+        let mut began_at: Option<f64> = None;
         let mut asked = 0.0;
         // How far the device says the list has moved since the last look that was taken in.
         let mut told = Some(0.0);
@@ -3081,6 +3108,22 @@ impl<'a> Reader<'a> {
             let next = (step * 1.5).min(full_step) * 1.25;
             let leaving = (gained > 0).then_some(list.bottom() - next);
             self.keep_strip(list, &mut strip, leaving);
+            // A message that comes in moves the list only where it stands at its newest end:
+            // no photo is opened there, lest another thing be touched in its place.
+            let began = *began_at.get_or_insert(strip.offset);
+            let moved_off = strip.offset < began - list.height * 0.2;
+            if let Some(pictures) = &mut self.pictures {
+                let control = &self.control;
+                let may_open = || (moved_off || from_here) && !control.stopping();
+                pictures.look(
+                    &mut *self.screen,
+                    list,
+                    &strip.last,
+                    &strip.last_ids,
+                    may_open,
+                );
+                pictured.set(pictures.took);
+            }
             told = Some(0.0);
             if trace {
                 eprintln!(
@@ -3237,6 +3280,12 @@ impl<'a> Reader<'a> {
             strip.gaps + self.screen.lost() + usize::from(ended == Ended::Words) + silent;
         let read = strip.rows.len();
         let shots = std::mem::take(&mut strip.shots);
+        if let Some(pictures) = &mut self.pictures {
+            pictures.place(|id| {
+                let row = strip.rows.iter().find(|row| row.id == id)?;
+                Some((row.at, row.at + row.height))
+            });
+        }
         let (mut entries, mut rooms, loose) = strip.oldest_first_placed();
         // A message of which only a part could be read is a place where the chat is not whole.
         gaps += loose.len();

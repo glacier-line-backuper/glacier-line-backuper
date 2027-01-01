@@ -354,6 +354,7 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 /// A picture as rows of red, green and blue.
+#[derive(Clone)]
 pub struct Picture {
     pub(crate) width: u32,
     pub(crate) height: u32,
