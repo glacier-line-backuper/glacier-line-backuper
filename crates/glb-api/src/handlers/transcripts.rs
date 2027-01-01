@@ -452,6 +452,10 @@ pub(super) fn store_transcript(
 /// photo itself can take their place when a later backup brings it.
 const PREVIEW_PREFIX: &str = "preview-";
 
+/// What the reader writes for several photos sent at once: one message on a phone's screen, kept
+/// as a text until a picture of it comes.
+const SEVERAL_PHOTOS: &str = "[照片（多張）]";
+
 fn kind_of(media: &TranscriptMedia) -> Option<MessageType> {
     Some(match media.kind.as_str() {
         "image" => MessageType::Image,
@@ -492,12 +496,13 @@ fn media_targets(
         .filter(|r| r.deleted_at.is_none() && !r.unsent)
     {
         let at = record.timestamp.naive_local();
+        let kind = if record.text.as_deref() == Some(SEVERAL_PHOTOS) {
+            SEVERAL_PHOTOS
+        } else {
+            record.msg_type.as_str()
+        };
         in_backup
-            .entry((
-                at.date(),
-                at.format("%H:%M").to_string(),
-                record.msg_type.as_str(),
-            ))
+            .entry((at.date(), at.format("%H:%M").to_string(), kind))
             .or_default()
             .push(record);
     }
@@ -513,13 +518,16 @@ fn media_targets(
             .and_then(kind_of)
             .or_else(|| MessageType::from_placeholder(&line.text))
             .or_else(|| line.text.starts_with("[檔案]").then_some(MessageType::File));
+        let kind = if line.text == SEVERAL_PHOTOS {
+            Some(SEVERAL_PHOTOS)
+        } else {
+            kind.map(|kind| kind.as_str())
+        };
         if let Some(kind) = kind {
             let Some(time) = line.time.clone() else {
                 continue;
             };
-            read.entry((line.date, time, kind.as_str()))
-                .or_default()
-                .push(index);
+            read.entry((line.date, time, kind)).or_default().push(index);
         }
     }
     let mut targets = Vec::new();
@@ -930,6 +938,44 @@ mod tests {
             media_targets(&transcript, &stored),
             [(3, "m4".to_string(), 4)]
         );
+    }
+
+    #[test]
+    fn a_picture_of_several_photos_goes_to_the_message_that_stands_for_them() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        let line = |text: &str, file: Option<&str>| TranscriptLine {
+            date: day,
+            time: Some("14:23".to_string()),
+            sender: Some("Amy".to_string()),
+            text: text.to_string(),
+            media: file.map(|file| TranscriptMedia {
+                file: file.to_string(),
+                kind: "image".to_string(),
+                name: None,
+                preview: true,
+            }),
+            ..Default::default()
+        };
+        let transcript = Transcript {
+            title: "Amy".to_string(),
+            lines: vec![
+                line("[照片]", Some("one.png")),
+                line(SEVERAL_PHOTOS, Some("several.png")),
+            ],
+            ..Default::default()
+        };
+        let now = Local::now().fixed_offset();
+        let clock = FixedOffset::east_opt(0);
+        let mut stored = transcript.records("c", None, clock, now, &HashMap::new());
+        for (seq, record) in stored.iter_mut().enumerate() {
+            record.seq = seq as u64 + 1;
+            record.id = format!("m{}", seq + 1);
+        }
+        let both = [(0, "m1".to_string(), 1), (1, "m2".to_string(), 2)];
+        assert_eq!(media_targets(&transcript, &stored), both);
+        // Once it has its picture the backup calls it a photo.
+        stored[1].msg_type = MessageType::Image;
+        assert_eq!(media_targets(&transcript, &stored), both);
     }
 
     #[test]

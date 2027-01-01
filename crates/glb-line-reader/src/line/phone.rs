@@ -6,7 +6,7 @@
 
 use super::parse::{self, Item, Sender};
 use super::{ChatRow, Window};
-use crate::ui::{Frame, Node};
+use crate::ui::{Frame, InView, Node};
 use chrono::NaiveDate;
 use regex::Regex;
 use std::sync::LazyLock;
@@ -98,13 +98,41 @@ pub struct Piece {
     pub time: Option<chrono::NaiveTime>,
 }
 
+/// The small pictures of the reactions under a message, whatever that message is.
+const REACTION: &str = "combination_sticker_thumbnail";
+
+/// The pictures of a row of the message list: which elements they are, and whether the element
+/// is one photo that the viewer shows.
+pub fn pictures(row: &Node) -> Vec<InView> {
+    let all = row.walk();
+    let found = all.iter().filter_map(|node| {
+        let (kind, opens) = match node.id() {
+            "chat_ui_row_sticker_view" => ("sticker", false),
+            crate::android::PHOTO => ("image", true),
+            "chathistory_row_msg_grid_image_root" => ("image", false),
+            "chat_ui_row_video_thumbnail" => ("video", false),
+            _ => return None,
+        };
+        Some(InView {
+            kind,
+            frame: node.frame,
+            opens,
+            over: Vec::new(),
+        })
+    });
+    found.collect()
+}
+
 /// What stands in for a message without words, named as LINE's own text export names it.
 fn kind_of(all: &[&Node]) -> Option<&'static str> {
     let has = |part: &str| all.iter().any(|n| n.id().contains(part));
     // Several photos sent at once are one message on screen, and a line each in LINE's export.
     if has("grid_image") {
-        Some("[照片（多張）]")
-    } else if has("sticker") {
+        Some(super::pictures::SEVERAL_PHOTOS)
+    } else if all
+        .iter()
+        .any(|n| n.id().contains("sticker") && !n.id().contains(REACTION))
+    {
         Some("[貼圖]")
     } else if has("row_image") || has("image_balloon") {
         Some("[照片]")
@@ -114,6 +142,8 @@ fn kind_of(all: &[&Node]) -> Option<&'static str> {
         Some("[語音訊息]")
     } else if has("file") {
         Some("[檔案]")
+    } else if has("sticker") {
+        Some("[貼圖]")
     } else {
         None
     }
@@ -389,6 +419,14 @@ mod tests {
             "",
         );
         assert_eq!(text(&grid), "[照片（多張）]");
+        // Somebody's reaction to a photo makes no sticker of it.
+        let id = |id: &str| node(id, "ImageView", "", "[114,400][600,560]", "");
+        let reaction = id("combination_sticker_thumbnail");
+        assert_eq!(text(&(id("chat_ui_row_image") + &reaction)), "[照片]");
+        assert_eq!(
+            text(&(id("chat_ui_row_sticker_view") + &reaction)),
+            "[貼圖]"
+        );
     }
 
     fn message_row(top: u32, parts: &str) -> String {

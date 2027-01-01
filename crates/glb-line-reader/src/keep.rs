@@ -8,6 +8,7 @@
 //! pictures that show nothing the others do not show are taken out, and the rest are numbered
 //! from the oldest on.
 
+use crate::line::parse::MEDIA_PLACEHOLDER;
 use crate::line::{Media, Transcript, stands_for};
 use crate::ui::Frame;
 use crate::vlm::Picture;
@@ -21,6 +22,15 @@ use std::thread::JoinHandle;
 pub enum Dots {
     Png(Vec<u8>),
     Plain(Picture),
+}
+
+impl Dots {
+    pub fn picture(self) -> Result<Picture> {
+        match self {
+            Dots::Png(png) => Picture::decode(&png),
+            Dots::Plain(picture) => Ok(picture),
+        }
+    }
 }
 
 /// What a look at the messages showed.
@@ -204,8 +214,8 @@ impl Shots {
 
 /// The part of a row of a chat that is the sticker or the photo (left, top, width, height):
 /// the largest of what stands on the one colour behind it, beside which there are the face,
-/// the name and the time. All of the row where there is no such colour (a patterned
-/// wallpaper), nothing where nothing large enough is drawn.
+/// the name and the time. Nothing where there is no such colour (on a patterned wallpaper the
+/// name, the face and the time could not be told from it) or nothing large enough is drawn.
 fn drawn(pixels: &[u8], width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
     /// Less than this is no sticker.
     const LEAST: u32 = 24;
@@ -214,29 +224,25 @@ fn drawn(pixels: &[u8], width: u32, height: u32) -> Option<(u32, u32, u32, u32)>
     if width < LEAST || height < LEAST || dots.len() != wide * high {
         return None;
     }
-    let mut counted: HashMap<[u8; 3], usize> = HashMap::new();
-    for dot in dots {
-        *counted.entry(*dot).or_default() += 1;
-    }
-    let (ground, times) = counted
-        .into_iter()
-        .max_by_key(|(dot, times)| (*times, *dot))?;
+    let (ground, times) = most_common(dots)?;
     if times * 4 < dots.len() {
-        return Some((0, 0, width, height));
+        return None;
     }
     let on_it = |x: usize, y: usize| {
         let dot = dots[y * wide + x];
         (0..3).any(|colour| dot[colour].abs_diff(ground[colour]) > 12)
     };
-    // The stretch with the most on it, where stretches are parted by `room` of nothing.
-    let largest = |full: Vec<usize>, room: usize| {
+    // The stretch with the most on it, where stretches are parted by `room` of nothing; with
+    // `last_one` the last of those that have much on them.
+    let largest = |full: Vec<usize>, room: usize, last_one: bool| {
         let (mut best, mut best_has) = (None, 0);
         let (mut began, mut last, mut has) = (None, 0, 0);
         for (at, times) in full.iter().copied().chain([0]).enumerate() {
             let ends = at == full.len() || (began.is_some() && at > last + room && times > 0);
-            if ends && has > best_has {
+            let enough = if last_one { best_has / 4 } else { best_has };
+            if ends && has > enough {
                 best = began.map(|began| (began, last + 1));
-                best_has = has;
+                best_has = best_has.max(has);
             }
             if ends {
                 (began, has) = (None, 0);
@@ -252,14 +258,44 @@ fn drawn(pixels: &[u8], width: u32, height: u32) -> Option<(u32, u32, u32, u32)>
     let room = (wide / 100).max(3);
     let down = |x: usize, rows: (usize, usize)| (rows.0..rows.1).filter(|y| on_it(x, *y)).count();
     let across = |y: usize, part: (usize, usize)| (part.0..part.1).filter(|x| on_it(*x, y)).count();
-    let part = largest((0..wide).map(|x| down(x, (0, high))).collect(), room)?;
-    let rows = largest((0..high).map(|y| across(y, part)).collect(), room)?;
+    let part = largest((0..wide).map(|x| down(x, (0, high))).collect(), room, false)?;
+    // What an answer repeats of the message it answers stands over the sticker.
+    let rows = largest((0..high).map(|y| across(y, part)).collect(), room, true)?;
     // A name over the sticker may be wider than it.
     let inner = (part.0..part.1).map(|x| down(x, rows)).collect();
-    let inner = largest(inner, room)?;
+    let inner = largest(inner, room, false)?;
     let part = (part.0 + inner.0, part.0 + inner.1);
     let size = ((part.1 - part.0) as u32, (rows.1 - rows.0) as u32);
     (size.0 >= LEAST && size.1 >= LEAST).then_some((part.0 as u32, rows.0 as u32, size.0, size.1))
+}
+
+/// The colour most of these dots have, and how many have it.
+fn most_common(dots: &[[u8; 3]]) -> Option<([u8; 3], usize)> {
+    let mut counted: HashMap<[u8; 3], usize> = HashMap::new();
+    for dot in dots {
+        *counted.entry(*dot).or_default() += 1;
+    }
+    counted
+        .into_iter()
+        .max_by_key(|(dot, times)| (*times, *dot))
+}
+
+/// Whether what was cut out of a row, of which LINE tells only that it is a photo, a sticker or
+/// a file, can only be a sticker: the colour behind the row shows through beside it, which it
+/// does not beside a photo, and no one other colour fills it as it fills the bubble of a file.
+fn is_sticker(row: &[u8], row_width: u32, part: &[u8], (width, height): (u32, u32)) -> bool {
+    let Some((ground, _)) = most_common(row.as_chunks::<3>().0) else {
+        return false;
+    };
+    let dots = part.as_chunks::<3>().0;
+    let through = dots.iter().filter(|dot| **dot == ground).count();
+    let drawn: Vec<[u8; 3]> = dots.iter().filter(|dot| **dot != ground).copied().collect();
+    let most = most_common(&drawn).map_or(0, |(_, times)| times);
+    width <= 2 * height
+        && height <= 2 * width
+        && width * 2 <= row_width
+        && through * 20 >= dots.len()
+        && most * 10 <= drawn.len() * 7
 }
 
 /// What the writing thread wrote: how many bytes of each picture, and what went wrong first.
@@ -284,6 +320,8 @@ pub struct Keeper {
     order: Vec<u32>,
     /// The stickers and photos to be cut out of them.
     small: Vec<Small>,
+    /// Whether any are.
+    cuts: bool,
 }
 
 /// A sticker or a photo as the chat shows it: which line it is, and the part of which kept
@@ -292,6 +330,8 @@ pub struct Keeper {
 struct Small {
     line: usize,
     kind: &'static str,
+    /// Whether LINE does not say that it is one of this kind.
+    guessed: bool,
     id: u32,
     from: f64,
     to: f64,
@@ -352,7 +392,13 @@ impl Keeper {
             written: Written::default(),
             order: Vec::new(),
             small: Vec::new(),
+            cuts: true,
         }
+    }
+
+    /// Whether stickers and photos are to be cut out of the kept pictures.
+    pub fn cuts(&mut self, cuts: bool) {
+        self.cuts = cuts;
     }
 
     /// The chat is about to be read.
@@ -440,14 +486,20 @@ impl Keeper {
                 .collect();
         }
         self.small = (transcript.lines.iter().zip(rows).enumerate())
-            .filter(|(_, (line, _))| line.media.is_none() && line.time.is_some())
+            .filter(|(_, (line, _))| self.cuts && line.media.is_none() && line.time.is_some())
             .filter_map(|(at, (line, row))| {
-                let kind = line.kind.or_else(|| stands_for(&line.text))?;
+                let guessed = line.text == MEDIA_PLACEHOLDER;
+                let kind = if guessed {
+                    "sticker"
+                } else {
+                    stands_for(&line.text)?
+                };
                 matches!(kind, "sticker" | "image").then_some(())?;
                 let (id, from, to) = shots.whole(*row)?;
                 Some(Small {
                     line: at,
                     kind,
+                    guessed,
                     id,
                     from,
                     to,
@@ -486,6 +538,9 @@ impl Keeper {
                 pixels,
             };
             let (pixels, width, height) = row.cut(part);
+            if small.guessed && !is_sticker(&row.pixels, row.width, &pixels, (width, height)) {
+                continue;
+            }
             let file = format!("{}-small-{:05}.png", self.name, small.line);
             std::fs::write(self.out.join(&file), pack(&pixels, width, height)?)?;
             line.media = Some(Media {
@@ -537,10 +592,7 @@ impl Keeper {
 }
 
 fn write(folder: &Path, id: u32, shown: Shown) -> Result<usize> {
-    let picture = match shown.dots {
-        Dots::Png(png) => Picture::decode(&png)?,
-        Dots::Plain(picture) => picture,
-    };
+    let picture = shown.dots.picture()?;
     let (pixels, width, height) = picture.cut(shown.part);
     anyhow::ensure!(width > 0 && height > 0, "a picture without the messages");
     let png = pack(&pixels, width, height)?;
@@ -723,12 +775,47 @@ mod tests {
     fn a_sticker_is_cut_out_of_its_row() {
         let plain = row_with_sticker(|_, _| [140, 171, 216]);
         assert_eq!(drawn(&plain, 600, 200), Some((70, 40, 130, 150)));
-        // Nothing tells it from a patterned wallpaper: the whole row is kept.
+        // Nothing tells it, or the name over it, from a patterned wallpaper.
         let pattern = row_with_sticker(|x, y| [(x * 7 % 251) as u8, (y * 5 % 241) as u8, 90]);
-        assert_eq!(drawn(&pattern, 600, 200), Some((0, 0, 600, 200)));
+        assert_eq!(drawn(&pattern, 600, 200), None);
+        // In an answer the message it answers stands over the sticker, in a bubble that has
+        // more on it than the sticker.
+        let answer: Vec<u8> = (0..300u32 * 600)
+            .flat_map(|at| {
+                let (x, y) = (at % 600, at / 600);
+                let quoted = (70..470).contains(&x) && (10..110).contains(&y);
+                let sticker = (70..200).contains(&x) && (130..280).contains(&y);
+                match (quoted, sticker) {
+                    (true, _) => [255; 3],
+                    (_, true) => [(x % 250) as u8, 180, (y % 250) as u8],
+                    _ => [140, 171, 216],
+                }
+            })
+            .collect();
+        assert_eq!(drawn(&answer, 600, 300), Some((70, 130, 130, 150)));
         // A row with nothing on it, and one of a time alone.
         assert_eq!(drawn(&[255; 600 * 200 * 3], 600, 200), None);
         assert_eq!(drawn(&[255; 10 * 10 * 3], 10, 10), None);
+    }
+
+    #[test]
+    fn a_row_of_no_told_kind_gives_a_sticker_only_where_it_can_be_nothing_else() {
+        let ground = [140, 171, 216];
+        let row = vec![ground; 600 * 200].concat();
+        let part = |dot: &dyn Fn(u32, u32) -> [u8; 3]| -> Vec<u8> {
+            (0..130 * 150)
+                .flat_map(|at| dot(at % 130, at / 130))
+                .collect()
+        };
+        let colours = |x: u32, y: u32| [x as u8, 180, y as u8];
+        let round = |x: u32, y: u32| (x.abs_diff(65).pow(2) + y.abs_diff(75).pow(2)) < 65 * 65;
+        let sticker = part(&|x, y| if round(x, y) { colours(x, y) } else { ground });
+        let photo = part(&|x, y| colours(x, y));
+        let bubble = part(&|x, y| if round(x, y) { [255; 3] } else { ground });
+        let is = |part: &[u8]| is_sticker(&row, 600, part, (130, 150));
+        assert!(is(&sticker));
+        assert!(!is(&photo) && !is(&bubble));
+        assert!(!is_sticker(&row, 200, &sticker, (130, 150)));
     }
 
     #[test]
