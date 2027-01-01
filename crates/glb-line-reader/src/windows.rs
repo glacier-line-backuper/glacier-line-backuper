@@ -10,7 +10,7 @@
 //! controls that take a text and a click as messages.
 
 use crate::line::{SAVE_CHAT_LABELS, Window};
-use crate::ui::{Frame, Node, Older, Picture, Role, Screen};
+use crate::ui::{Frame, Node, Older, Role, Screen};
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
@@ -647,7 +647,7 @@ impl WinLine {
             };
             let mut numbers = std::ptr::null_mut();
             let count = self
-                ._automation
+                .automation
                 .IntSafeArrayToNativeArray(array, &mut numbers);
             let _ = SafeArrayDestroy(array);
             let Ok(count) = count else {

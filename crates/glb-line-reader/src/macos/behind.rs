@@ -38,6 +38,7 @@ pub(super) struct Behind {
     /// LINE's window, once it was found: on another desktop, or after it was minimized, LINE
     /// itself may name none.
     window: Option<Cf>,
+    /// Empty while the list of chats is read.
     title: String,
     /// The button over the messages that says whose chat it is.
     header: Option<Cf>,
@@ -93,8 +94,8 @@ impl MacLine {
     /// Leave LINE's window where it is, behind others or on another desktop, while it is read.
     pub fn behind(mut self) -> Result<Self> {
         set_window_location().context(
-            "This version of macOS does not let LINE be read in the background. Try again \
-             with --in-foreground",
+            "This version of macOS does not let LINE be read in the background. Read \
+             it in front instead",
         )?;
         self.behind = Some(Behind::default());
         Ok(self)
@@ -143,7 +144,12 @@ impl MacLine {
 
     pub(super) fn reading_behind(&mut self, title: &str) {
         if let Some(behind) = &mut self.behind {
-            behind.title = title.to_string();
+            // What was known of the chat before says nothing of this one.
+            *behind = Behind {
+                window: behind.window.take(),
+                title: title.to_string(),
+                ..Behind::default()
+            };
         }
     }
 
@@ -213,6 +219,9 @@ impl MacLine {
     /// The rows in view, told as if the window had stayed where it was first.
     pub(super) fn rows_behind(&mut self, asked: Frame) -> Result<Vec<Node>> {
         self.bring_back()?;
+        if self.among_chats() {
+            return Ok(self.rows_at_rest(asked));
+        }
         for look in 0..LOOKS {
             if look > 0 || !self.same_chat() || self.list_now() != self.known_list() {
                 if look > 0 {
@@ -232,6 +241,13 @@ impl MacLine {
             }
         }
         bail!("LINE's window kept changing while it was read")
+    }
+
+    /// Whether it is the list of chats that is read, and not a chat.
+    fn among_chats(&self) -> bool {
+        self.behind
+            .as_ref()
+            .is_some_and(|behind| behind.title.is_empty())
     }
 
     fn known_list(&self) -> Option<Frame> {

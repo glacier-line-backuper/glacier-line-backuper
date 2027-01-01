@@ -369,6 +369,8 @@ export interface CollectorConfig {
   line_app_android_methods?: LineAppMethod[];
   line_app_recognizer?: string | null;
   line_app_keep_screens?: boolean;
+  /** LINE for Mac stays behind the other windows while it is read. */
+  line_app_background?: boolean;
   line_app_chat_minutes?: number | null;
   /** The ntfy topic notices are sent to, such as https://ntfy.sh/a-name-of-one's-own. */
   ntfy_url?: string | null;
@@ -419,6 +421,8 @@ export interface LineAppRun {
 export interface LineAppStatus {
   /** Whether the reader program is installed next to this one. */
   available: boolean;
+  /** Whether LINE on this computer can stay behind the other windows (a Mac). */
+  background?: boolean;
   running: boolean;
   /** Whether the run stands still because a pause was asked for. */
   paused?: boolean;

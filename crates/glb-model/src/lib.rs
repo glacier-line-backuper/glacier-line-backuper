@@ -447,6 +447,10 @@ pub struct CollectorConfig {
     /// Keep the pictures of the screen beside the messages that were read from it.
     #[serde(default)]
     pub line_app_keep_screens: bool,
+    /// Leave LINE for Mac behind the other windows while it is read: only what its screen says
+    /// is read then, without photos and files.
+    #[serde(default)]
+    pub line_app_background: bool,
     /// How long one chat may be read, in minutes.
     #[serde(default)]
     pub line_app_chat_minutes: Option<u32>,
@@ -571,6 +575,7 @@ impl Default for CollectorConfig {
             line_app_android_methods: Vec::new(),
             line_app_recognizer: None,
             line_app_keep_screens: false,
+            line_app_background: false,
             line_app_chat_minutes: None,
         }
     }

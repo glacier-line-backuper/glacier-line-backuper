@@ -291,6 +291,18 @@ export function SourceCard({
               <span>{t.keepScreensLabel}</span>
             </label>
           </div>
+          {status?.background && devices.includes('computer') && (
+            <div style={row}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={cfg.line_app_background ?? false}
+                  onChange={(e) => void updateConfig({ line_app_background: e.target.checked })}
+                />
+                <span>{t.backgroundLabel}</span>
+              </label>
+            </div>
+          )}
           <div style={row}>
             <span>{t.chatMinutesLabel}</span>
             <select

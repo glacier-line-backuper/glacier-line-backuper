@@ -67,6 +67,8 @@ pub(crate) struct Run {
 pub(crate) struct Status {
     /// Whether the reader program is there to be started.
     pub available: bool,
+    /// Whether LINE on this computer can be told to stay behind the other windows (a Mac).
+    pub background: bool,
     pub running: bool,
     /// Whether the run in progress stands still because the user asked for a pause.
     pub paused: bool,
@@ -118,6 +120,7 @@ impl LineApp {
     pub(crate) fn snapshot(&self) -> Status {
         let mut status = self.lock().clone();
         status.available = reader_path().is_some();
+        status.background = cfg!(target_os = "macos");
         status
     }
 }
@@ -221,6 +224,11 @@ fn ways_to_read(config: &CollectorConfig) -> Vec<LineAppMethod> {
     ways
 }
 
+/// Whether LINE for Mac is to be read behind the other windows.
+fn goes_behind(config: &CollectorConfig) -> bool {
+    config.line_app_background && config.line_app_device == LineAppDevice::Computer
+}
+
 /// The recognition service of the configuration.
 fn recognizer_address(config: &CollectorConfig) -> Option<&str> {
     config
@@ -232,12 +240,14 @@ fn recognizer_address(config: &CollectorConfig) -> Option<&str> {
 
 /// What keeps the ways that were chosen from being used, in words for the user.
 fn not_set_up(config: &CollectorConfig) -> Option<&'static str> {
-    (ways_to_read(config).contains(&LineAppMethod::Picture) && recognizer_address(config).is_none())
-        .then_some(
-            "Reading chats from pictures of the screen needs a recognition service, and none is \
+    (!(cfg!(target_os = "macos") && goes_behind(config))
+        && ways_to_read(config).contains(&LineAppMethod::Picture)
+        && recognizer_address(config).is_none())
+    .then_some(
+        "Reading chats from pictures of the screen needs a recognition service, and none is \
              set. Enter its address in the settings of the LINE app, or choose another way of \
              reading",
-        )
+    )
 }
 
 /// The arguments the reader is started with for this configuration.
@@ -270,7 +280,13 @@ fn reader_arguments(
     if let Some(days) = days {
         arguments.extend(["--days".to_string(), days.to_string()]);
     }
-    let ways = ways_to_read(config);
+    let behind = cfg!(target_os = "macos") && goes_behind(config);
+    let ways = if behind {
+        arguments.push("--in-background".to_string());
+        vec![LineAppMethod::Screen]
+    } else {
+        ways_to_read(config)
+    };
     if ways != [LineAppMethod::Auto] {
         let names: Vec<&str> = ways.iter().map(|way| way.as_argument()).collect();
         arguments.extend(["--method".to_string(), names.join(",")]);
@@ -280,7 +296,8 @@ fn reader_arguments(
     {
         arguments.extend(["--ocr".to_string(), address.to_string()]);
     }
-    if config.line_app_keep_screens {
+    // (LINE for Mac does not draw a window that others cover.)
+    if config.line_app_keep_screens && !behind {
         arguments.push("--keep-screens".to_string());
     }
     if let Some(minutes) = config.line_app_chat_minutes.filter(|minutes| *minutes > 0) {
@@ -908,6 +925,33 @@ mod tests {
         config.line_app_device = LineAppDevice::Computer;
         config.line_app_methods = vec![LineAppMethod::Files];
         assert!(!told(&config).contains("--method"));
+    }
+
+    #[test]
+    fn line_for_mac_stays_behind_other_windows_where_that_is_wanted() {
+        let mut config = CollectorConfig {
+            line_app_methods: vec![LineAppMethod::Export, LineAppMethod::Picture],
+            line_app_keep_screens: true,
+            line_app_background: true,
+            preserve_unread_badge: true,
+            ..CollectorConfig::default()
+        };
+        let told = |config: &CollectorConfig| {
+            reader_arguments(config, Path::new("/x"), Limits::default(), None, None).join(" ")
+        };
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                told(&config),
+                "sync --out /x --in-background --method screen"
+            );
+            assert!(not_set_up(&config).is_none());
+        } else {
+            assert!(!told(&config).contains("--in-background"));
+        }
+        // A phone is no window of this computer.
+        config.line_app_device = LineAppDevice::Android;
+        assert!(!told(&config).contains("--in-background"));
+        assert!(told(&config).contains("--keep-screens"));
     }
 
     #[test]

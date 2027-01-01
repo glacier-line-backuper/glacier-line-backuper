@@ -66,6 +66,19 @@ pub fn connect(device: &Device) -> Result<(Box<dyn ui::Screen>, &'static str)> {
     }
 }
 
+/// The LINE app of this computer, read behind other windows: a Mac only. LINE for Windows is
+/// read there as it is.
+pub fn connect_behind() -> Result<(Box<dyn ui::Screen>, &'static str)> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok((Box::new(macos::MacLine::connect()?.behind()?), "line-mac"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        connect_desktop()
+    }
+}
+
 /// The LINE app of this computer.
 pub fn connect_desktop() -> Result<(Box<dyn ui::Screen>, &'static str)> {
     #[cfg(target_os = "macos")]

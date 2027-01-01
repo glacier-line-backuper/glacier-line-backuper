@@ -160,6 +160,11 @@ struct SyncArgs {
     /// since the last run is left out
     #[arg(long)]
     state: Option<std::path::PathBuf>,
+    /// On a Mac: leave LINE behind the other windows while its chats are read, with `--method
+    /// screen`. What needs LINE in front is left out: its export, photos and files, pictures of
+    /// the screen. (LINE for Windows is read behind other windows anyway)
+    #[arg(long)]
+    in_background: bool,
     /// Do not put a cover over LINE's window while its chats are read
     #[arg(long)]
     no_cover: bool,
@@ -758,6 +763,27 @@ impl Ways {
     }
 }
 
+/// The ways to read where LINE for Mac stays behind other windows: what is left to the program
+/// is the screen then, and what cannot be had there is said before anything is begun.
+fn ways_behind(method: Vec<Method>, behind: bool, screens: bool) -> Result<Vec<Method>> {
+    if !behind {
+        return Ok(method);
+    }
+    if screens {
+        anyhow::bail!(
+            "--keep-screens does not work with --in-background on a Mac: LINE does not draw its \
+             window while others cover it"
+        );
+    }
+    if method
+        .iter()
+        .any(|way| !matches!(way, Method::Auto | Method::Screen))
+    {
+        anyhow::bail!("--in-background works with `--method screen` only");
+    }
+    Ok(vec![Method::Screen])
+}
+
 fn sync(args: SyncArgs) -> Result<()> {
     use glb_line_reader::line::{Chat, Chats, ChatsOptions};
     let SyncArgs {
@@ -774,12 +800,15 @@ fn sync(args: SyncArgs) -> Result<()> {
         ocr,
         ocr_languages,
         state,
+        in_background,
         no_cover,
         no_media,
         media_dir,
     } = args;
     let known = state.as_ref().is_some_and(|state| state.exists());
     let android = matches!(DEVICE.get(), Some(glb_line_reader::Device::Android(_)));
+    let behind = in_background && !android && cfg!(target_os = "macos");
+    let method = ways_behind(method, behind, keep_screens)?;
     std::fs::create_dir_all(&out)?;
     let out = out.canonicalize()?;
     let kept = match media_dir {
@@ -811,7 +840,8 @@ fn sync(args: SyncArgs) -> Result<()> {
         screens: keep_screens,
         ways: ways.mark,
         known: state,
-        photos: !no_media,
+        // (LINE shows the menu for saving only in front.)
+        photos: !no_media && !behind,
     };
     if no_cover {
         // SAFETY: nothing else runs yet that could read the environment at the same time.
@@ -976,6 +1006,8 @@ fn sync(args: SyncArgs) -> Result<()> {
             ))
         };
         (screen, "line-android")
+    } else if behind {
+        glb_line_reader::connect_behind()?
     } else {
         connect_desktop()?
     };
