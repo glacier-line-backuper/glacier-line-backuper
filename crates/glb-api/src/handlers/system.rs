@@ -8,7 +8,9 @@ use anyhow::{Context, Result};
 use axum::Json;
 use axum::extract::State;
 use chrono::Local;
-use glb_model::{BackupGap, Capabilities, CollectorPhase, Edition, IntegrityReport, SystemStatus};
+use glb_model::{
+    BackupGap, Capabilities, CollectorPhase, Edition, IntegrityReport, KeptCounts, SystemStatus,
+};
 use glb_store::{BackupStore, available_disk_bytes, is_cloud_synced_path};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -42,6 +44,11 @@ fn system_status(store: &BackupStore) -> Result<SystemStatus> {
     } else {
         store.media_type_counts().unwrap_or((0, 0, 0, 0))
     };
+    let kept = if locked {
+        KeptCounts::default()
+    } else {
+        store.keepsake_counts().unwrap_or_default()
+    };
     let storage = store.storage_breakdown();
     let avatar_ids = if locked {
         Vec::new()
@@ -59,6 +66,7 @@ fn system_status(store: &BackupStore) -> Result<SystemStatus> {
         video_count,
         file_count,
         sticker_count,
+        kept,
         storage,
         avatar_ids,
         line_pc_installed: is_line_pc_installed(),

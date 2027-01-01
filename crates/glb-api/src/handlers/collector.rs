@@ -1,13 +1,15 @@
 //! Control of the LINE Chrome extension collector.
 
-use super::non_blank;
+use super::{line_app, non_blank};
 use crate::AppState;
 use crate::error::ApiError;
 use axum::Json;
 use axum::extract::{Query, State};
 use chrono::Local;
 use glb_collector_chrome::ChromeExtRulePack;
-use glb_model::{CollectorConfig, CollectorPhase, CollectorStatus, PauseMode, RemoteChatEntry};
+use glb_model::{
+    BackupSource, CollectorConfig, CollectorPhase, CollectorStatus, PauseMode, RemoteChatEntry,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -39,7 +41,15 @@ pub(crate) async fn chats(
     State(state): State<AppState>,
     Query(q): Query<RemoteChatsQuery>,
 ) -> Result<Json<Vec<RemoteChatEntry>>, ApiError> {
-    Ok(Json(state.collector().list_remote_chats(q.refresh).await?))
+    let collector = state.collector();
+    let listed = collector.list_remote_chats(q.refresh).await?;
+    let config = collector.status().config;
+    if !config.uses(BackupSource::LineApp) {
+        return Ok(Json(listed));
+    }
+    Ok(Json(
+        line_app::with_known_chats(&state, &config, listed).await?,
+    ))
 }
 
 pub(crate) async fn save_config(
@@ -70,10 +80,8 @@ pub(crate) async fn sync(State(state): State<AppState>) -> Result<Json<Collector
     match status.phase {
         CollectorPhase::Syncing => {}
         CollectorPhase::LoggedIn => {
-            if !status.config.select_all_chats && status.config.selected_chat_titles.is_empty() {
-                return Err(ApiError::bad_request(
-                    "請至少勾選一個要備份的聊天室（或開啟「全選所有聊天室」）",
-                ));
+            if status.config.includes_no_chat() {
+                return Err(ApiError::bad_request(line_app::NOTHING_CHOSEN));
             }
             let collector = Arc::clone(&collector_mgr);
             tokio::spawn(async move {

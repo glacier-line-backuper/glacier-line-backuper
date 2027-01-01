@@ -312,3 +312,71 @@ fn the_pages_exported_show_albums_and_notes() {
     let page = std::io::read_to_string(zip.by_name("index.html").unwrap()).unwrap();
     assert!(page.contains(&format!("src=\"{}\"", kept.items[0].path)));
 }
+
+#[test]
+fn albums_are_counted_and_notes_are_found_by_a_search() {
+    let (_dir, store, id) = store_with_chat();
+    let now = at("2027-01-02T10:00:00+08:00");
+    assert_eq!(store.keepsake_counts().unwrap(), Default::default());
+    store
+        .keep_album(&id, album("旅行", &[1, 2], 2), now)
+        .unwrap();
+    let note = |day: &str, text: &str| NoteRead {
+        author: "小明".into(),
+        at: at(&format!("{day}T09:00:00+08:00")),
+        text: text.into(),
+        files: vec![photo(5)],
+        comments: vec![glb_model::NoteComment {
+            author: "小美".into(),
+            at: None,
+            text: "我帶 Cake".into(),
+        }],
+    };
+    let first = vec![note("2026-12-20", "七點在車站"), note("2026-12-22", "房租")];
+    store.keep_notes(&id, first, now).unwrap();
+    let changed = vec![note("2026-12-20", "八點在公園")];
+    store.keep_notes(&id, changed, now).unwrap();
+
+    // The photo of a note is none of an album.
+    let counts = store.keepsake_counts().unwrap();
+    assert_eq!((counts.albums, counts.album_items, counts.notes), (1, 2, 2));
+
+    let find = |filter: SearchFilter| -> Vec<String> {
+        let hits = store.search_notes(filter, 100).unwrap();
+        assert!(hits.iter().all(|hit| hit.chat_id == id));
+        hits.into_iter().map(|hit| hit.text).collect()
+    };
+    let of = |query| SearchFilter {
+        query,
+        ..Default::default()
+    };
+    assert_eq!(find(of("公園")), ["八點在公園"]);
+    // What it said before, a comment whatever its case, and whose it is.
+    assert_eq!(find(of("車站")), ["七點在車站"]);
+    assert_eq!(find(of("cake")), ["小美: 我帶 Cake"; 2]);
+    assert_eq!(find(of("小明")), ["房租", "八點在公園"]);
+    assert!(find(of("旅行")).is_empty() && find(of(" ")).is_empty());
+    let days = SearchFilter {
+        date_from: Some("2026-12-21"),
+        ..Default::default()
+    };
+    assert_eq!(find(days), ["房租"]);
+    let elsewhere = SearchFilter {
+        chat_id: Some("another"),
+        ..of("公園")
+    };
+    assert!(find(elsewhere).is_empty());
+    let photos = SearchFilter {
+        msg_type: Some("image"),
+        ..of("公園")
+    };
+    assert!(find(photos).is_empty());
+
+    // Nothing of them lies about in an index, so an encrypted backup finds them as well.
+    store.enable_encryption("correct horse").unwrap();
+    assert_eq!(find(of("公園")), ["八點在公園"]);
+    // And they go with the chat.
+    store.delete_chat(&id).unwrap();
+    assert!(find(of("公園")).is_empty());
+    assert_eq!(store.keepsake_counts().unwrap(), Default::default());
+}

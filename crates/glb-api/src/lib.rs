@@ -347,6 +347,7 @@ fn protected_routes(state: &AppState) -> Router<AppState> {
         .route("/chats/{chat_id}/export/zip/save", post(chats::save_zip))
         .route("/import/txt", post(chats::import_txt))
         .route("/search", get(chats::search))
+        .route("/search/notes", get(chats::search_notes))
         .route("/avatars/{sender_id}", get(media::avatar))
         .route("/media", get(media::list))
         .route("/chats/{chat_id}/media", post(media::attach))

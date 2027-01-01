@@ -13,8 +13,8 @@ use axum::response::{IntoResponse, Response};
 use chrono::{FixedOffset, Local, NaiveDate};
 use glb_collector_txt::{ParseOptions, parse_line_txt};
 use glb_model::{
-    ChatInfo, ChatLinkItem, ChatSummary, ImportResult, MessageRecord, Reading, ReadingMethod,
-    ReadingPlatform, ReadingRun, ReadingSource, SearchHit,
+    ChatInfo, ChatLinkItem, ChatSummary, ImportResult, MessageRecord, NoteHit, Reading,
+    ReadingMethod, ReadingPlatform, ReadingRun, ReadingSource, SearchHit,
 };
 use glb_store::{BackupStore, DataExportFormat, DateRange, MessageWindow, SearchFilter};
 use serde::{Deserialize, Serialize};
@@ -126,21 +126,36 @@ pub(crate) struct SearchQuery {
     limit: Option<usize>,
 }
 
+impl SearchQuery {
+    fn filter(&self) -> SearchFilter<'_> {
+        SearchFilter {
+            query: &self.q,
+            chat_id: self.chat_id.as_deref().filter(|id| !id.is_empty()),
+            msg_type: self.msg_type.as_deref(),
+            date_from: self.date_from.as_deref(),
+            date_to: self.date_to.as_deref(),
+        }
+    }
+}
+
 pub(crate) async fn search(
     State(state): State<AppState>,
     Query(q): Query<SearchQuery>,
 ) -> Result<Json<Vec<SearchHit>>, ApiError> {
     let hits = state
-        .with_store(move |store| {
-            let filter = SearchFilter {
-                query: &q.q,
-                chat_id: q.chat_id.as_deref().filter(|id| !id.is_empty()),
-                msg_type: q.msg_type.as_deref(),
-                date_from: q.date_from.as_deref(),
-                date_to: q.date_to.as_deref(),
-            };
-            store.search_messages(filter, q.limit.unwrap_or(100))
-        })
+        .with_store(move |store| store.search_messages(q.filter(), q.limit.unwrap_or(100)))
+        .await?;
+    Ok(Json(hits))
+}
+
+/// The notes a search finds. They are no messages, so they are told apart.
+pub(crate) async fn search_notes(
+    State(state): State<AppState>,
+    Query(q): Query<SearchQuery>,
+) -> Result<Json<Vec<NoteHit>>, ApiError> {
+    let limit = q.limit.unwrap_or(100);
+    let hits = state
+        .with_store(move |store| store.search_notes(q.filter(), limit))
         .await?;
     Ok(Json(hits))
 }
