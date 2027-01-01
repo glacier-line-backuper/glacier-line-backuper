@@ -392,7 +392,9 @@ fn top_of(element: &Cf) -> f64 {
 /// Whether every row of a look has words, and there is no room between two of them, where a
 /// row did not answer: LINE's rows stand edge to edge.
 fn tells_all(rows: &[Node]) -> bool {
-    rows.iter().all(|row| crate::line::row_text(row).is_some())
+    // In the list of chats every row is a button that says all of it in its label.
+    let chat = |row: &Node| row.role == Role::Button && !row.label.is_empty();
+    (rows.iter().all(chat) || rows.iter().all(|row| crate::line::row_text(row).is_some()))
         && rows
             .windows(2)
             .all(|two| two[1].frame.y - two[0].frame.bottom() <= 4.0)
@@ -734,21 +736,26 @@ impl MacLine {
             .iter()
             .find(|(x, _)| (x - list.x).abs() < 1.0)
             .map(|way| way.1);
-        match known {
+        let told = match known {
             Some(true) => self.rows_at_points(list),
             Some(false) => self.rows_by_probing(list),
-            None => {
-                let by_app = self.rows_by_probing(list);
-                let by_list = self.rows_at_points(list);
-                if !by_app.is_empty() || !by_list.is_empty() {
-                    self.ways.push((list.x, by_list.len() > by_app.len()));
-                }
-                if by_list.len() > by_app.len() {
-                    by_list
-                } else {
-                    by_app
-                }
-            }
+            None => Vec::new(),
+        };
+        // The way that told rows before may tell none later on: then both are tried again.
+        if !told.is_empty() {
+            return told;
+        }
+        self.ways.retain(|(x, _)| (x - list.x).abs() >= 1.0);
+        self.handles.clear();
+        let by_app = self.rows_by_probing(list);
+        let by_list = self.rows_at_points(list);
+        if !by_app.is_empty() || !by_list.is_empty() {
+            self.ways.push((list.x, by_list.len() > by_app.len()));
+        }
+        if by_list.len() > by_app.len() {
+            by_list
+        } else {
+            by_app
         }
     }
 
@@ -2490,6 +2497,38 @@ impl Drop for MacGlass {
 #[cfg(test)]
 mod glass_tests {
     use super::*;
+
+    #[test]
+    fn a_list_of_chats_tells_all_by_its_labels() {
+        let row = |role: Role, label: &str, y: f64| Node {
+            role,
+            native_role: String::new(),
+            label: label.to_string(),
+            value: String::new(),
+            frame: Frame {
+                x: 0.0,
+                y,
+                width: 300.0,
+                height: 71.0,
+            },
+            handle: 0,
+            children: Vec::new(),
+        };
+        let chats = [
+            row(Role::Button, "一, 好", 0.0),
+            row(Role::Button, "二, 好", 71.0),
+        ];
+        assert!(tells_all(&chats));
+        // A message that is there and has no words yet is waited for.
+        assert!(!tells_all(&[
+            row(Role::Text, "好", 0.0),
+            row(Role::Button, "", 71.0)
+        ]));
+        assert!(!tells_all(&[
+            row(Role::Text, "好", 0.0),
+            row(Role::Button, "回覆", 71.0)
+        ]));
+    }
 
     #[test]
     fn a_place_of_the_picture_is_found_on_the_screen() {

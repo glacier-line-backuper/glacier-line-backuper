@@ -24,6 +24,11 @@ use anyhow::{Context, Result, bail};
 use std::ffi::{c_char, c_void};
 use std::time::{Duration, Instant};
 
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
+}
+
 unsafe extern "C" {
     fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
 }
@@ -32,6 +37,9 @@ unsafe extern "C" {
 const FIELD_WINDOW: u32 = 51;
 /// How long after a press LINE may still come to the front for it.
 const COMES_FORWARD: Duration = Duration::from_millis(900);
+/// So long no key was pressed before something in LINE is, and so long that is waited for.
+const HANDS_OFF: f64 = 1.2;
+const WAITS_FOR_HANDS: Duration = Duration::from_secs(120);
 /// How often a look is taken again because the window moved or was drawn anew meanwhile.
 const LOOKS: usize = 5;
 
@@ -153,6 +161,9 @@ impl MacLine {
         // By the order of the windows: not every app answers the system whether it is in front.
         let front = front_process().filter(|process| *process != self.pid);
         // (A click sent to LINE alone leaves the front as it is, but does not always open a chat.)
+        if front.is_some() {
+            until_nobody_types()?;
+        }
         self.perform(handle, "AXPress")?;
         let Some(front) = front else { return Ok(()) };
         let began = Instant::now();
@@ -314,6 +325,23 @@ impl MacLine {
         }
         Ok(true)
     }
+}
+
+/// Wait until the user makes a pause in typing. While LINE comes to the front it gets the keys,
+/// and what is typed would end up in the chat, and be sent by the return key.
+fn until_nobody_types() -> Result<()> {
+    /// The keyboard itself, not what programs make up; a key that goes down.
+    const HARDWARE: i32 = 1;
+    const KEY_DOWN: u32 = 10;
+    let began = Instant::now();
+    // SAFETY: takes two numbers and gives one.
+    while unsafe { CGEventSourceSecondsSinceLastEventType(HARDWARE, KEY_DOWN) } < HANDS_OFF {
+        if began.elapsed() > WAITS_FOR_HANDS {
+            bail!("somebody was typing all the time, so no chat was opened in LINE");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
 }
 
 /// The process whose ordinary window is the front one.
