@@ -22,8 +22,8 @@ use axum::{Router, middleware};
 use glb_collector_chrome::CollectorManager;
 use glb_store::BackupStore;
 use handlers::{
-    accounts as account_handlers, archive, chats, collector, encryption, mcp, media, public,
-    system, trash,
+    accounts as account_handlers, archive, chats, collector, encryption, keepsakes, mcp, media,
+    public, system, trash,
 };
 use serde::Serialize;
 use std::io::Read;
@@ -335,6 +335,11 @@ fn protected_routes(state: &AppState) -> Router<AppState> {
             post(trash::purge_messages),
         )
         .route("/chats/{chat_id}/messages", get(chats::messages))
+        .route("/chats/{chat_id}/keepsakes", get(keepsakes::get))
+        .route(
+            "/chats/{chat_id}/keepsakes/albums",
+            post(keepsakes::add_to_album),
+        )
         .route("/chats/{chat_id}/links", get(chats::links))
         .route("/chats/{chat_id}/export/html", get(chats::export_html))
         .route("/chats/{chat_id}/export/data", get(chats::export_data))
