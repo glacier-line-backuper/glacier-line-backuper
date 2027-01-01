@@ -354,6 +354,8 @@ fn finished(reader: &mut Reader, begun: bool) -> Result<Transcript> {
 /// How many photos of one chat are pictured in one run: each takes a few seconds.
 /// So many turns in a row that change nothing tell that the list of chats is at its end.
 const STILL_AT_END: usize = 3;
+/// How often chats are looked for where none is told.
+const LOOKS_FOR_CHATS: usize = 10;
 /// No list of chats is longer than so many turns of three times its height.
 const MOST_TURNS_TO_FIRST: usize = 200;
 
@@ -1038,8 +1040,7 @@ impl<'a> Chats<'a> {
                 self.not_reached = in_view;
                 break;
             }
-            let list = self.show_chat_list()?;
-            let rows = self.chat_rows(list)?;
+            let (list, rows) = self.chats_in_view()?;
             let left = self.left(&rows);
             for (at, title) in self.options.only.iter().enumerate() {
                 if rows.iter().any(|row| row.is_titled(title)) {
@@ -1100,8 +1101,7 @@ impl<'a> Chats<'a> {
         let mut before: Option<Vec<String>> = None;
         let mut unchanged = 0;
         for _ in 0..MOST_TURNS_TO_FIRST {
-            let list = self.show_chat_list()?;
-            let rows = self.chat_rows(list)?;
+            let (list, rows) = self.chats_in_view()?;
             let labels: Vec<String> = rows.into_iter().map(|row| row.label).collect();
             unchanged = if before.as_ref() == Some(&labels) {
                 unchanged + 1
@@ -1124,6 +1124,27 @@ impl<'a> Chats<'a> {
             self.settle();
         }
         Ok(moves)
+    }
+
+    /// The chats in view where there must be some. LINE tells none of them now and then, for a
+    /// moment: that is neither the end of the list nor a LINE without chats.
+    fn chats_in_view(&mut self) -> Result<(Frame, Vec<ChatRow>)> {
+        for look in 0..LOOKS_FOR_CHATS {
+            if look > 0 {
+                sleep(SETTLE * 2);
+            }
+            if look == LOOKS_FOR_CHATS / 2 {
+                self.screen.begin()?;
+            }
+            let list = self.show_chat_list()?;
+            let rows = self.chat_rows(list)?;
+            if !rows.is_empty() {
+                return Ok((list, rows));
+            }
+        }
+        anyhow::bail!(
+            "LINE's list of chats told no chat. Look whether LINE shows any, and try again"
+        )
     }
 
     fn chat_rows(&mut self, list: Frame) -> Result<Vec<ChatRow>> {

@@ -66,6 +66,9 @@ struct App {
     /// So many turns of the wheel the list of chats does not answer after a chat was opened.
     sleepy: usize,
     sleeps: usize,
+    /// Every so many looks at the list of chats it tells none of them (0: it always does).
+    blank_each: usize,
+    list_looks: usize,
     /// Its search goes to a day.
     has_calendar: bool,
     /// How many rows are there when a chat is opened.
@@ -166,6 +169,8 @@ impl App {
             first: 0,
             sleepy: 0,
             sleeps: 0,
+            blank_each: 0,
+            list_looks: 0,
             has_calendar: false,
             fetched_at_first: 40,
             looks: 0,
@@ -223,6 +228,10 @@ impl Screen for App {
 
     fn rows_in_view(&mut self, list: Frame) -> Result<Vec<Node>> {
         if list.x < LIST.x {
+            self.list_looks += 1;
+            if self.blank_each > 0 && self.list_looks.is_multiple_of(self.blank_each) {
+                return Ok(Vec::new());
+            }
             return Ok(self
                 .chats
                 .iter()
@@ -513,7 +522,7 @@ fn all_chats_are_read_wherever_the_list_stood_and_however_it_moves_by_itself() {
     let mut dice = Dice(31);
     let chats = (0..40).map(|n| made_up_chat(&format!("聊天{n}"), 12, &mut dice));
     let mut app = App::new(chats.collect(), Manners::default(), 9);
-    (app.shows, app.first, app.sleepy) = (15, 22, 2);
+    (app.shows, app.first, app.sleepy, app.blank_each) = (15, 22, 2, 3);
     let (read, outcome) = run(&mut app, by_the_tree());
     let failed: Vec<_> = (read.iter())
         .filter(|chat| matches!(chat, Chat::Failed { .. }))
@@ -521,6 +530,14 @@ fn all_chats_are_read_wherever_the_list_stood_and_however_it_moves_by_itself() {
     assert!(failed.is_empty(), "{failed:?}");
     assert_eq!(outcome.unwrap(), 40);
     assert_eq!(app.opened, (0..40).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_list_that_tells_no_chat_is_not_one_that_was_read() {
+    let mut app = App::new(three_chats(), Manners::default(), 9);
+    app.blank_each = 1;
+    let error = run(&mut app, by_the_tree()).1.unwrap_err();
+    assert!(error.to_string().contains("told no chat"), "{error:#}");
 }
 
 #[test]
