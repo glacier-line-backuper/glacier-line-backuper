@@ -1820,6 +1820,36 @@ impl Screen for MacLine {
         self.save_photo(handle, own, folder, name)
     }
 
+    /// The small picture the chat shows: LINE keeps it for longer than the photo itself.
+    fn photo_pictured_of_row(
+        &mut self,
+        handle: usize,
+        _own: bool,
+        folder: &Path,
+        name: &str,
+    ) -> Result<Option<PathBuf>> {
+        if !self.is_drawn() {
+            return Ok(None);
+        }
+        let row = behind::frame_of(self.element(handle)?);
+        let whole = (self.lists.iter()).any(|(list, _)| {
+            list.x <= row.x + 1.0
+                && row.x < list.x + list.width
+                && row.y >= list.y - 1.0
+                && row.bottom() <= list.bottom() + 1.0
+        });
+        if !whole {
+            return Ok(None);
+        }
+        let seen = picture_in_window(self.pid, row)?;
+        let Some(png) = crate::keep::photo_of(&crate::vlm::Picture::decode(&seen.png)?)? else {
+            return Ok(None);
+        };
+        let file = folder.join(format!("{name}.png"));
+        std::fs::write(&file, png)?;
+        Ok(Some(file))
+    }
+
     fn file_of_row(
         &mut self,
         handle: usize,

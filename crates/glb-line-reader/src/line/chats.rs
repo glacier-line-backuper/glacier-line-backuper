@@ -1421,11 +1421,12 @@ impl<'a> Chats<'a> {
         'walk: loop {
             let rows = self.screen.rows_in_view(list)?;
             // Only a row with enough of it inside the list can be clicked: one that is coming
-            // in at the top waits for the next look. Every other row counts, in view as a
+            // in at the top waits for the next look, which goes half a list further, so that
+            // all of it is there to be pictured. Every other row counts, in view as a
             // whole or not, since it is by its rows that a look is joined to the one before.
             let can_be_clicked = |row: &Node| {
                 let inside = row.frame.bottom().min(list.bottom()) - row.frame.y.max(list.y);
-                inside >= row.frame.height.min(160.0)
+                inside >= row.frame.height.min((list.height * 0.45).max(160.0))
             };
             let first = rows.iter().position(can_be_clicked).unwrap_or(rows.len());
             let seen: Vec<&Node> = rows[first..].iter().collect();
@@ -1656,8 +1657,9 @@ impl<'a> Chats<'a> {
                         });
                     }
                     Ok(None) if self.screen.saved_before() => saved_before = true,
-                    // Where the app offers no saving, a picture of how it shows the photo.
-                    Ok(None) if *kind == "image" => {
+                    // Where the app offers no saving, a picture of how it shows the photo or
+                    // the video.
+                    Ok(None) => {
                         if let Ok(Some(file)) = self.screen.photo_pictured_of_row(
                             row.handle,
                             sender == parse::Sender::Me,
@@ -1676,7 +1678,6 @@ impl<'a> Chats<'a> {
                             });
                         }
                     }
-                    Ok(None) => {}
                     Err(error) => {
                         if trace {
                             eprintln!("photo: {error:#}");

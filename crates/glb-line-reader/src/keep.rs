@@ -269,6 +269,19 @@ fn drawn(pixels: &[u8], width: u32, height: u32) -> Option<(u32, u32, u32, u32)>
     (size.0 >= LEAST && size.1 >= LEAST).then_some((part.0 as u32, rows.0 as u32, size.0, size.1))
 }
 
+/// The photo in a picture of its row, as a PNG file. `None` where its edges cannot be told, or
+/// what is there is too small to be one.
+pub(crate) fn photo_of(row: &Picture) -> Result<Option<Vec<u8>>> {
+    let Some(part) = drawn(&row.pixels, row.width, row.height) else {
+        return Ok(None);
+    };
+    let (pixels, width, height) = row.cut(part);
+    if width < 60 || height < 60 {
+        return Ok(None);
+    }
+    pack(&pixels, width, height).map(Some)
+}
+
 /// The colour most of these dots have, and how many have it.
 fn most_common(dots: &[[u8; 3]]) -> Option<([u8; 3], usize)> {
     let mut counted: HashMap<[u8; 3], usize> = HashMap::new();
