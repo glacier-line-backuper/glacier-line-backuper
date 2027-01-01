@@ -6,13 +6,14 @@
 
 ![Chat view](docs/screenshots/chat-en.png)
 
-> **Important: automatic backup works until 26 January 2027.** LINE has [announced](https://help.line.me/line/smartphone?contentId=200001456) that "LINE for Chrome" ends on that day. Automatic backup signs in through it, so it will no longer be able to back up new messages. Let one complete backup finish before then. What is already backed up is not affected: you can still browse, search, export and archive it, and keep adding chats exported from LINE on your phone or computer with "Import TXT".
+> **Important: automatic backup through LINE for Chrome works until 26 January 2027.** LINE has [announced](https://help.line.me/line/smartphone?contentId=200001456) that "LINE for Chrome" ends on that day. Let one complete backup finish before then, and switch to the source that **reads the LINE app itself** (Windows, macOS or Android; not in 0.2.0, only in versions after it). If you would rather not, you can keep adding text with "Import TXT". What is already backed up is not affected. Which one to switch to is told in [Backing up from the LINE app](docs/line-app.md#chrome-版結束後改用什麼) (Chinese).
 
 > **Unofficial software.** This project is not affiliated with, authorized or endorsed by LY Corporation (LINE). Please read [Risks and responsibility](#risks-and-responsibility) before using it.
 
 ## What it does
 
-- **Automatic backup**: sign in once; new messages and the original photos, videos, files and stickers are backed up in the background.
+- **Automatic backup from LINE for Chrome** (until 26 January 2027): sign in once; new messages and the original photos, videos and files are backed up in the background. Pictures of stickers can be turned on as well.
+- **Automatic backup from the LINE app** (versions after 0.2.0): reads LINE for Windows, macOS or Android where you are signed in. How many photos and files can be saved depends on the platform; see [the table](docs/line-app.md#照片影片檔案貼圖會存下什麼) (Chinese).
 - **Import old history**: `.txt` chat exports from the LINE phone app can be imported; messages that are already there are skipped.
 - **Browse and search**: read chats the way a chat app shows them, full-text search in Chinese, English, Japanese and Thai, jump to a date, see all media and links of a chat.
 - **Unsent messages stay**: a message that was backed up before it was unsent is kept and marked.
@@ -48,15 +49,17 @@ Later updates are installed from inside the app (Settings → Version and update
 2. On the "Auto Backup" page, scan the QR code with LINE on your phone.
 3. Tick the chats to back up. From then on backups run whenever the computer is on.
 
+These steps are for LINE for Chrome and stop working on 26 January 2027. After that, set up [the LINE app as the source](docs/line-app.md#開始使用) (Chinese).
+
 Importing `.txt` exports needs no LINE sign-in. The interface is available in Traditional Chinese, English, Japanese and Thai; the detailed documentation is in Traditional Chinese for now.
 
 ## Risks and responsibility
 
 **Relation to LINE.** Independent open-source software, not affiliated with, authorized or endorsed by LY Corporation. "LINE" is a trademark of its owner.
 
-**Your data.** Chats, contacts and media are processed and stored only on your computer or your own server. Nothing is uploaded to us and there is no telemetry. The program connects only to LINE's servers, Google (to download Chrome for Testing and the LINE extension), GitHub (to check for updates), and the remote storage you configure yourself, if any.
+**Your data.** Chats, contacts and media are processed and stored only on your computer or your own server. Nothing is uploaded to us and there is no telemetry. The program connects only to LINE's servers, Google (to download Chrome for Testing and the LINE extension), GitHub (to check for updates), and the services you set up yourself, if any (remote storage, phone notices, text recognition).
 
-**Risk of automatic backup.** Automatic backup drives the official LINE extension by automation without LINE's authorization, which may be against LINE's terms of service; LINE may restrict or delete an account for it. You bear this risk. Importing `.txt` exports involves no automation.
+**Risk of automatic backup.** Automatic backup drives the official LINE extension or the LINE app by automation without LINE's authorization, which may be against LINE's terms of service; LINE may restrict or delete an account for it. You bear this risk. Importing `.txt` exports involves no automation.
 
 **Unsent messages and other people's data.** A backup contains other people's messages and personal data; how you keep, share and use it is your responsibility.
 

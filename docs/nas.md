@@ -10,6 +10,8 @@
 - **不要把管理介面直接開放到網際網路。** 介面本身沒有 HTTPS；請只在家用網路或 VPN（Tailscale、NAS 內建的 VPN）內使用，或放在有憑證的反向代理之後。能登入的人可以讀取全部備份內容。
 - 同一個 LINE 帳號請只在一處使用自動備份。NAS 上登入後，電腦上的桌面版若登入同一帳號會把它擠下線。
 
+> **2027 年 1 月 26 日之後**：下面的掃碼登入用的是「Chrome 版 LINE」，到那天為止。之後伺服器版要改讀 Android 裝置上的 LINE（映像檔內含 `adb`），可以是實體裝置，也可以是[在容器裡跑的 Android](line-app.md#沒有螢幕的-linux-主機在容器裡跑-android)。本頁的範本沒有設定這一段，讀取程式必須連得到那台裝置。
+
 ## Synology（DSM 7.2 以上，Container Manager）
 
 範本：[apps/server/examples/synology/docker-compose.yml](../apps/server/examples/synology/docker-compose.yml)

@@ -9,6 +9,8 @@
 - 啟動時自動下載官方 Chrome for Testing 與 LINE 擴充功能至 `/config/collector/runtime/`，映像檔本身**不重新散布**第三方程式。
 - 與大眾版 Desktop 共用 100% 相同的核心程式碼、網頁介面與備份正本格式。
 
+> LINE 於 2027 年 1 月 26 日結束「Chrome 版 LINE」。下面的掃碼登入到那天為止，之後請改讀 Android 裝置上的 LINE，見[從 LINE 應用程式備份](../../docs/line-app.md#chrome-版結束後改用什麼)。
+
 ## 快速啟動
 
 ```bash
