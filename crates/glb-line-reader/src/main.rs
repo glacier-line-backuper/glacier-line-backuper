@@ -326,7 +326,7 @@ fn main() -> Result<()> {
         }
         Command::Compare => compare(),
         Command::Recognize { languages, apart } => recognize(&languages, apart),
-        Command::Sync(args) => sync(args),
+        Command::Sync(args) => sync_covered(args),
         Command::Convert { out, files } => convert(&out, &files),
         Command::Replay {
             folder,
@@ -794,7 +794,37 @@ fn ways_behind(method: Vec<Method>, behind: bool, screens: bool) -> Result<Vec<M
     Ok(vec![Method::Screen])
 }
 
-fn sync(args: SyncArgs) -> Result<()> {
+/// Read the chats, on a Mac under a cover that tells how far it is and lets the user pause. It is
+/// drawn by the first thread, as the system wants it, and the chats are read by another.
+fn sync_covered(args: SyncArgs) -> Result<()> {
+    let control = control();
+    #[cfg(target_os = "macos")]
+    {
+        let android = matches!(DEVICE.get(), Some(glb_line_reader::Device::Android(_)));
+        if !(android || args.in_background || args.no_cover)
+            && let Some(mut panel) =
+                glb_line_reader::macpanel::Panel::new(std::sync::Arc::clone(&control))
+        {
+            let reading = {
+                let control = std::sync::Arc::clone(&control);
+                std::thread::spawn(move || sync(args, control))
+            };
+            while !reading.is_finished() {
+                // Not before LINE's list of chats was found.
+                if control.progress().1 > 0 {
+                    panel.look();
+                }
+                panel.turn(0.05);
+            }
+            return (reading.join()).unwrap_or_else(|_| {
+                Err(anyhow::anyhow!("the reading ended by a fault of its own"))
+            });
+        }
+    }
+    sync(args, control)
+}
+
+fn sync(args: SyncArgs, control: std::sync::Arc<glb_line_reader::control::Control>) -> Result<()> {
     use glb_line_reader::line::{Chat, Chats, ChatsOptions};
     let SyncArgs {
         out,
@@ -854,6 +884,7 @@ fn sync(args: SyncArgs) -> Result<()> {
         photos: !no_media && !behind,
     };
     if no_cover {
+        control.without_cover();
         // SAFETY: nothing else runs yet that could read the environment at the same time.
         unsafe { std::env::set_var("GLB_READER_NO_COVER", "1") };
     }
@@ -1032,7 +1063,7 @@ fn sync(args: SyncArgs) -> Result<()> {
         }),
     );
     clock.set(screen.utc_offset_minutes());
-    let mut reader = Chats::new(screen.as_mut(), source, options, control());
+    let mut reader = Chats::new(screen.as_mut(), source, options, control);
     if ways.pictures {
         reader = reader.from_pictures(Box::new(|| chat_in_pictures(&ocr)));
     }

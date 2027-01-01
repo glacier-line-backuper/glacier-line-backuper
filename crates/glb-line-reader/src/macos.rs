@@ -858,8 +858,10 @@ impl MacLine {
             (MOUSE_LEFT_DOWN, MOUSE_LEFT_UP, 0)
         };
         let at = Pair { a: x, b: y };
-        for count in 1..=if twice { 2 } else { 1 } {
-            for kind in [down, up] {
+        let times = if twice { 2 } else { 1 };
+        // (A cover over LINE's window lets all of it through.)
+        crate::macpanel::past_the_cover((x, y), |mark| {
+            for (count, kind) in (1..=times).flat_map(|n| [(n, down), (n, up)]) {
                 // SAFETY: creates an owned event, or null.
                 let event =
                     Cf::new(unsafe { CGEventCreateMouseEvent(std::ptr::null(), kind, at, button) })
@@ -867,12 +869,15 @@ impl MacLine {
                 // SAFETY: `event` is live; posting copies it.
                 unsafe {
                     CGEventSetIntegerValueField(event.0, FIELD_CLICK_COUNT, count);
+                    if count == times && kind == up {
+                        CGEventSetIntegerValueField(event.0, crate::macpanel::FIELD_MARK, mark);
+                    }
                     CGEventPost(SESSION_TAP, event.0);
                 }
                 pause(40);
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Every window of the app other than the main one: menus, dialogs.

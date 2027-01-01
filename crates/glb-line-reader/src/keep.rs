@@ -1099,7 +1099,7 @@ mod tests {
             self.pictures += 1;
             let mut pixels = vec![255; 200 * 300 * 3];
             for (n, frame) in self.frames().iter().enumerate() {
-                for y in frame.y.max(0.0) as usize..(frame.bottom().min(300.0).max(0.0)) as usize {
+                for y in frame.y.max(0.0) as usize..frame.bottom().clamp(0.0, 300.0) as usize {
                     pixels[y * 600..(y + 1) * 600].fill(self.which(n) as u8);
                 }
             }

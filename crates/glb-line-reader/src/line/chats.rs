@@ -1034,7 +1034,7 @@ impl<'a> Chats<'a> {
         let mut before: Vec<String> = Vec::new();
         // How many chats there are to read, where the app tells all of them at once.
         let mut total = 0;
-        self.to_first_chat()?;
+        self.begin_at_first_chat()?;
         loop {
             if self.pause_point()? {
                 self.not_reached = in_view;
@@ -1097,7 +1097,7 @@ impl<'a> Chats<'a> {
 
     /// Go to the upper end of the list of chats. It stands where the user or the run before left
     /// it, and what is over that place would not be read.
-    fn to_first_chat(&mut self) -> Result<()> {
+    fn begin_at_first_chat(&mut self) -> Result<()> {
         let mut before: Option<Vec<String>> = None;
         let mut unchanged = 0;
         for _ in 0..MOST_TURNS_TO_FIRST {
