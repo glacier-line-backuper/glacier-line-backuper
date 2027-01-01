@@ -271,6 +271,7 @@ fn drawn(pixels: &[u8], width: u32, height: u32) -> Option<(u32, u32, u32, u32)>
 
 /// The photo in a picture of its row, as a PNG file. `None` where its edges cannot be told, or
 /// what is there is too small to be one.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (only the Mac asks for it)
 pub(crate) fn photo_of(row: &Picture) -> Result<Option<Vec<u8>>> {
     let Some(part) = drawn(&row.pixels, row.width, row.height) else {
         return Ok(None);
