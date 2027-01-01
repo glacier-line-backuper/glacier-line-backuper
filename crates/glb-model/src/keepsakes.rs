@@ -71,3 +71,24 @@ pub struct Keepsakes {
     #[serde(default)]
     pub notes: Vec<Note>,
 }
+
+/// How many albums and notes all chats have together.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptCounts {
+    pub albums: u64,
+    /// The photos and videos in the albums.
+    pub album_items: u64,
+    pub notes: u64,
+}
+
+/// A note that was found by a search.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoteHit {
+    pub chat_id: String,
+    pub chat_title: String,
+    pub note_id: String,
+    pub author: String,
+    pub at: DateTime<FixedOffset>,
+    /// What was found: the note, or else what it said before or a comment on it.
+    pub text: String,
+}

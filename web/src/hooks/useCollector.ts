@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, CollectorConfig, CollectorStatus, RemoteChatEntry } from '../api';
+import { sourcesOf } from '../lib/sources';
 
 const BUSY_POLL_MS = 1500;
 const IDLE_POLL_MS = 10_000;
@@ -25,7 +26,9 @@ export function isCollectorBusy(status: CollectorStatus | null): boolean {
 export function useCollector(
   enabled: boolean,
   run: (action: () => Promise<unknown>) => Promise<void>,
-  load: (action: () => Promise<unknown>) => Promise<void>
+  load: (action: () => Promise<unknown>) => Promise<void>,
+  /** Changes with the chats in the backup, which are among those to choose from. */
+  dataRevision: number
 ): CollectorController {
   const [collector, setCollector] = useState<CollectorStatus | null>(null);
   const [remoteChats, setRemoteChats] = useState<RemoteChatEntry[]>([]);
@@ -64,11 +67,18 @@ export function useCollector(
   }, [enabled, busy, applyStatus]);
 
   const loggedIn = collector?.phase === 'logged_in';
+  const fromLineApp = collector !== null && sourcesOf(collector.config).includes('line_app');
   useEffect(() => {
-    if (loggedIn) {
-      void load(async () => setRemoteChats(await api.listCollectorChats()));
-    }
-  }, [loggedIn, load]);
+    if (!enabled || !(loggedIn || fromLineApp)) return;
+    let stale = false;
+    void load(async () => {
+      const chats = await api.listCollectorChats();
+      if (!stale) setRemoteChats(chats);
+    });
+    return () => {
+      stale = true;
+    };
+  }, [enabled, loggedIn, fromLineApp, dataRevision, load]);
 
   const runAction = useCallback(
     (action: () => Promise<CollectorStatus>) => run(async () => applyStatus(await action())),

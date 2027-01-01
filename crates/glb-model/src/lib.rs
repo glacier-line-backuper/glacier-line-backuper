@@ -6,7 +6,7 @@ mod keepsakes;
 mod media;
 mod readings;
 
-pub use keepsakes::{Album, Keepsakes, KeptItem, Note, NoteComment};
+pub use keepsakes::{Album, Keepsakes, KeptCounts, KeptItem, Note, NoteComment, NoteHit};
 pub use media::{
     ext_for_mime, guess_mime_from_filename, sniff_mime_from_bytes, strip_file_size_suffix,
 };
@@ -243,6 +243,8 @@ pub struct SystemStatus {
     #[serde(default)]
     pub sticker_count: u64,
     #[serde(default)]
+    pub kept: KeptCounts,
+    #[serde(default)]
     pub storage: StorageBreakdown,
     #[serde(default)]
     pub avatar_ids: Vec<String>,
@@ -466,6 +468,21 @@ impl CollectorConfig {
         } else {
             self.sources.contains(&source)
         }
+    }
+
+    /// Whether the user wants the chat of this title backed up.
+    pub fn includes_chat(&self, title: &str) -> bool {
+        let listed = |titles: &[String]| titles.iter().any(|one| one.trim() == title.trim());
+        if self.select_all_chats {
+            !listed(&self.excluded_chat_titles)
+        } else {
+            listed(&self.selected_chat_titles)
+        }
+    }
+
+    /// Whether only chosen chats are to be backed up and none is chosen.
+    pub fn includes_no_chat(&self) -> bool {
+        !self.select_all_chats && self.selected_chat_titles.is_empty()
     }
 
     /// The LINE apps the reader reads, in the order they are read.

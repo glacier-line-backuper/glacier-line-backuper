@@ -51,7 +51,12 @@ pub(crate) async fn prometheus_metrics(
         .await?;
     let st = state.collector().status();
     let up = matches!(st.phase, CollectorPhase::LoggedIn | CollectorPhase::Syncing);
-    let last_sync = st.last_sync.map_or(0, |s| s.finished_at.timestamp());
+    // Whichever source was read last.
+    let last_sync = st
+        .last_sync
+        .map(|s| s.finished_at)
+        .max(state.line_app.snapshot().last_success)
+        .map_or(0, |at| at.timestamp());
 
     let gauges = [
         (
@@ -71,7 +76,7 @@ pub(crate) async fn prometheus_metrics(
         ),
         (
             "glb_last_sync_timestamp_seconds",
-            "Unix epoch timestamp of last completed collector sync.",
+            "Unix epoch timestamp of the last completed backup, from the Chrome extension or the LINE app.",
             last_sync,
         ),
         (

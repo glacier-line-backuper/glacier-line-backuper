@@ -21,11 +21,14 @@ import { Sidebar, Tab } from './components/Sidebar';
 import { VaultUnlockScreen } from './components/VaultUnlockScreen';
 import { Wizard } from './components/Wizard';
 import { useCollector } from './hooks/useCollector';
+import { useLineApp } from './hooks/useLineApp';
 import { useSelfNames } from './hooks/useSelfNames';
 import { useStoredState } from './hooks/useStoredState';
 import { Locale, messages } from './i18n';
 import { errorMessage } from './lib/format';
+import type { KeptTarget } from './lib/keepsakes';
 import { MediaRef } from './lib/media';
+import { gapsToShow, sourcesOf } from './lib/sources';
 import { AutoBackupPage } from './pages/AutoBackupPage';
 import { ChatsPage, ChatTarget } from './pages/ChatsPage';
 import { MediaPage } from './pages/MediaPage';
@@ -132,15 +135,20 @@ export function App() {
   }, []);
 
   const vaultUnlocked = access === 'open' && encryption !== null && !encryption.locked;
-  const collectorCtl = useCollector(vaultUnlocked, run, load);
+  const collectorCtl = useCollector(vaultUnlocked, run, load, dataRevision);
   const { collector } = collectorCtl;
+  const lineApp = useLineApp(
+    vaultUnlocked,
+    collector !== null && sourcesOf(collector.config).includes('line_app')
+  );
   const lastSyncAt = collector?.last_sync?.finished_at ?? null;
+  const lineAppRunAt = lineApp.status?.run?.finished_at ?? null;
   const refreshKey = `${lastSyncAt ?? ''}:${dataRevision}`;
 
   // Initially, and whenever a backup has finished.
   useEffect(() => {
     if (access === 'open') void load(refreshCoreData);
-  }, [access, lastSyncAt, load, refreshCoreData]);
+  }, [access, lastSyncAt, lineAppRunAt, load, refreshCoreData]);
 
   const accountName = collector?.account_name;
   const { adoptDefaultSelf } = selfNames;
@@ -162,6 +170,20 @@ export function App() {
     setTab('chats');
   }, []);
 
+  const openKept = useCallback((chatId: string, kept: KeptTarget) => {
+    setChatTarget({ chatId, kept, asked: true });
+    setTab('chats');
+  }, []);
+
+  const openSourceSetting = useCallback(() => {
+    setTab('auto');
+    // Once the page is there.
+    window.setTimeout(() => {
+      const setting = document.getElementById('backup-source');
+      setting?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  }, []);
+
   const appContext = useMemo<AppContextValue>(
     () => ({
       t,
@@ -174,15 +196,19 @@ export function App() {
         }),
       showInfo: setInfo,
       openChat,
+      openKept,
+      openSourceSetting,
       openLightbox: setLightbox,
     }),
-    [t, run, load, openChat]
+    [t, run, load, openChat, openKept, openSourceSetting]
   );
 
   const selectTab = (next: Tab) => {
     // Opened from the menu, a chat shows its latest messages instead of the last search hit.
     if (next === 'chats') setChatTarget((prev) => prev && { chatId: prev.chatId });
     setTab(next);
+    // What the reader has brought so far; the end of its run is noticed by itself.
+    if (lineApp.status?.running) void load(refreshCoreData);
   };
 
   const handleBackupDirChanged = async (next: SystemStatus) => {
@@ -259,6 +285,7 @@ export function App() {
           onSelect={selectTab}
           caps={caps}
           collector={collector}
+          lineApp={lineApp.status}
           accounts={accounts}
           onSwitchAccount={(id) => handleAccountChange(() => api.switchAccount(id))}
           onCreateAccount={(label) => handleAccountChange(() => api.createAccount(label))}
@@ -273,6 +300,7 @@ export function App() {
               status={status}
               encryption={encryption}
               collectorCtl={collectorCtl}
+              lineApp={lineApp}
               onOpenAutoBackup={() => setTab('auto')}
               chats={chatList}
             >
@@ -282,6 +310,7 @@ export function App() {
           {tab === 'auto' && (
             <AutoBackupPage
               collectorCtl={collectorCtl}
+              lineApp={lineApp}
               onRetryGap={handleRetryHistoryGap}
               onDismissGap={handleDismissHistoryGap}
               onOpenImport={() => setTab('import')}
@@ -292,7 +321,7 @@ export function App() {
               chats={chatList}
               target={chatTarget}
               avatarIds={status?.avatar_ids ?? []}
-              gaps={collector?.gaps ?? []}
+              gaps={gapsToShow(collector)}
               historyGaps={collector?.history_gaps ?? []}
               canRetryGap={collector?.phase === 'logged_in'}
               onRetryGap={handleRetryHistoryGap}
@@ -356,6 +385,7 @@ export function App() {
             caps={caps}
             status={status}
             collectorCtl={collectorCtl}
+            lineApp={lineApp.status}
             onBackupDirChanged={handleBackupDirChanged}
             onFinish={(nextTab) => {
               setOnboarded('1');

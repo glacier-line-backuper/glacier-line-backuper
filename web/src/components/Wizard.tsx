@@ -1,9 +1,12 @@
-import { FileUp, QrCode } from 'lucide-react';
+import { FileUp, QrCode, Smartphone } from 'lucide-react';
 import { useState } from 'react';
-import { api, Capabilities, SystemStatus } from '../api';
+import { api, Capabilities, LineAppStatus, SystemStatus } from '../api';
 import { useApp } from '../AppContext';
 import { CollectorController } from '../hooks/useCollector';
+import { sourcesOf, sourcesPatch } from '../lib/sources';
 import { BackupDirEditor } from './BackupDirEditor';
+import { ANDROID_ONLY } from './collector/SourceCard';
+import { lineChromeHasEnded } from './ServiceEndNotice';
 import { Tab } from './Sidebar';
 import { TermsConsent } from './TermsConsent';
 
@@ -11,6 +14,7 @@ interface WizardProps {
   caps: Capabilities | null;
   status: SystemStatus | null;
   collectorCtl: CollectorController;
+  lineApp: LineAppStatus | null;
   onBackupDirChanged: (status: SystemStatus) => Promise<void>;
   onFinish: (nextTab?: Tab) => void;
 }
@@ -20,12 +24,32 @@ export function Wizard({
   caps,
   status,
   collectorCtl: { collector, runAction, updateConfig },
+  lineApp,
   onBackupDirChanged,
   onFinish,
 }: WizardProps) {
   const { t } = useApp();
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const agreed = Boolean(collector?.config.agreed_terms);
+  const sources = sourcesOf(collector?.config);
+  // The Chrome extension stays a source where somebody was signed in to it.
+  const usesChrome =
+    sources.includes('chrome_extension') &&
+    ['logged_in', 'syncing', 'session_expired'].includes(collector?.phase ?? '');
+  const startLineApp = () => {
+    void updateConfig({
+      ...sourcesPatch(usesChrome ? ['line_app', 'chrome_extension'] : ['line_app']),
+      ...(lineApp?.computer === false ? ANDROID_ONLY : {}),
+    });
+    onFinish('auto');
+  };
+  const startChrome = () => {
+    if (!sources.includes('chrome_extension')) {
+      void updateConfig(sourcesPatch([...sources, 'chrome_extension']));
+    }
+    void runAction(api.startCollectorLogin);
+    onFinish('auto');
+  };
   return (
     <div className="lightbox-backdrop">
       <div
@@ -150,21 +174,30 @@ export function Wizard({
                   padding: '12px 16px',
                   opacity: collector?.config.agreed_terms ? 1 : 0.5,
                 }}
-                onClick={() => {
-                  void runAction(api.startCollectorLogin);
-                  onFinish('auto');
-                }}
+                onClick={startLineApp}
               >
-                <QrCode size={16} />
-                {t.wizardStartQr}
+                <Smartphone size={16} style={{ flexShrink: 0 }} />
+                {t.wizardStartLineApp}
               </button>
+              {!lineChromeHasEnded() && (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={!collector?.config.agreed_terms}
+                  style={{ justifyContent: 'center', padding: '12px 16px' }}
+                  onClick={startChrome}
+                >
+                  <QrCode size={16} style={{ flexShrink: 0 }} />
+                  {t.wizardStartQr}
+                </button>
+              )}
               <button
                 type="button"
                 className="btn"
                 style={{ justifyContent: 'center', padding: '12px 16px' }}
                 onClick={() => onFinish('import')}
               >
-                <FileUp size={16} />
+                <FileUp size={16} style={{ flexShrink: 0 }} />
                 {t.wizardStartTxt}
               </button>
             </div>

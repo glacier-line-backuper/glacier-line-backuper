@@ -46,10 +46,10 @@ Later updates are installed from inside the app (Settings → Version and update
 ## Getting started
 
 1. Open the app and pick a backup folder in the setup wizard.
-2. On the "Auto Backup" page, scan the QR code with LINE on your phone.
-3. Tick the chats to back up. From then on backups run whenever the computer is on.
+2. Choose what to back up from: the LINE app you are signed in to (Windows, macOS or Android; versions after 0.2.0), or LINE for Chrome, by scanning a QR code with LINE on your phone.
+3. Tick the chats to back up on the "Auto Backup" page. From then on backups run whenever the computer is on.
 
-These steps are for LINE for Chrome and stop working on 26 January 2027. After that, set up [the LINE app as the source](docs/line-app.md#開始使用) (Chinese).
+LINE for Chrome ends on 26 January 2027. After that, use [the LINE app](docs/line-app.md#開始使用) (Chinese).
 
 Importing `.txt` exports needs no LINE sign-in. The interface is available in Traditional Chinese, English, Japanese and Thai; the detailed documentation is in Traditional Chinese for now.
 

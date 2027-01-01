@@ -20,6 +20,7 @@ import {
   ReadingView,
   sourcesDiffer,
 } from '../lib/readings';
+import { KeptTarget, keptCard } from '../lib/keepsakes';
 import { LinkifiedText } from './RichText';
 import { ScreensButton, Versions } from './Versions';
 
@@ -39,6 +40,7 @@ interface MessageListProps {
   onAttach: (messageId: string) => void;
   onDelete: (messageId: string) => void;
   onJumpToReply: (target: ReplyJumpTarget) => void;
+  onOpenKept: (target: KeptTarget) => void;
   /** Set while messages are being picked for deletion: a click on a message then ticks it. */
   selectedIds?: ReadonlySet<string> | null;
   onToggleSelect?: (messageId: string) => void;
@@ -55,6 +57,7 @@ export const MessageList = memo(function MessageList({
   onAttach,
   onDelete,
   onJumpToReply,
+  onOpenKept,
   selectedIds,
   onToggleSelect,
   view,
@@ -113,6 +116,7 @@ export const MessageList = memo(function MessageList({
         <div key={m.seq} id={`msg-seq-${m.seq}`} className="msg-system">
           {isTimeTold(m) && `${formatTimeOnly(m.timestamp)} · `}
           {m.text}
+          <KeptButton message={m} onOpen={onOpenKept} />
           <ScreensButton message={m} />
         </div>
       ) : (
@@ -127,6 +131,7 @@ export const MessageList = memo(function MessageList({
           onAttach={onAttach}
           onDelete={onDelete}
           onJumpToReply={onJumpToReply}
+          onOpenKept={onOpenKept}
           selected={selectedIds ? selectedIds.has(m.id) : undefined}
           onToggleSelect={onToggleSelect}
           sideBySide={view === 'side_by_side'}
@@ -137,6 +142,29 @@ export const MessageList = memo(function MessageList({
   }
   return rows;
 });
+
+/** Leads from a card about an album or a note to what the backup has of it. */
+function KeptButton({
+  message,
+  onOpen,
+}: {
+  message: MessageRecord;
+  onOpen: (target: KeptTarget) => void;
+}) {
+  const { t } = useApp();
+  const target = keptCard(message);
+  if (!target) return null;
+  return (
+    <button
+      type="button"
+      className="btn btn-sm"
+      style={{ marginLeft: 8 }}
+      onClick={() => onOpen(target)}
+    >
+      {target.tab === 'albums' ? t.cardOpenAlbums : t.cardOpenNotes}
+    </button>
+  );
+}
 
 /** The gap that lies between two messages that follow each other, if one does. */
 function gapBetween(
@@ -234,6 +262,7 @@ interface MessageRowProps {
   onAttach: (messageId: string) => void;
   onDelete: (messageId: string) => void;
   onJumpToReply: (target: ReplyJumpTarget) => void;
+  onOpenKept: (target: KeptTarget) => void;
   /** `undefined` outside selection mode. */
   selected?: boolean;
   onToggleSelect?: (messageId: string) => void;
@@ -253,6 +282,7 @@ function MessageRow({
   onAttach,
   onDelete,
   onJumpToReply,
+  onOpenKept,
   selected,
   onToggleSelect,
   sideBySide,
@@ -338,6 +368,7 @@ function MessageRow({
                   <span className="msg-badge">{m.type.toUpperCase()}</span>
                 )}
                 {m.text && <LinkifiedText text={m.text} />}
+                <KeptButton message={m} onOpen={onOpenKept} />
                 {ATTACHABLE_TYPES.includes(m.type) && (
                   <button
                     type="button"

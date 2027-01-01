@@ -1068,6 +1068,7 @@ exit 1
     let mut config = serde_json::to_value(app.collector.status().config).unwrap();
     config["line_app_methods"] = json!(["screen", "picture"]);
     config["line_app_recognizer"] = json!("http://127.0.0.1:8097");
+    config["sources"] = json!(["line_app"]);
     let saved = app.post("/api/collector/config", config).await;
     assert_eq!(saved.status(), StatusCode::OK);
 
@@ -1093,6 +1094,20 @@ exit 1
     assert_eq!(first["chats_not_read"], 1);
     // Two readings of the same two lines are two messages.
     assert_eq!(first["messages_added"], 2);
+    // The chat that failed can be chosen about as well, though the backup does not have it.
+    let known: Vec<Value> = parse(app.get("/api/collector/chats").await).await;
+    let titles: Vec<&str> = known.iter().map(|c| c["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, ["T1", "T2"]);
+
+    // To read no chat is not to read every one.
+    let config = app.collector.status().config;
+    let mut none = serde_json::to_value(&config).unwrap();
+    none["select_all_chats"] = json!(false);
+    app.post("/api/collector/config", none).await;
+    let refused = app.post("/api/line-app/sync", json!({})).await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let config = serde_json::to_value(&config).unwrap();
+    app.post("/api/collector/config", config).await;
 
     // What was handed over before the run broke off stays known.
     let second = run().await;
@@ -1314,4 +1329,63 @@ async fn an_album_is_brought_in_file_by_file_and_served_encrypted_too() {
         assert_eq!(bytes(resp).await, "012");
         assert_eq!(parse::<Value>(app.get(&uri).await).await, kept);
     }
+}
+
+/// Nobody is signed in to the Chrome extension.
+#[tokio::test]
+async fn the_chats_to_back_up_can_be_chosen_with_the_line_app_alone() {
+    let app = TestApp::new(Some(TOKEN), None);
+    app.import("[LINE] 與專案群組的聊天\n\n2026/12/20\n10:00\tAmy\t早\n")
+        .await;
+    let listed = async || -> Vec<Value> { parse(app.get("/api/collector/chats").await).await };
+    assert!(listed().await.is_empty());
+
+    let mut config = serde_json::to_value(app.collector.status().config).unwrap();
+    config["sources"] = json!(["line_app"]);
+    config["excluded_chat_titles"] = json!(["專案群組", "還沒備份過"]);
+    app.post("/api/collector/config", config).await;
+    let chats = listed().await;
+    let told: Vec<(&str, bool)> = chats
+        .iter()
+        .map(|c| (c["title"].as_str().unwrap(), c["selected"] == true))
+        .collect();
+    assert_eq!(told, [("專案群組", false), ("還沒備份過", false)]);
+    assert_eq!(chats[0]["date_label"], "2026/12/20");
+}
+
+#[tokio::test]
+async fn notes_have_a_search_of_their_own_and_albums_are_counted() {
+    let app = TestApp::new(Some(TOKEN), None);
+    let id = app
+        .import("[LINE] 與專案群組的聊天\n\n2026/12/20\n10:00\tAmy\t早\n")
+        .await;
+    let png = BASE64.encode(b"\x89PNG\r\n\x1a\n");
+    let photo = json!({ "name": "旅行", "filename": "1.png", "data_base64": png });
+    let uri = format!("/api/chats/{id}/keepsakes/albums");
+    assert_eq!(app.post(&uri, photo).await.status(), StatusCode::OK);
+    let status: Value = parse(app.get("/api/status").await).await;
+    assert_eq!(
+        status["kept"],
+        json!({ "albums": 1, "album_items": 1, "notes": 0 })
+    );
+
+    let note = json!({
+        "id": "n1", "author": "Amy", "at": "2026-12-20T10:05:00+08:00", "text": "Rent is due",
+        "whole": true, "read_at": "2026-12-21T10:00:00+08:00",
+    });
+    let path = app
+        ._dir
+        .path()
+        .join("backup/chats")
+        .join(&id)
+        .join("keepsakes.json");
+    std::fs::write(path, json!({ "albums": [], "notes": [note] }).to_string()).unwrap();
+    let hits: Vec<Value> = parse(app.get("/api/search/notes?q=rent").await).await;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        (&hits[0]["note_id"], &hits[0]["chat_title"]),
+        (&json!("n1"), &json!("專案群組"))
+    );
+    let hits: Vec<Value> = parse(app.get("/api/search?q=rent").await).await;
+    assert!(hits.is_empty());
 }

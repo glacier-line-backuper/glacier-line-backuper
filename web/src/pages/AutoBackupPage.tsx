@@ -8,15 +8,19 @@ import { SessionCard } from "../components/collector/SessionCard";
 import { SourceCard } from "../components/collector/SourceCard";
 import { useApp } from "../AppContext";
 import { CollectorController } from "../hooks/useCollector";
+import { LineAppController } from "../hooks/useLineApp";
 import { formatTimestamp } from "../lib/format";
+import { gapsToShow, sourcesOf } from "../lib/sources";
 
 export function AutoBackupPage({
   collectorCtl,
+  lineApp,
   onRetryGap,
   onDismissGap,
   onOpenImport,
 }: {
   collectorCtl: CollectorController;
+  lineApp: LineAppController;
   onRetryGap: (chatId: string) => void;
   onDismissGap: (chatId: string, afterTimestamp: string) => void;
   onOpenImport: () => void;
@@ -26,17 +30,15 @@ export function AutoBackupPage({
   const connected =
     collector?.phase === "logged_in" || collector?.phase === "syncing";
   const historyGaps = collector?.history_gaps ?? [];
-  // Several sources may be in use at once; settings of before name only one.
-  const sources = collector?.config.sources?.length
-    ? collector.config.sources
-    : [collector?.config.source ?? "chrome_extension"];
+  const gaps = gapsToShow(collector);
+  const sources = sourcesOf(collector?.config);
   const fromLineApp = sources.includes("line_app");
   const fromChrome = sources.includes("chrome_extension");
   return (
     <div className="page-wrap">
       <h1 className="page-title">{t.autoTitle}</h1>
 
-      <ServiceEndNotice />
+      <ServiceEndNotice config={collector?.config} />
 
       {collector?.error_message && (
         <div
@@ -52,7 +54,7 @@ export function AutoBackupPage({
         </div>
       )}
 
-      {collector && collector.gaps.length > 0 && (
+      {gaps.length > 0 && (
         <div
           className="card"
           style={{
@@ -65,7 +67,7 @@ export function AutoBackupPage({
           <div style={{ fontWeight: 700, marginBottom: 6 }}>
             {t.gapWarningTitle}
           </div>
-          {collector.gaps.slice(-3).map((g) => (
+          {gaps.slice(-3).map((g) => (
             <div
               key={g.detected_at}
               style={{ color: "var(--text-muted)", marginTop: 2 }}
@@ -166,7 +168,11 @@ export function AutoBackupPage({
       )}
 
       {collector && (
-        <SourceCard collector={collector} collectorCtl={collectorCtl} />
+        <SourceCard
+          collector={collector}
+          collectorCtl={collectorCtl}
+          lineApp={lineApp}
+        />
       )}
 
       {collector && fromLineApp && !(fromChrome && connected) && (
@@ -176,10 +182,13 @@ export function AutoBackupPage({
         <>
           <SessionCard collector={collector} collectorCtl={collectorCtl} />
           <ScheduleCard collector={collector} collectorCtl={collectorCtl} />
-          <RemoteChatsCard collector={collector} collectorCtl={collectorCtl} />
         </>
       ) : (
         <LoginCard collectorCtl={collectorCtl} />
+      )}
+
+      {collector && (fromLineApp || (fromChrome && connected)) && (
+        <RemoteChatsCard collector={collector} collectorCtl={collectorCtl} />
       )}
 
       {collector && (fromLineApp || connected) && (

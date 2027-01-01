@@ -5,6 +5,7 @@
 import {
   ChatCoverage,
   ChatInfo,
+  CollectorConfig,
   Keepsakes,
   MessageRecord,
   MessageType,
@@ -478,13 +479,18 @@ export function buildDemoChats(locale: DemoLocale = 'zh-TW'): DemoChat[] {
   return chats;
 }
 
-const KEEPSAKES: Record<DemoLocale, Record<'trip' | 'party' | 'plan' | 'before' | 'reply', string>> = {
+const KEEPSAKES: Record<DemoLocale, Record<
+  'trip' | 'party' | 'plan' | 'before' | 'reply' | 'albumCard' | 'noteCard',
+  string
+>> = {
   'zh-TW': {
     trip: '山上兩天一夜',
     party: '阿嬤生日',
     plan: '週日 12:00 在家吃飯\n要帶：水果、飲料、蛋糕',
     before: '週日 11:30 在家吃飯\n要帶：水果、飲料',
     reply: '收到，我帶水果',
+    albumCard: '[相簿]',
+    noteCard: '[記事本]',
   },
   en: {
     trip: 'Two days in the mountains',
@@ -492,6 +498,8 @@ const KEEPSAKES: Record<DemoLocale, Record<'trip' | 'party' | 'plan' | 'before' 
     plan: 'Sunday lunch at home, 12:00\nTo bring: fruit, drinks, cake',
     before: 'Sunday lunch at home, 11:30\nTo bring: fruit, drinks',
     reply: 'OK, I will bring the fruit',
+    albumCard: '[Albums]',
+    noteCard: '[Notes]',
   },
   ja: {
     trip: '山で一泊二日',
@@ -499,6 +507,8 @@ const KEEPSAKES: Record<DemoLocale, Record<'trip' | 'party' | 'plan' | 'before' 
     plan: '日曜 12:00 家でお昼ごはん\n持ち物：果物、飲み物、ケーキ',
     before: '日曜 11:30 家でお昼ごはん\n持ち物：果物、飲み物',
     reply: '了解、果物を持っていくね',
+    albumCard: '[アルバム]',
+    noteCard: '[ノート]',
   },
   th: {
     trip: 'เที่ยวภูเขาสองวัน',
@@ -506,6 +516,8 @@ const KEEPSAKES: Record<DemoLocale, Record<'trip' | 'party' | 'plan' | 'before' 
     plan: 'วันอาทิตย์ 12:00 กินข้าวที่บ้าน\nของที่ต้องเอามา: ผลไม้ เครื่องดื่ม เค้ก',
     before: 'วันอาทิตย์ 11:30 กินข้าวที่บ้าน\nของที่ต้องเอามา: ผลไม้ เครื่องดื่ม',
     reply: 'โอเค เดี๋ยวเอาผลไม้ไป',
+    albumCard: '[อัลบั้ม]',
+    noteCard: '[โน้ต]',
   },
 };
 
@@ -528,6 +540,15 @@ function addKeepsakes(chats: DemoChat[], locale: DemoLocale) {
       };
     });
   const [first, second] = family.info.members.map((m) => m.display_name);
+  // The cards LINE puts into the chat as an album or a note is made.
+  const card = (id: string, sender: string, timestamp: string, said: string) => {
+    const model = family.messages.find((m) => m.sender.display_name === sender && !m.media);
+    if (model) family.messages.push({ ...model, id, timestamp, text: said });
+  };
+  card('demo_family_album', second, at(1, '10:12'), `${text.albumCard} ${text.trip}`);
+  card('demo_family_note', first, at(3, '19:30'), `${text.noteCard} ${text.plan.split('\n')[0]}`);
+  family.messages.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+  family.messages.forEach((m, index) => (m.seq = index + 1));
   family.keepsakes = {
     albums: [
       {
@@ -617,12 +638,20 @@ function screenOf(sender: string, text: string): string {
 }
 
 /** What the LINE chat list would offer to the automatic backup. */
-export function demoRemoteChats(chats: DemoChat[]): RemoteChatEntry[] {
-  return chats.map(({ info, messages }) => ({
+export function demoRemoteChats(chats: DemoChat[], config: CollectorConfig): RemoteChatEntry[] {
+  const known = chats.map(({ info, messages }) => ({
     title: info.title,
     preview: messages.at(-1)?.text ?? '',
+  }));
+  const named = [...config.selected_chat_titles, ...config.excluded_chat_titles]
+    .filter((title) => !known.some((chat) => chat.title === title))
+    .map((title) => ({ title, preview: '' }));
+  return [...known, ...named].map((chat) => ({
+    ...chat,
     date_label: '',
     unread_count: 0,
-    selected: true,
+    selected: config.select_all_chats
+      ? !config.excluded_chat_titles.includes(chat.title)
+      : config.selected_chat_titles.includes(chat.title),
   }));
 }

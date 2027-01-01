@@ -8,12 +8,12 @@
 //! from this computer leaves them.
 
 use crate::canonical::{read_chat_info, read_note, write_note};
-use crate::{BackupStore, sha256_hex};
+use crate::{BackupStore, SearchFilter, chat_dirs, sha256_hex};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, FixedOffset};
 use glb_model::{
-    Album, Keepsakes, KeptItem, Note, NoteComment, ext_for_mime, guess_mime_from_filename,
-    sniff_mime_from_bytes,
+    Album, ChatInfo, Keepsakes, KeptCounts, KeptItem, Note, NoteComment, NoteHit, ext_for_mime,
+    guess_mime_from_filename, sniff_mime_from_bytes,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -229,6 +229,90 @@ impl BackupStore {
         }
         kept.notes.sort_by_key(|note| note.at);
         write_note(&path, &kept, &self.cipher)
+    }
+
+    /// The chats that have albums or notes. They are few, and what they have is no more than a
+    /// small file each, so it is read from there and is not in the index.
+    fn chats_with_keepsakes(&self) -> Result<Vec<(ChatInfo, Keepsakes)>> {
+        self.ensure_unlocked()?;
+        let mut found = Vec::new();
+        for dir in chat_dirs(&self.backup_dir())? {
+            let path = dir.join(KEEPSAKES_FILE);
+            if !path.is_file() {
+                continue;
+            }
+            if let Some(info) = read_chat_info(&dir, &self.cipher)? {
+                let kept = read_note(&path, &self.cipher)?.unwrap_or_default();
+                found.push((info, kept));
+            }
+        }
+        Ok(found)
+    }
+
+    pub fn keepsake_counts(&self) -> Result<KeptCounts> {
+        let mut counts = KeptCounts::default();
+        for (_, kept) in self.chats_with_keepsakes()? {
+            counts.albums += kept.albums.len() as u64;
+            counts.album_items += kept
+                .albums
+                .iter()
+                .map(|a| a.items.len() as u64)
+                .sum::<u64>();
+            counts.notes += kept.notes.len() as u64;
+        }
+        Ok(counts)
+    }
+
+    /// Search the notes as [`BackupStore::search_messages`] does the messages, newest first.
+    pub fn search_notes(&self, filter: SearchFilter<'_>, limit: usize) -> Result<Vec<NoteHit>> {
+        let given = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        let query = filter.query.trim().to_lowercase();
+        let (mut from, mut to) = (given(filter.date_from), given(filter.date_to));
+        if let (Some(first), Some(last)) = (&from, &to)
+            && first > last
+        {
+            std::mem::swap(&mut from, &mut to);
+        }
+        // (A note is no message of any type.)
+        if given(filter.msg_type).is_some() || (query.is_empty() && from.is_none() && to.is_none())
+        {
+            return Ok(Vec::new());
+        }
+        let chat_id = given(filter.chat_id);
+        let mut hits = Vec::new();
+        for (chat, kept) in self.chats_with_keepsakes()? {
+            if chat_id.as_ref().is_some_and(|id| *id != chat.chat_id) {
+                continue;
+            }
+            for note in kept.notes {
+                let day = note.at.format("%Y-%m-%d").to_string();
+                if from.as_ref().is_some_and(|from| day < *from)
+                    || to.as_ref().is_some_and(|to| day > *to)
+                {
+                    continue;
+                }
+                let has = |text: &str| text.to_lowercase().contains(&query);
+                let of_comment = |c: &NoteComment| format!("{}: {}", c.author, c.text);
+                let Some(text) = (has(&note.text) || has(&note.author))
+                    .then(|| note.text.clone())
+                    .or_else(|| note.earlier_texts.iter().rev().find(|t| has(t)).cloned())
+                    .or_else(|| note.comments.iter().map(of_comment).find(|c| has(c)))
+                else {
+                    continue;
+                };
+                hits.push(NoteHit {
+                    chat_id: chat.chat_id.clone(),
+                    chat_title: chat.title.clone(),
+                    note_id: note.id,
+                    author: note.author,
+                    at: note.at,
+                    text,
+                });
+            }
+        }
+        hits.sort_by_key(|hit| std::cmp::Reverse(hit.at));
+        hits.truncate(limit.clamp(1, 500));
+        Ok(hits)
     }
 
     /// Store the files that are not among `items` yet.

@@ -1,6 +1,6 @@
 //! One incremental backup pass over the selected chats.
 
-use super::{ChatListSnapshot, CollectorManager, is_chat_selected, persist};
+use super::{ChatListSnapshot, CollectorManager, persist};
 use crate::dom::{LinePage, RemoteChat, RoomMediaOpts};
 use crate::records::{ExtractedAvatar, ExtractedRoom, RoomRecords, build_records_with_meta};
 use crate::session::LineBrowserSession;
@@ -192,7 +192,7 @@ impl CollectorManager {
         let mut last_error = None;
 
         for remote in &remote_chats {
-            if !is_chat_selected(&ctx.config, &remote.title) {
+            if !ctx.config.includes_chat(&remote.title) {
                 continue;
             }
             if self.phase() != CollectorPhase::Syncing {

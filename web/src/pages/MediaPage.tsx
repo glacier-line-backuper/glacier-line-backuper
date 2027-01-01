@@ -70,6 +70,10 @@ export function MediaPage({ chats, refreshKey }: MediaPageProps) {
         <ChatFilterSelect chats={chats} value={chatId} onChange={setChatId} />
       </div>
 
+      <p style={{ fontSize: 13, color: 'var(--text-muted)', margin: '0 0 12px' }}>
+        {t.mediaAlbumsHint}
+      </p>
+
       <div
         className="card"
         style={{

@@ -558,7 +558,7 @@ impl CollectorManager {
                 preview: c.preview.clone(),
                 date_label: c.date_label.clone(),
                 unread_count: c.unread_count,
-                selected: is_chat_selected(&st.config, &c.title),
+                selected: st.config.includes_chat(&c.title),
             })
             .collect())
     }
@@ -723,15 +723,6 @@ fn browser_may_be_released(
         CollectorPhase::LoggedIn => !keep_while_logged_in,
         // Nobody is signed in: the browser has nothing to do.
         CollectorPhase::Stopped | CollectorPhase::SessionExpired | CollectorPhase::Error => true,
-    }
-}
-
-fn is_chat_selected(cfg: &CollectorConfig, title: &str) -> bool {
-    let listed = |titles: &[String]| titles.iter().any(|x| x.trim() == title.trim());
-    if cfg.select_all_chats {
-        !listed(&cfg.excluded_chat_titles)
-    } else {
-        listed(&cfg.selected_chat_titles)
     }
 }
 

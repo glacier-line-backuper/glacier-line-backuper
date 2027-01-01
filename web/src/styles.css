@@ -646,6 +646,11 @@ html, body, #root {
   border-bottom: 2px solid transparent;
 }
 
+.cabinet-close {
+  flex: 0 0 auto;
+  padding: 10px 12px;
+}
+
 .cabinet-tab-btn.active {
   color: var(--accent);
   border-bottom-color: var(--accent);
@@ -1161,6 +1166,11 @@ mark.hl {
   padding: 10px 8px;
   border-bottom: 1px solid var(--border);
   font-size: 12px;
+}
+
+.cabinet-row.meant {
+  box-shadow: inset 3px 0 0 var(--accent);
+  padding-left: 10px;
 }
 
 .cabinet-row-meta {

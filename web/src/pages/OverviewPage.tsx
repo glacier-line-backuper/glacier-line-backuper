@@ -5,12 +5,15 @@ import { ReactNode } from "react";
 import { api, ChatSummary, EncryptionStatus, SystemStatus } from "../api";
 import { useApp } from "../AppContext";
 import { CollectorController } from "../hooks/useCollector";
+import { LineAppController } from "../hooks/useLineApp";
 import { formatBytes, formatTimestamp } from "../lib/format";
+import { sourcesOf } from "../lib/sources";
 
 interface OverviewPageProps {
   status: SystemStatus | null;
   encryption: EncryptionStatus | null;
   collectorCtl: CollectorController;
+  lineApp: LineAppController;
   onOpenAutoBackup: () => void;
   chats: ChatSummary[];
   children: ReactNode;
@@ -20,12 +23,35 @@ export function OverviewPage({
   status,
   encryption,
   collectorCtl: { collector, runAction },
+  lineApp,
   onOpenAutoBackup,
   chats,
   children,
 }: OverviewPageProps) {
-  const { t } = useApp();
+  const { t, run } = useApp();
   const st = status?.storage;
+  const kept = status?.kept;
+  const sources = sourcesOf(collector?.config);
+  const fromChrome = sources.includes("chrome_extension");
+  const fromLineApp = sources.includes("line_app");
+  const app = lineApp.status;
+  const appRun = app?.run;
+  const chromeReady = fromChrome && collector?.phase === "logged_in";
+  const lineAppReady = fromLineApp && app?.available === true && !app.running;
+  const ofLineApp = app?.running
+    ? app.paused
+      ? t.sourcePaused
+      : t.sourceRunning
+    : appRun?.error
+      ? appRun.error
+      : appRun?.finished_at
+        ? t.sourceLastRun
+            .replace("{time}", formatTimestamp(appRun.finished_at))
+            .replace("{chats}", String(appRun.chats))
+            .replace("{added}", String(appRun.messages_added))
+        : app?.last_success
+          ? `${t.lastSyncLabel} ${formatTimestamp(app.last_success)}`
+          : t.autoDescLineApp;
   return (
     <div className="page-wrap">
       <h1 className="page-title">{t.navOverview}</h1>
@@ -91,6 +117,30 @@ export function OverviewPage({
                 {(status?.sticker_count ?? 0).toLocaleString()}
               </strong>
             </div>
+            {kept && (
+              <>
+                <div>
+                  <span style={{ color: "var(--text-muted)" }}>
+                    {t.cabinetAlbumsTab}：
+                  </span>
+                  <strong style={{ fontSize: kept.albums ? 14 : 16 }}>
+                    {kept.albums
+                      ? t.albumsCount
+                          .replace("{n}", kept.albums.toLocaleString())
+                          .replace("{items}", kept.album_items.toLocaleString())
+                      : 0}
+                  </strong>
+                </div>
+                <div>
+                  <span style={{ color: "var(--text-muted)" }}>
+                    {t.cabinetNotesTab}：
+                  </span>
+                  <strong style={{ fontSize: 16 }}>
+                    {kept.notes.toLocaleString()}
+                  </strong>
+                </div>
+              </>
+            )}
           </div>
         </div>
 
@@ -162,7 +212,7 @@ export function OverviewPage({
         </div>
       </div>
 
-      <ServiceEndNotice />
+      <ServiceEndNotice config={collector?.config} />
 
       <div
         className="card"
@@ -175,31 +225,43 @@ export function OverviewPage({
           gap: 12,
         }}
       >
-        <div>
+        <div style={{ flex: "1 1 260px", minWidth: 0 }}>
           <div style={{ fontWeight: 700, fontSize: 15, marginBottom: 4 }}>
             {t.autoTitle}
           </div>
-          <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
-            {collector?.phase === "logged_in"
-              ? `${t.connectedAs}：${collector.account_name ?? "LINE"}${
-                  collector.last_sync
-                    ? ` · ${t.lastSyncLabel} ${formatTimestamp(
-                        collector.last_sync.finished_at,
-                      )} (+${collector.last_sync.messages_appended})`
-                    : ""
-                }`
-              : collector?.phase === "syncing"
-                ? `${t.syncingMsg} ${collector.current_sync_chat ?? "..."}`
-                : collector?.phase === "session_expired"
-                  ? t.sessionExpiredMsg
-                  : t.autoDesc}
-          </div>
+          {fromLineApp && (
+            <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
+              {fromChrome && <strong>{t.sourceLineApp}：</strong>}
+              {ofLineApp}
+            </div>
+          )}
+          {fromChrome && (
+            <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
+              {fromLineApp && <strong>{t.readByChrome}：</strong>}
+              {collector?.phase === "logged_in"
+                ? `${t.connectedAs}：${collector.account_name ?? "LINE"}${
+                    collector.last_sync
+                      ? ` · ${t.lastSyncLabel} ${formatTimestamp(
+                          collector.last_sync.finished_at,
+                        )} (+${collector.last_sync.messages_appended})`
+                      : ""
+                  }`
+                : collector?.phase === "syncing"
+                  ? `${t.syncingMsg} ${collector.current_sync_chat ?? "..."}`
+                  : collector?.phase === "session_expired"
+                    ? t.sessionExpiredMsg
+                    : t.autoDesc}
+            </div>
+          )}
         </div>
         <div style={{ display: "flex", gap: 8 }}>
-          {collector?.phase === "logged_in" && (
+          {(chromeReady || lineAppReady) && (
             <button
               className="btn btn-primary"
-              onClick={() => void runAction(api.triggerCollectorSync)}
+              onClick={() => {
+                if (chromeReady) void runAction(api.triggerCollectorSync);
+                if (lineAppReady) void run(() => lineApp.sync());
+              }}
             >
               <RefreshCw size={14} />
               {t.syncNowBtn}

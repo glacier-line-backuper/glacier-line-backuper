@@ -12,9 +12,11 @@ use anyhow::{Context, Result, bail};
 use axum::Json;
 use axum::extract::State;
 use chrono::{DateTime, FixedOffset, Local};
-use glb_model::{BackupSource, CollectorConfig, LineAppDevice, LineAppMethod};
+use glb_model::{
+    BackupSource, ChatSummary, CollectorConfig, LineAppDevice, LineAppMethod, RemoteChatEntry,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -69,6 +71,8 @@ pub(crate) struct Status {
     pub available: bool,
     /// Whether LINE on this computer can be told to stay behind the other windows (a Mac).
     pub background: bool,
+    /// Whether there is a LINE app for this computer to read at all: not on Linux.
+    pub computer: bool,
     pub running: bool,
     /// Whether the run in progress stands still because the user asked for a pause.
     pub paused: bool,
@@ -101,6 +105,9 @@ pub(crate) struct LineApp {
     again: std::sync::atomic::AtomicBool,
     /// Wakes the run when `again` was set.
     wake: tokio::sync::Notify,
+    /// The chats the reader named and that could not be read or taken in, by account: they may
+    /// not be in the backup, and the user can choose about them all the same. Only in memory.
+    not_taken: Mutex<HashMap<String, BTreeSet<String>>>,
 }
 
 impl LineApp {
@@ -117,12 +124,98 @@ impl LineApp {
             .is_some_and(|commands| commands.send(command).is_ok())
     }
 
+    /// Note whether a chat the reader named is in the backup now.
+    fn note_chat(&self, account: &str, title: &str, taken: bool) {
+        let mut not_taken = self
+            .not_taken
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let titles = not_taken.entry(account.to_string()).or_default();
+        if taken {
+            titles.remove(title.trim());
+        } else if !title.trim().is_empty() {
+            titles.insert(title.trim().to_string());
+        }
+    }
+
+    fn chats_not_taken(&self, account: &str) -> Vec<String> {
+        self.not_taken
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(account)
+            .map(|titles| titles.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn snapshot(&self) -> Status {
         let mut status = self.lock().clone();
         status.available = reader_path().is_some();
         status.background = cfg!(target_os = "macos");
+        status.computer = cfg!(any(target_os = "macos", windows));
         status
     }
+}
+
+/// The chats to choose from: those LINE's Chrome extension lists, those the backup has, those
+/// the reader named, and those the settings name. A chat LINE has and none of these know is not
+/// among them; whether it is backed up is for `select_all_chats` to say.
+fn chats_to_choose(
+    config: &CollectorConfig,
+    listed: Vec<RemoteChatEntry>,
+    backed_up: Vec<ChatSummary>,
+    named: Vec<String>,
+) -> Vec<RemoteChatEntry> {
+    let bare = |title: String| RemoteChatEntry {
+        title,
+        preview: String::new(),
+        date_label: String::new(),
+        unread_count: 0,
+        selected: false,
+    };
+    let backed_up = backed_up.into_iter().map(|chat| RemoteChatEntry {
+        preview: chat.last_message_preview.unwrap_or_default(),
+        date_label: chat
+            .last_message_at
+            .map(|at| at.format("%Y/%m/%d").to_string())
+            .unwrap_or_default(),
+        ..bare(chat.title)
+    });
+    let in_settings = config
+        .selected_chat_titles
+        .iter()
+        .chain(&config.excluded_chat_titles)
+        .cloned();
+    let mut seen = HashSet::new();
+    listed
+        .into_iter()
+        .chain(backed_up)
+        .chain(named.into_iter().chain(in_settings).map(bare))
+        // Chats of one title are chosen together: the settings know them by it.
+        .filter(|chat| seen.insert(chat.title.trim().to_string()))
+        .map(|chat| RemoteChatEntry {
+            selected: config.includes_chat(&chat.title),
+            ..chat
+        })
+        .collect()
+}
+
+/// The chats to choose from where the LINE app is a source, `listed` being those of the Chrome
+/// extension.
+pub(super) async fn with_known_chats(
+    state: &AppState,
+    config: &CollectorConfig,
+    listed: Vec<RemoteChatEntry>,
+) -> Result<Vec<RemoteChatEntry>, ApiError> {
+    let backed_up = state
+        .with_store(|store| (!store.is_locked()).then(|| store.list_chats()).transpose())
+        .await?;
+    let Some(backed_up) = backed_up else {
+        return Ok(listed);
+    };
+    let named = state
+        .line_app
+        .chats_not_taken(&state.accounts.active_account_id());
+    Ok(chats_to_choose(config, listed, backed_up, named))
 }
 
 /// The reader program: named by `GLB_LINE_READER`, or next to this program.
@@ -238,8 +331,14 @@ fn recognizer_address(config: &CollectorConfig) -> Option<&str> {
         .filter(|address| !address.is_empty())
 }
 
+pub(super) const NOTHING_CHOSEN: &str = "請至少勾選一個要備份的聊天室（或開啟「全選所有聊天室」）";
+
 /// What keeps the ways that were chosen from being used, in words for the user.
 fn not_set_up(config: &CollectorConfig) -> Option<&'static str> {
+    // Told of no chat, the reader would read every one.
+    if config.includes_no_chat() {
+        return Some(NOTHING_CHOSEN);
+    }
     (!(cfg!(target_os = "macos") && goes_behind(config))
         && ways_to_read(config).contains(&LineAppMethod::Picture)
         && recognizer_address(config).is_none())
@@ -403,6 +502,7 @@ async fn run_device(
         bail!(why);
     }
     let device = config.line_app_device;
+    let account = state.accounts.active_account_id();
     let version = line_version::ask(&reader, config).await;
     let before = line_version::before(state, device).await;
     if let (Some(version), Some(before)) = (&version, &before)
@@ -548,6 +648,9 @@ async fn run_device(
                     "chat_failed" => {
                         // The run goes on, and the next one tries that chat again.
                         run.chats_not_read += 1;
+                        if let Some(title) = &event.title {
+                            line_app.note_chat(&account, title, false);
+                        }
                         tracing::warn!(
                             "A chat was not read ({:?}): {:?}",
                             event.method,
@@ -581,6 +684,9 @@ async fn run_device(
                 &mut latest,
             )
             .await;
+            if let Some(title) = &event.title {
+                line_app.note_chat(&account, title, taken.is_ok());
+            }
             let mut status = line_app.lock();
             let run = status.run.get_or_insert_with(Run::default);
             match taken {
@@ -765,6 +871,9 @@ pub(crate) async fn sync(
         ))
         .into_bad_request());
     }
+    if state.collector().status().config.includes_no_chat() {
+        return Err(ApiError::bad_request(NOTHING_CHOSEN));
+    }
     if req.full && !state.line_app.lock().running {
         forget_what_was_read(&state).await;
     }
@@ -867,6 +976,101 @@ mod tests {
                 "/m"
             ]
         );
+    }
+
+    #[test]
+    fn a_choice_of_no_chat_is_not_read_as_all_of_them() {
+        let mut config = CollectorConfig {
+            select_all_chats: false,
+            ..CollectorConfig::default()
+        };
+        assert_eq!(not_set_up(&config), Some(NOTHING_CHOSEN));
+        config.selected_chat_titles = vec!["A".to_string()];
+        assert_eq!(not_set_up(&config), None);
+    }
+
+    #[test]
+    fn the_chats_to_choose_from_are_all_that_are_known() {
+        let chat = |title: &str| ChatSummary {
+            chat_id: title.to_string(),
+            title: title.to_string(),
+            is_group: false,
+            member_count: 1,
+            message_count: 1,
+            last_message_at: DateTime::parse_from_rfc3339("2026-12-20T23:30:00+08:00").ok(),
+            last_message_preview: Some("嗨".to_string()),
+            coverage: None,
+            differing_count: 0,
+        };
+        let listed = RemoteChatEntry {
+            title: "A".to_string(),
+            preview: "new".to_string(),
+            date_label: "昨天".to_string(),
+            unread_count: 2,
+            selected: false,
+        };
+        let mut config = CollectorConfig {
+            excluded_chat_titles: vec!["B".to_string(), "gone".to_string()],
+            ..CollectorConfig::default()
+        };
+        let choose = |config: &CollectorConfig| {
+            let known = vec![chat("B"), chat("A"), chat("C"), chat("C")];
+            let named = vec!["failed".to_string(), "C".to_string()];
+            chats_to_choose(config, vec![listed.clone()], known, named)
+        };
+        let told = |chats: &[RemoteChatEntry]| -> Vec<(String, bool)> {
+            chats
+                .iter()
+                .map(|c| (c.title.clone(), c.selected))
+                .collect()
+        };
+        let expected = [
+            ("A", true),
+            ("B", false),
+            ("C", true),
+            ("failed", true),
+            ("gone", false),
+        ];
+        let chats = choose(&config);
+        assert_eq!(told(&chats), expected.map(|(t, s)| (t.to_string(), s)));
+        // What LINE itself lists says more than the backup does.
+        assert_eq!(
+            (chats[0].preview.as_str(), chats[0].unread_count),
+            ("new", 2)
+        );
+        assert_eq!(
+            (chats[1].preview.as_str(), chats[1].date_label.as_str()),
+            ("嗨", "2026/12/20")
+        );
+
+        // Only the chosen ones: also one that none has seen yet.
+        config.select_all_chats = false;
+        config.excluded_chat_titles.clear();
+        config.selected_chat_titles = vec!["C".to_string(), "not yet".to_string()];
+        let expected = [
+            ("A", false),
+            ("B", false),
+            ("C", true),
+            ("failed", false),
+            ("not yet", true),
+        ];
+        assert_eq!(
+            told(&choose(&config)),
+            expected.map(|(t, s)| (t.to_string(), s))
+        );
+    }
+
+    #[test]
+    fn a_chat_that_was_not_taken_in_is_known_until_it_is() {
+        let line_app = LineApp::default();
+        line_app.note_chat("one", " A ", false);
+        line_app.note_chat("one", "B", false);
+        line_app.note_chat("one", "", false);
+        line_app.note_chat("two", "C", false);
+        line_app.note_chat("one", "A", true);
+        assert_eq!(line_app.chats_not_taken("one"), ["B"]);
+        assert_eq!(line_app.chats_not_taken("two"), ["C"]);
+        assert!(line_app.chats_not_taken("three").is_empty());
     }
 
     #[test]
