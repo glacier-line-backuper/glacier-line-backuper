@@ -287,9 +287,27 @@ impl Pictures {
                     });
                 }
                 _ => {
+                    if std::env::var_os("GLB_READER_TRACE").is_some() {
+                        let near = had.room.map(|(top, _)| {
+                            let off = rooms.iter().map(|room| (room.0 - top).abs());
+                            off.fold(f64::INFINITY, f64::min)
+                        });
+                        eprintln!("pictures: one is of no line, the nearest is {near:?} away");
+                    }
                     let _ = std::fs::remove_file(&had.file);
                 }
             }
+        }
+        if std::env::var_os("GLB_READER_TRACE").is_some() {
+            let none = lines
+                .iter()
+                .zip(rooms)
+                .filter(|(line, _)| line.media.is_none() && pictured(&line.text).is_some())
+                .map(|(_, room)| (room.1 - room.0).round());
+            eprintln!(
+                "pictures: rows without one, how high: {:?}",
+                none.collect::<Vec<_>>()
+            );
         }
     }
 }

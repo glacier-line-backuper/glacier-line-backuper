@@ -361,12 +361,13 @@ const MOST_TURNS_TO_FIRST: usize = 200;
 
 const PHOTOS_PER_CHAT: usize = 40;
 
-/// How many photos of one chat are opened in the viewer of a phone.
+/// How many photos of one chat are opened in the viewer of a phone. None unless it is asked for:
+/// LINE may come back from the viewer at the newest message, and rows were then written twice.
 fn photos_opened() -> usize {
     std::env::var("GLB_READER_PHOTOS")
         .ok()
         .and_then(|most| most.trim().parse().ok())
-        .unwrap_or(PHOTOS_PER_CHAT)
+        .unwrap_or(0)
 }
 
 /// What a line of a chat LINE saved as text stands for, where that is a file: LINE writes a
