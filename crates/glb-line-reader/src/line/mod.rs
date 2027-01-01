@@ -6,6 +6,7 @@ pub mod parse;
 pub mod phone;
 mod pictures;
 mod runs;
+mod thumbs;
 
 pub use chats::*;
 
@@ -2574,6 +2575,7 @@ impl<'a> Reader<'a> {
         }
         let placed = self.placed.take();
         if let (Some(mut pictures), Some((_, rows))) = (self.pictures.take(), &placed) {
+            pictures.take_files(&mut *self.screen);
             pictures.hand_over(&mut transcript.lines, rows);
         }
         if let (Some(keeper), Some((shots, rows))) = (&mut self.keeper, placed) {
@@ -3244,7 +3246,7 @@ impl<'a> Reader<'a> {
                     break;
                 }
             }
-            asked = step;
+            asked = self.pictures.as_ref().map_or(step, |p| p.step(step));
             // Rows that all read the same look as before when the list went by whole rows: it
             // is moved by half a row less, and then only one that stands looks so.
             if !strip.sure

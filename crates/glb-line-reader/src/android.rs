@@ -5,7 +5,7 @@
 //! is asked of Android's own layout dump; taps and swipes go through `adb shell input`. Nothing
 //! is installed on the device.
 
-use crate::ui::{Frame, InView, Node, Opened, Role, Screen};
+use crate::ui::{Frame, InView, Node, Opened, Role, Screen, Thumbnail};
 use crate::vlm::Picture;
 use anyhow::{Context, Result, bail};
 use regex::Regex;
@@ -148,6 +148,8 @@ pub struct AndroidLine {
     /// How many times as high as wide a photo may be at most so that none of the viewer's buttons
     /// lies over it, once that was seen.
     viewer: Option<f64>,
+    /// When LINE last came back from its viewer.
+    returned: Option<std::time::Instant>,
     /// The covers already named in the trace.
     named: std::collections::HashSet<String>,
     /// Whether the picture of the screen comes sooner as its bare dots than as a PNG, once
@@ -259,6 +261,7 @@ impl AndroidLine {
             in_view: Vec::new(),
             pictured: None,
             viewer: None,
+            returned: None,
             named: std::collections::HashSet::new(),
             bare: std::cell::Cell::new(None),
             heap_limit: None,
@@ -800,6 +803,22 @@ pub fn covers_of(root: &Node, list: &Node) -> Vec<Frame> {
         .collect()
 }
 
+/// What is drawn over the list and lies over `place`, which is in the list. What
+/// holds other elements shows nothing itself: LINE keeps a space over the list for what floats
+/// there, most of it empty.
+fn lies_over(root: &Node, list: &Node, place: Frame) -> Vec<Frame> {
+    let all = root.walk();
+    let Some(at) = all.iter().position(|n| n.handle == list.handle) else {
+        return Vec::new();
+    };
+    all[at + list.walk().len()..]
+        .iter()
+        .filter(|n| n.children.is_empty() && n.frame != list.frame)
+        .filter(|n| overlap(&n.frame, &place))
+        .map(|n| n.frame)
+        .collect()
+}
+
 /// Where a finger is put down and where it is lifted to move a list by this far. LINE lays an
 /// announcement, and in some chats an advertisement, over the top of the list: a finger put
 /// down on those moves nothing, so it is put down under them.
@@ -1008,6 +1027,9 @@ fn display_of_line(told: &str) -> Option<i32> {
 pub(crate) const PHOTO: &str = "chat_ui_row_image";
 const MESSAGES: &str = "chathistory_message_list";
 
+/// How long LINE is left alone after its viewer before the list is moved.
+const AFTER_VIEWER: std::time::Duration = std::time::Duration::from_millis(2200);
+
 /// LINE's viewer of photos, as Android names it.
 const VIEWER: &str = "ChatVisualEndPageActivity";
 
@@ -1095,6 +1117,19 @@ const EXPORT_LABELS: [&str; 7] = [
     "ส่งออกประวัติแชท",
     "대화 내보내기",
 ];
+
+/// A thumbnail by its line in the list: `15023 ./<chat>/messages/1234.thumb`. Of a folder only a
+/// name of letters and figures is taken, as it goes into a command.
+fn thumbnail(line: &str) -> Option<Thumbnail> {
+    let (size, path) = line.trim().split_once(' ')?;
+    let (folder, file) = path.strip_prefix("./")?.split_once("/messages/")?;
+    let plain = !folder.is_empty() && folder.chars().all(|c| c.is_ascii_alphanumeric());
+    plain.then_some(Thumbnail {
+        folder: folder.to_string(),
+        number: file.strip_suffix(".thumb")?.parse().ok()?,
+        size: size.parse().ok()?,
+    })
+}
 
 /// What `screencap` writes without `-p`: width, height and the kind of dot as numbers of four
 /// bytes (newer Androids add a fourth, the colours meant), then four bytes a dot, row by row.
@@ -1288,6 +1323,43 @@ impl Screen for AndroidLine {
         true
     }
 
+    fn thumbnails(&mut self) -> Vec<Thumbnail> {
+        let root = crate::files::MEDIA_FOLDER;
+        // As the plain shell user: where Android does not let it in, there are none.
+        let list = format!(
+            "cd {root} 2>/dev/null && find . -path './*/messages/*.thumb' -type f \
+             -exec stat -c '%s %n' {{}} +"
+        );
+        let told = self.shell(&list).unwrap_or_default();
+        told.lines().filter_map(thumbnail).collect()
+    }
+
+    fn thumbnail_files(&mut self, wanted: &[Thumbnail]) -> Vec<Vec<u8>> {
+        let mut files = Vec::new();
+        // (A command has only so much room.)
+        for some in wanted.chunks(60) {
+            let names: Vec<String> = some
+                .iter()
+                .map(|one| format!("{}/messages/{}.thumb", one.folder, one.number))
+                .collect();
+            let root = crate::files::MEDIA_FOLDER;
+            let all = self
+                .bytes(&format!("cd {root} && cat {}", names.join(" ")))
+                .unwrap_or_default();
+            // One that changed meanwhile would put the others out of their places.
+            if all.len() as u64 != some.iter().map(|one| one.size).sum::<u64>() {
+                return Vec::new();
+            }
+            let mut rest = &all[..];
+            for one in some {
+                let (file, after) = rest.split_at(one.size as usize);
+                files.push(file.to_vec());
+                rest = after;
+            }
+        }
+        files
+    }
+
     fn photo_opened(&mut self, place: Frame) -> Result<Opened> {
         let high = place.height / place.width;
         if self.viewer.is_some_and(|room| high > room) {
@@ -1305,6 +1377,7 @@ impl Screen for AndroidLine {
         self.touch(place.x + place.width / 2.0, place.y + place.height / 2.0)?;
         let photo = self.photo_in_viewer(high);
         self.leave_viewer()?;
+        self.returned = Some(std::time::Instant::now());
         photo
     }
 
@@ -1341,6 +1414,11 @@ impl Screen for AndroidLine {
             .flat_map(|list| &list.children)
             .flat_map(crate::line::phone::pictures)
             .collect();
+        if let Some(list) = found {
+            for one in &mut self.in_view {
+                one.over = lies_over(&root, list, one.frame);
+            }
+        }
         self.pictured = None;
         if std::env::var_os("GLB_READER_TRACE").is_some() {
             // Each kind of cover is named once, with where it was first seen.
@@ -1376,6 +1454,10 @@ impl Screen for AndroidLine {
     }
 
     fn scroll(&mut self, list: Frame, distance: f64) -> Result<bool> {
+        // A list that is moved right after the viewer was left jumped to the newest message.
+        if let Some(returned) = self.returned.take() {
+            std::thread::sleep(AFTER_VIEWER.saturating_sub(returned.elapsed()));
+        }
         let x = list.x + list.width / 2.0;
         let (from, to) = finger(list, &self.covers, distance);
         let distance = to - from;
@@ -1611,6 +1693,55 @@ mod tests {
         assert_eq!(viewer(&tooltip).unwrap().frame.y, 455.0);
         let nothing = parse_dump("<hierarchy></hierarchy>", &mut Vec::new());
         assert!(room_in_viewer(&nothing).is_none());
+    }
+
+    #[test]
+    fn a_thumbnail_is_told_by_its_folder_and_number_and_by_no_other_name() {
+        let told = thumbnail("15023 ./c0ffee/messages/1234.thumb").unwrap();
+        assert_eq!(
+            (told.folder.as_str(), told.number, told.size),
+            ("c0ffee", 1234, 15023)
+        );
+        for other in [
+            "15023 ./c0ffee/messages/1234",
+            "15023 ./c0ffee/messages/a;b.thumb",
+            "15023 ./c 0;rm/messages/1234.thumb",
+            "15023 ./../messages/1234.thumb",
+            "find: no such file",
+        ] {
+            assert!(thumbnail(other).is_none(), "{other}");
+        }
+    }
+
+    #[test]
+    fn what_only_holds_other_elements_lies_over_nothing() {
+        let node = |id: &str, bounds: &str, inner: &str| {
+            format!(
+                r#"<node text="" resource-id="a:id/{id}" class="View" content-desc="" bounds="{bounds}">{inner}</node>"#
+            )
+        };
+        let photo = node("chat_ui_row_image", "[100,400][500,800]", "");
+        let floats = node(
+            "float",
+            "[0,100][1000,700]",
+            &node("pill", "[400,110][600,430]", ""),
+        );
+        let xml = format!(
+            "<hierarchy>{}</hierarchy>",
+            node(
+                "all",
+                "[0,0][1000,2000]",
+                &(node("list", "[0,100][1000,2000]", &photo) + &floats)
+            )
+        );
+        let root = parse_dump(&xml, &mut Vec::new());
+        let list = part(&root, "list").unwrap();
+        let place = part(&root, "chat_ui_row_image").unwrap().frame;
+        let over = lies_over(&root, list, place);
+        assert_eq!(over.len(), 1);
+        assert_eq!((over[0].y, over[0].bottom()), (110.0, 430.0));
+        let lower = Frame { y: 500.0, ..place };
+        assert!(lies_over(&root, list, lower).is_empty());
     }
 
     #[test]

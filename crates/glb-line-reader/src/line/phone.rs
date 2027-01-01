@@ -117,6 +117,7 @@ pub fn pictures(row: &Node) -> Vec<InView> {
             kind,
             frame: node.frame,
             opens,
+            over: Vec::new(),
         })
     });
     found.collect()

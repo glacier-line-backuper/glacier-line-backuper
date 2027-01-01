@@ -4,6 +4,7 @@
 //! pictured there. What LINE saves itself takes the place of either.
 
 use super::chats::stands_for;
+use super::thumbs::{self, Looks, Wanted};
 use super::{Entry, Line, Media, Seen};
 use crate::keep::Shown;
 use crate::ui::{Frame, InView, Opened, Screen};
@@ -31,6 +32,11 @@ struct Had {
     clear: bool,
     /// Whether its turn to be opened in the viewer is over.
     asked: bool,
+    /// Whether it is as the viewer showed it.
+    large: bool,
+    /// What one photo or video looks like in the chat, and how many times as wide as high it is
+    /// there, by which the file LINE keeps of it is known.
+    looks: Option<(Looks, f64)>,
 }
 
 /// Gathers the pictures of one reading.
@@ -42,6 +48,9 @@ pub(super) struct Pictures {
     /// How many photos may still be opened in the viewer.
     left: usize,
     failed: usize,
+    /// How far the list may be moved at most so that what is in view only in part now will be
+    /// there as a whole.
+    most: Option<f64>,
     /// How long all this took, which is not counted as reading.
     pub(super) took: Duration,
 }
@@ -54,8 +63,15 @@ fn pictured(text: &str) -> Option<&'static str> {
     stands_for(text).filter(|kind| matches!(*kind, "image" | "sticker" | "video"))
 }
 
-fn lie_over(a: &Frame, b: &Frame) -> bool {
-    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.bottom() && b.y < a.bottom()
+/// How much of a picture something lies over, from 0 to 1.
+fn hidden(one: &InView) -> f64 {
+    let frame = one.frame;
+    let under = one.over.iter().map(|over| {
+        let wide = (over.x + over.width).min(frame.x + frame.width) - over.x.max(frame.x);
+        let high = over.bottom().min(frame.bottom()) - over.y.max(frame.y);
+        wide.max(0.0) * high.max(0.0)
+    });
+    (under.sum::<f64>() / (frame.width * frame.height).max(1.0)).min(1.0)
 }
 
 /// Whether there is next to nothing on a picture: LINE has not drawn it yet.
@@ -99,6 +115,7 @@ impl Pictures {
             files: 0,
             left: opened,
             failed: 0,
+            most: None,
             took: Duration::ZERO,
         }
     }
@@ -125,6 +142,19 @@ impl Pictures {
         may_open: impl Fn() -> bool,
     ) {
         let in_view = screen.pictures_in_view();
+        // Older rows come in from above: what the upper edge cuts, or lies under what floats
+        // there, is whole in the next look if it does not go out below on the way.
+        self.most = in_view
+            .iter()
+            .filter(|one| {
+                let cut = one.frame.y <= list.y + 1.0;
+                let middle = one.frame.y + one.frame.height / 2.0;
+                cut || one.over.iter().any(|over| over.y < middle) && hidden(one) > 0.1
+            })
+            // (With some room for the rest of its row under it.)
+            .map(|one| list.bottom() - one.frame.bottom() - list.height * 0.03)
+            .filter(|room| *room > list.height * 0.15)
+            .reduce(f64::min);
         if in_view.is_empty() {
             return;
         }
@@ -147,7 +177,6 @@ impl Pictures {
         may_open: impl Fn() -> bool,
     ) -> Result<()> {
         let trace = std::env::var_os("GLB_READER_TRACE").is_some();
-        let covers = screen.covered().to_vec();
         let mut shown: Option<(Picture, (u32, u32, u32, u32))> = None;
         for one in in_view {
             let frame = one.frame;
@@ -167,9 +196,11 @@ impl Pictures {
             else {
                 continue;
             };
-            // What is wide over a list hides the picture, something small a part of it.
-            let over: Vec<&Frame> = covers.iter().filter(|c| lie_over(c, &frame)).collect();
-            if over.iter().any(|cover| cover.width * 2.0 > list.width) {
+            // Something small over it is better than nothing, until it is seen clear.
+            if hidden(one) > 0.25 {
+                if std::env::var_os("GLB_READER_TRACE").is_some() {
+                    eprintln!("pictures: {:.0}% of one is covered", hidden(one) * 100.0);
+                }
                 continue;
             }
             let at = self.had.iter().position(|had| had.row == row);
@@ -185,14 +216,20 @@ impl Pictures {
                     continue;
                 };
                 let blank = is_blank(&small.pixels);
-                let clear = over.is_empty() && !blank;
+                let clear = one.over.is_empty() && !blank;
                 if !blank && (at.is_none() || clear) {
                     let file = self.write(&small)?;
+                    let video = one.kind == "video";
+                    let looks = (clear && (one.opens || video))
+                        .then(|| Looks::of_picture(&small, video))
+                        .flatten()
+                        .map(|looks| (looks, f64::from(small.width) / f64::from(small.height)));
                     match at {
                         Some(at) => {
                             let _ = std::fs::remove_file(&self.had[at].file);
                             self.had[at].file = file;
                             self.had[at].clear = clear;
+                            self.had[at].looks = looks;
                         }
                         None => self.had.push(Had {
                             row,
@@ -201,6 +238,8 @@ impl Pictures {
                             file,
                             clear,
                             asked: !one.opens,
+                            large: false,
+                            looks,
                         }),
                     }
                 }
@@ -212,7 +251,7 @@ impl Pictures {
                 continue;
             }
             let why_not = match () {
-                () if !over.is_empty() => Some("something lies over it"),
+                () if !one.over.is_empty() => Some("something lies over it"),
                 () if self.left == 0 => Some("as many as wanted were opened"),
                 () if self.failed >= NOT_HAD => Some("the last ones did not come up"),
                 () if !may_open() => Some("the list stands at its newest end"),
@@ -238,6 +277,7 @@ impl Pictures {
                         let _ = std::fs::remove_file(&self.had[at].file);
                         self.had[at].file = file;
                         self.had[at].clear = true;
+                        self.had[at].large = true;
                     }
                 }
                 Opened::Covered => {}
@@ -255,6 +295,59 @@ impl Pictures {
             }
         }
         Ok(())
+    }
+
+    /// How far the list is to be moved where it would be moved by `asked`.
+    pub(super) fn step(&self, asked: f64) -> f64 {
+        self.most.map_or(asked, |most| asked.min(most.floor()))
+    }
+
+    /// The chat is read: where LINE keeps a file of a picture that shows more than the chat does
+    /// (a video without the sign to play it, a photo the chat shows only a part of), that is
+    /// taken.
+    pub(super) fn take_files(&mut self, screen: &mut dyn Screen) {
+        let (at, wanted): (Vec<usize>, Vec<Wanted>) = self
+            .had
+            .iter()
+            .enumerate()
+            .filter(|(_, had)| !had.large)
+            .filter_map(|(at, had)| {
+                let (looks, ratio) = had.looks.clone()?;
+                let video = had.kind == "video";
+                Some((
+                    at,
+                    Wanted {
+                        looks,
+                        ratio,
+                        video,
+                    },
+                ))
+            })
+            .unzip();
+        let found = thumbs::find(screen, &wanted);
+        let (mut known, mut taken) = (0, 0);
+        for ((at, wanted), found) in at.iter().zip(&wanted).zip(found) {
+            let Some(found) = found else { continue };
+            known += 1;
+            let whole = (found.ratio / wanted.ratio - 1.0).abs() > 0.05;
+            if !(wanted.video || whole) {
+                continue;
+            }
+            self.files += 1;
+            let file = format!("{}-picture-{:05}.jpg", self.name, self.files);
+            let file = self.folder.join(file);
+            if std::fs::write(&file, &found.bytes).is_ok() {
+                let _ = std::fs::remove_file(&self.had[*at].file);
+                self.had[*at].file = file;
+                taken += 1;
+            }
+        }
+        if std::env::var_os("GLB_READER_TRACE").is_some() {
+            eprintln!(
+                "pictures: of {} looked for, {known} have a file, {taken} taken",
+                wanted.len()
+            );
+        }
     }
 
     /// The chat is read: where in it each row is that a picture is of.
@@ -465,6 +558,20 @@ mod tests {
                 rows.push(made(Role::Other, id, "", frame, parts));
             }
             self.in_view = rows.iter().flat_map(crate::line::phone::pictures).collect();
+            for one in &mut self.in_view {
+                let place = one.frame;
+                one.over = self
+                    .button
+                    .iter()
+                    .copied()
+                    .filter(|b| {
+                        b.x < place.x + place.width
+                            && place.x < b.x + b.width
+                            && b.y < place.bottom()
+                            && place.y < b.bottom()
+                    })
+                    .collect();
+            }
             Ok(rows)
         }
         fn press(&mut self, _handle: usize) -> Result<()> {
@@ -477,9 +584,6 @@ mod tests {
         }
         fn waits_for_rest(&self) -> bool {
             true
-        }
-        fn covered(&self) -> &[Frame] {
-            &self.button
         }
         fn tells_pictures(&self) -> bool {
             true
@@ -604,6 +708,21 @@ mod tests {
             height: 40.0,
         }];
         assert!(read(&mut phone, 0).iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn the_list_goes_no_further_than_every_picture_comes_out_from_under_what_floats_over_it() {
+        let mut phone = Phone::new(&["sticker"; 20]);
+        // Half of the list, which is less than a step leaves in view of every row.
+        phone.button = vec![Frame {
+            x: 0.0,
+            y: 100.0,
+            width: 400.0,
+            height: 350.0,
+        }];
+        let had = read(&mut phone, 0);
+        // (The oldest stand under it for good.)
+        assert!(had[3..].iter().all(Option::is_some), "{had:?}");
     }
 
     #[test]

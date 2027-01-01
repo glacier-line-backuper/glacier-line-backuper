@@ -124,13 +124,26 @@ pub enum Opened {
 }
 
 /// A sticker, a photo or a video as a row of the list shows it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InView {
     /// `sticker`, `image` or `video`.
     pub kind: &'static str,
     pub frame: Frame,
     /// Whether it is one photo, which the app's viewer shows.
     pub opens: bool,
+    /// What lies over it.
+    pub over: Vec<Frame>,
+}
+
+/// A small picture of a photo or a video that the app keeps as a file where files of all apps
+/// are shared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thumbnail {
+    /// The folder of its chat, which is not called as the chat is.
+    pub folder: String,
+    /// The number the app has for the message.
+    pub number: u64,
+    pub size: u64,
 }
 
 /// The LINE app on one device.
@@ -356,6 +369,16 @@ pub trait Screen {
     /// stands where it stood. An error where no further one is to be tried.
     fn photo_opened(&mut self, _place: Frame) -> Result<Opened> {
         Ok(Opened::NotHad)
+    }
+
+    /// The thumbnails the app keeps as files, where this program may read them as anybody may.
+    fn thumbnails(&mut self) -> Vec<Thumbnail> {
+        Vec::new()
+    }
+
+    /// The bytes of these, in the same order: none at all where not all of them came.
+    fn thumbnail_files(&mut self, _wanted: &[Thumbnail]) -> Vec<Vec<u8>> {
+        Vec::new()
     }
 
     /// What lay over the list in the latest look at its rows, where the device tells that.
