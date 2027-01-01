@@ -4,9 +4,11 @@
 //! asked to pause: by the cover the reader puts over LINE's window, or by the program that
 //! started the reader, through its input. The reading stops between two chats, never inside one.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use chrono::{Datelike, NaiveDate};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What a run tells while it goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +30,15 @@ pub struct Control {
     stop: AtomicBool,
     done: AtomicUsize,
     total: AtomicUsize,
+    /// Messages of the chat read so far, and the oldest day reached (counted from the year 1;
+    /// 0: none yet).
+    messages: AtomicUsize,
+    oldest: AtomicI32,
+    began: OnceLock<Instant>,
+    /// Whether the cover is shrunk to its bar, so that LINE can be seen; the reading goes on.
+    hidden: AtomicBool,
+    /// Whether nothing at all is shown over LINE.
+    bare: AtomicBool,
     notify: Box<dyn Fn(Notice) + Send + Sync>,
 }
 
@@ -45,6 +56,11 @@ impl Control {
             stop: AtomicBool::new(false),
             done: AtomicUsize::new(0),
             total: AtomicUsize::new(0),
+            messages: AtomicUsize::new(0),
+            oldest: AtomicI32::new(0),
+            began: OnceLock::new(),
+            hidden: AtomicBool::new(false),
+            bare: AtomicBool::new(false),
             notify: Box::new(notify),
         }
     }
@@ -88,6 +104,52 @@ impl Control {
         if before != (done, total) {
             (self.notify)(Notice::Progress { done, total });
         }
+    }
+
+    /// How many messages of the chat are read, and back to which day.
+    pub fn read(&self) -> (usize, Option<NaiveDate>) {
+        let day = self.oldest.load(Ordering::SeqCst);
+        (
+            self.messages.load(Ordering::SeqCst),
+            (day != 0)
+                .then(|| NaiveDate::from_num_days_from_ce_opt(day))
+                .flatten(),
+        )
+    }
+
+    pub fn set_read(&self, messages: usize, oldest: Option<NaiveDate>) {
+        self.messages.store(messages, Ordering::SeqCst);
+        self.oldest.store(
+            oldest.map_or(0, |day| day.num_days_from_ce()),
+            Ordering::SeqCst,
+        );
+    }
+
+    /// The time shown counts from the first call.
+    pub fn begin(&self) {
+        self.began.get_or_init(Instant::now);
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.began.get().map_or(Duration::ZERO, Instant::elapsed)
+    }
+
+    /// Shrink the cover to its bar or put it up again. The reading goes on either way.
+    pub fn hide_cover(&self, hide: bool) {
+        self.hidden.store(hide, Ordering::SeqCst);
+    }
+
+    pub fn cover_hidden(&self) -> bool {
+        self.hidden.load(Ordering::SeqCst)
+    }
+
+    /// Show nothing at all over LINE. To be said before the reading begins.
+    pub fn without_cover(&self) {
+        self.bare.store(true, Ordering::SeqCst);
+    }
+
+    pub fn shows_cover(&self) -> bool {
+        !self.bare.load(Ordering::SeqCst)
     }
 
     /// Called by the reading between two chats: stands still for as long as a pause is wanted.
@@ -157,6 +219,24 @@ mod tests {
         control.want_pause(true);
         control.want_stop();
         assert!(control.between_chats().stop);
+    }
+
+    #[test]
+    fn hiding_the_cover_holds_nothing_up() {
+        let control = Control::default();
+        control.hide_cover(true);
+        assert!(control.cover_hidden() && control.shows_cover());
+        assert!(!control.pause_wanted());
+        assert_eq!(
+            control.between_chats(),
+            Passed {
+                waited: false,
+                stop: false
+            }
+        );
+        let day = NaiveDate::from_ymd_opt(2026, 1, 31);
+        control.set_read(12, day);
+        assert_eq!(control.read(), (12, day));
     }
 
     #[test]

@@ -4,12 +4,14 @@
 //! Security → Accessibility. LINE's window may be covered by other windows, but it has to be
 //! open: a closed window has nothing to read.
 
-use crate::ui::{Frame, Node, Role, Screen};
+use crate::ui::{Frame, Kept, Node, Picture, Role, Screen};
 use anyhow::{Context, Result, bail};
 use std::ffi::{CString, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
+mod behind;
 mod plain;
 
 type CfRef = *const c_void;
@@ -100,6 +102,8 @@ const MOUSE_RIGHT_DOWN: u32 = 3;
 const MOUSE_RIGHT_UP: u32 = 4;
 const FIELD_WINDOW_UNDER_POINTER: u32 = 91;
 const FIELD_WINDOW_THAT_CAN_HANDLE: u32 = 92;
+/// The field of a scroll event that says which part of a movement of the fingers it is.
+const FIELD_SCROLL_PHASE: u32 = 99;
 /// `kCFNumberSInt64Type`
 const NUMBER_I64: isize = 4;
 
@@ -109,6 +113,12 @@ struct Cf(CfRef);
 impl Cf {
     fn new(raw: CfRef) -> Option<Self> {
         (!raw.is_null()).then(|| Self(raw))
+    }
+
+    /// The same object under a reference of its own.
+    fn again(&self) -> Option<Self> {
+        // SAFETY: the object is live; retaining gives a reference the new owner releases.
+        Self::new(unsafe { CFRetain(self.0) })
     }
 
     fn string(text: &str) -> Self {
@@ -210,9 +220,15 @@ fn role_of(native: &str) -> Role {
 
 /// How often a look at a list is taken again because the list moved meanwhile.
 const LOOKS_AT_REST: usize = 25;
+/// And how often because a row told nothing.
+const LOOKS_AT_SILENT: usize = 12;
 
 /// How far apart the points are at which a list is asked for its rows; less than a row is high.
 const ROW_PROBE_STEP: f64 = 12.0;
+/// How often a list that was moved is asked where its rows are.
+const LOOK_FOR_REST: Duration = Duration::from_millis(8);
+/// How long its rows have to stay where they are to count as at rest.
+const CALM: Duration = Duration::from_millis(50);
 /// How far across the list a row is asked for, as parts of its width.
 const PROBE_ACROSS: [f64; 3] = [0.4, 0.85, 0.12];
 
@@ -236,6 +252,18 @@ pub struct MacLine {
     ways: Vec<(f64, bool)>,
     /// How far the wheel is turned for each unit the list is to go: see [`Reach`].
     reach: Reach,
+    /// Whether the list stands still, and is moved as by fingers on a trackpad: see
+    /// [`strokes`].
+    rouse: bool,
+    /// Set where LINE's window stays behind others: see [`behind`].
+    behind: Option<behind::Behind>,
+    /// In how many looks a row told nothing however long it was waited for.
+    wordless: usize,
+    /// Some rows of the latest look and where they stood: whether the list moves is told by
+    /// them.
+    stood: Vec<(Cf, f64)>,
+    /// What the rows of the look before told at the latest one.
+    kept: Kept,
 }
 
 /// How far LINE's list goes for a turn of the wheel is LINE's matter (LINE 26 goes half as
@@ -243,6 +271,8 @@ pub struct MacLine {
 #[derive(Debug, Clone, Copy)]
 struct Reach {
     factor: f64,
+    /// How far the list went last, where that was far less than it was asked to.
+    short: f64,
     /// How far the list was last asked to go.
     asked: f64,
 }
@@ -251,6 +281,7 @@ impl Default for Reach {
     fn default() -> Self {
         Self {
             factor: 1.0,
+            short: 0.0,
             asked: 0.0,
         }
     }
@@ -273,10 +304,43 @@ impl Reach {
             return;
         }
         let share = moved / asked;
-        if share >= 0.3 {
+        // One that hardly goes came to its end, or LINE put older messages in. Twice in a row just
+        // as far, it goes so far for the wheel now.
+        let again = share >= 0.05 && (moved - std::mem::take(&mut self.short)).abs() < 3.0;
+        if share < 0.3 && !again {
+            self.short = moved;
+        }
+        if share >= 0.3 || again {
             self.factor = (self.factor / share).clamp(0.5, 3.0);
         }
     }
+}
+
+/// The events that move a list by so much: one turn of a wheel, or a whole movement of two
+/// fingers on a trackpad. LINE was seen to do nothing for a wheel any more in all its lists, in
+/// the background and in front, while it went on taking clicks and showing what is new; after
+/// one whole movement of the fingers the wheel worked again.
+fn strokes(pixels: i32, as_by_fingers: bool) -> Result<Vec<Cf>> {
+    /// A movement begins, goes on, and ends.
+    const MOVEMENT: [i64; 3] = [1, 2, 4];
+    let event = |pixels: i32, phase: Option<i64>| {
+        // SAFETY: creates an owned event, or null; it is live where its field is set.
+        let event = Cf::new(unsafe {
+            CGEventCreateScrollWheelEvent2(std::ptr::null(), SCROLL_UNIT_PIXEL, 1, pixels, 0, 0)
+        })
+        .context("could not create a scroll event")?;
+        if let Some(phase) = phase {
+            unsafe { CGEventSetIntegerValueField(event.0, FIELD_SCROLL_PHASE, phase) };
+        }
+        Ok(event)
+    };
+    if !as_by_fingers {
+        return Ok(vec![event(pixels, None)?]);
+    }
+    MOVEMENT
+        .into_iter()
+        .map(|phase| event(if phase == 2 { pixels } else { 0 }, Some(phase)))
+        .collect()
 }
 
 fn set_flag(element: CfRef, name: &str, on: bool) -> bool {
@@ -307,6 +371,31 @@ fn window_number(pid: i32) -> Option<i64> {
             .filter_map(|w| number(w, kCGWindowNumber))
             .next()
     }
+}
+
+/// What the rows of an earlier look say together: how far each of them went, `None` for one
+/// that LINE does not know any more.
+fn told_by(ways: &[Option<f64>]) -> Kept {
+    let mut there = ways.iter().flatten();
+    match there.next() {
+        None if ways.is_empty() => Kept::Untold,
+        None => Kept::Gone,
+        Some(way) if there.all(|other| (other - way).abs() < 1.0) => Kept::Went(*way),
+        Some(_) => Kept::Untold,
+    }
+}
+
+fn top_of(element: &Cf) -> f64 {
+    pair_attribute(element.0, "AXPosition", AX_VALUE_POINT).b
+}
+
+/// Whether every row of a look has words, and there is no room between two of them, where a
+/// row did not answer: LINE's rows stand edge to edge.
+fn tells_all(rows: &[Node]) -> bool {
+    rows.iter().all(|row| crate::line::row_text(row).is_some())
+        && rows
+            .windows(2)
+            .all(|two| two[1].frame.y - two[0].frame.bottom() <= 4.0)
 }
 
 /// The app that has the keyboard, unless it is the given process.
@@ -401,10 +490,18 @@ impl MacLine {
             pieces: crate::pieces::Pieces::from_env(),
             ways: Vec::new(),
             reach: Reach::default(),
+            rouse: false,
+            behind: None,
+            wordless: 0,
+            stood: Vec::new(),
+            kept: Kept::Untold,
         })
     }
 
     fn main_window(&self) -> Result<Cf> {
+        if let Some(window) = self.window_behind() {
+            return Ok(window);
+        }
         if let Some(window) = attribute(self.app.0, "AXMainWindow") {
             return Ok(window);
         }
@@ -531,10 +628,98 @@ impl MacLine {
 
     /// Whether a row is still where it was found.
     fn stands(&self, row: &Node) -> bool {
-        self.handles.get(row.handle).is_some_and(|element| {
-            let top = pair_attribute(element.0, "AXPosition", AX_VALUE_POINT).b;
-            (top - row.frame.y).abs() < 0.5
-        })
+        self.handles
+            .get(row.handle)
+            .is_some_and(|element| (top_of(element) - row.frame.y).abs() < 0.5)
+    }
+
+    /// The rows of a list, once it stands still.
+    fn rows_at_rest(&mut self, list: Frame) -> Vec<Node> {
+        // The list glides on for a while after the wheel, and its rows are asked one after the
+        // other: a look at a list that moves meanwhile can hold one row twice, at two heights,
+        // or miss one. So a look counts only if every row still stands where it was found.
+        // And a row that LINE has just put there may have its place before it has its words:
+        // it gets some time, less where rows without words are usual (then they stay so).
+        let trace = std::env::var_os("GLB_READER_TRACE").is_some();
+        let patience = if self.wordless < 3 {
+            LOOKS_AT_SILENT
+        } else {
+            2
+        };
+        let mut silent = 0;
+        let mut rows = self.rows_now(list);
+        for _ in 0..LOOKS_AT_REST {
+            if !rows.iter().all(|row| self.stands(row)) {
+                if trace {
+                    eprintln!("  the list moved while it was looked at: again");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            } else if tells_all(&rows) {
+                break;
+            } else if silent == patience {
+                self.wordless += 1;
+                if trace {
+                    eprintln!("  a row goes on telling nothing");
+                    // (Its shape only: nothing of what the chat says.)
+                    for row in rows
+                        .iter()
+                        .filter(|row| crate::line::row_text(row).is_none())
+                    {
+                        let parts: Vec<_> = row
+                            .walk()
+                            .iter()
+                            .map(|n| (n.native_role.clone(), n.label.len(), n.value.len()))
+                            .collect();
+                        eprintln!("    at {:?}: {parts:?}", row.frame);
+                    }
+                    for two in rows.windows(2) {
+                        let room = two[1].frame.y - two[0].frame.bottom();
+                        if room > 4.0 {
+                            eprintln!("    room of {room} under {:?}", two[0].frame);
+                        }
+                    }
+                }
+                break;
+            } else {
+                silent += 1;
+                if trace {
+                    eprintln!("  a row tells nothing yet: again");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            rows = self.rows_now(list);
+        }
+        self.remember(&rows);
+        rows
+    }
+
+    /// Keep a few rows, from the top to the foot of the list, to see it move by.
+    fn remember(&mut self, rows: &[Node]) {
+        // Asked only now that the list stands still.
+        let ways: Vec<Option<f64>> = self
+            .stood
+            .iter()
+            .map(|(element, top)| {
+                // (A row that is gone has no place, which reads as one at the top of the screen.)
+                let there = pair_attribute(element.0, "AXSize", AX_VALUE_SIZE).b > 0.0;
+                there.then(|| top_of(element) - top)
+            })
+            .collect();
+        self.kept = told_by(&ways);
+        if std::env::var_os("GLB_READER_TRACE").is_some() {
+            eprintln!("  rows of the look before: {:?}", self.kept);
+        }
+        let mut some = vec![0, rows.len() / 2, rows.len().saturating_sub(1)];
+        some.dedup();
+        self.stood = some
+            .into_iter()
+            .filter_map(|at| rows.get(at))
+            .filter_map(|row| self.handles.get(row.handle)?.again())
+            .map(|element| {
+                let top = top_of(&element);
+                (element, top)
+            })
+            .collect();
     }
 
     /// The rows of a list as they are found right now, at rest or not.
@@ -1329,6 +1514,10 @@ impl Screen for MacLine {
         // would move the selection. So the wheel is turned for them, in an event that tells
         // where the middle of the list is: the pointer stays where it is. An event sent
         // straight to LINE's process moves nothing.
+        if self.behind.is_some() {
+            let pixels = self.reach.turn(pixels);
+            return self.turn(list, pixels.round() as i32);
+        }
         let Some(window) = window_number(self.pid) else {
             return Ok(false);
         };
@@ -1338,26 +1527,10 @@ impl Screen for MacLine {
             b: list.y + list.height / 2.0,
         };
         let mode = std::env::var("GLB_READER_SCROLL").unwrap_or_default();
-        let lines = mode.contains("lines");
-        let amount = if lines {
-            (pixels / 40.0).round() as i32
-        } else {
-            pixels.round() as i32
-        };
-        // SAFETY: creates an owned event, or null; the calls below get a live event.
-        let event = Cf::new(unsafe {
-            CGEventCreateScrollWheelEvent2(
-                std::ptr::null(),
-                if lines { 1 } else { SCROLL_UNIT_PIXEL },
-                1,
-                amount,
-                0,
-                0,
-            )
-        })
-        .context("could not create a scroll event")?;
+        let events = strokes(pixels.round() as i32, self.rouse || pixels < 0.0)?;
         // SAFETY: `event` is live; posting copies it.
-        unsafe {
+        let post_one = |event: &Cf, mark: i64| unsafe {
+            CGEventSetIntegerValueField(event.0, crate::macpanel::FIELD_MARK, mark);
             if mode.contains("pid") {
                 CGEventSetLocation(event.0, middle);
                 CGEventSetIntegerValueField(event.0, FIELD_WINDOW_UNDER_POINTER, window);
@@ -1372,25 +1545,20 @@ impl Screen for MacLine {
                 }
                 CGEventPost(if mode.contains("hid") { 0 } else { SESSION_TAP }, event.0);
             }
-        }
+        };
+        let post = |mark: i64| {
+            events.iter().for_each(|event| post_one(event, mark));
+            Ok(())
+        };
+        crate::macpanel::past_the_cover((middle.a, middle.b), post)?;
         Ok(true)
     }
 
     fn rows_in_view(&mut self, list: Frame) -> Result<Vec<Node>> {
-        // The list glides on for a while after the wheel, and its rows are asked one after the
-        // other: a look at a list that moves meanwhile can hold one row twice, at two heights,
-        // or miss one. So a look counts only if every row still stands where it was found.
-        let mut rows = self.rows_now(list);
-        for _ in 0..LOOKS_AT_REST {
-            if rows.iter().all(|row| self.stands(row)) {
-                break;
-            }
-            if std::env::var_os("GLB_READER_TRACE").is_some() {
-                eprintln!("  the list moved while it was looked at: again");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(80));
-            rows = self.rows_now(list);
+        if self.behind.is_some() {
+            return self.rows_behind(list);
         }
+        let rows = self.rows_at_rest(list);
         if let Some(pieces) = &mut self.pieces
             && let Err(error) = pieces.keep(&rows, list, || shot_of(list))
         {
@@ -1399,16 +1567,66 @@ impl Screen for MacLine {
         Ok(rows)
     }
 
+    fn may_ignore_the_wheel(&self) -> bool {
+        true
+    }
+
+    /// (LINE goes only so far for one event, however far it is told to.)
+    fn turns_at_once(&self) -> usize {
+        20
+    }
+
+    /// The list glides after the wheel, a little later than it was turned. It rests when its
+    /// rows have left where they stood and stay where they are for a while. A list that does
+    /// not go at all is given the whole time.
+    fn rests(&mut self, most: Duration) -> bool {
+        if self.stood.is_empty() {
+            return false;
+        }
+        let began = Instant::now();
+        let places = |rows: &[(Cf, f64)]| rows.iter().map(|row| top_of(&row.0)).collect::<Vec<_>>();
+        let mut last: Vec<f64> = self.stood.iter().map(|row| row.1).collect();
+        let first = last.clone();
+        let mut since = began;
+        while began.elapsed() < most {
+            std::thread::sleep(LOOK_FOR_REST);
+            let now = places(&self.stood);
+            if now != last {
+                last = now;
+                since = Instant::now();
+            } else if last != first && since.elapsed() >= CALM {
+                break;
+            }
+        }
+        true
+    }
+
+    fn rows_touch(&self) -> bool {
+        true
+    }
+
+    fn kept(&self) -> Kept {
+        self.kept
+    }
+
+    fn elsewhere(&self) -> bool {
+        self.behind.as_ref().is_some_and(|behind| behind.left)
+    }
+
     fn reading_chat(&mut self, title: &str) {
         if let Some(pieces) = &mut self.pieces {
             pieces.reading(title);
         }
+        self.reading_behind(title);
     }
 
     fn begin(&mut self) -> Result<()> {
         // The screen may have locked since the reader found LINE.
         if screen_is_locked() {
             bail!("The screen of this Mac is locked; LINE cannot be read until it is unlocked");
+        }
+        if self.behind.is_some() {
+            return self.begin_behind();
         }
         // LINE only fills in its lists while its window is being drawn, and macOS stops the
         // drawing of a window that is covered completely. So LINE comes to the front for the
@@ -1479,15 +1697,24 @@ impl Screen for MacLine {
     fn went(&mut self, moved: Option<f64>) {
         if let Some(moved) = moved {
             self.reach.went(moved);
+            if moved.abs() >= 1.0 {
+                self.rouse = false;
+            }
         }
     }
 
     fn in_place(&mut self) -> bool {
+        // A list that stands still is not at its end before it was moved as by fingers too.
+        let tried = std::mem::replace(&mut self.rouse, true);
+        if self.behind.is_some() {
+            // A window that is gone altogether is told by the next look at the rows.
+            return self.bring_back().unwrap_or(false) && tried;
+        }
         let in_front = attribute(self.app.0, "AXFrontmost")
             // SAFETY: the value is a boolean of the system, alive as long as `value`.
             .is_some_and(|value| unsafe { CFBooleanGetValue(value.0) } != 0);
         if in_front {
-            return true;
+            return tried;
         }
         // Something else came in front (the user turned to it): LINE comes back.
         if let Ok(window) = self.main_window() {
@@ -1502,13 +1729,19 @@ impl Screen for MacLine {
         false
     }
 
-    fn picture(&mut self, part: Frame) -> Result<Option<crate::ui::Picture>> {
-        picture_of(part).map(Some)
+    fn picture(&mut self, part: Frame) -> Result<Option<Picture>> {
+        if self.behind.is_some() {
+            return Ok(None);
+        }
+        picture_in_window(self.pid, part).map(Some)
     }
 
     /// A picture of LINE's window alone, not of that part of the screen: a notification or
     /// another window over it is not in it.
     fn shown(&mut self, list: Frame) -> Result<Option<crate::keep::Shown>> {
+        if self.behind.is_some() {
+            return Ok(None);
+        }
         let Some((window, place)) = window_on_screen(self.pid) else {
             return Ok(None);
         };
@@ -1557,7 +1790,7 @@ impl Screen for MacLine {
 }
 
 /// The process of LINE's main program.
-fn line_pid() -> Option<i32> {
+pub(crate) fn line_pid() -> Option<i32> {
     let out = Command::new("/usr/bin/pgrep")
         .args(["-x", "LINE"])
         .output()
@@ -1674,15 +1907,49 @@ fn shot_of(part: Frame) -> Result<crate::pieces::Shot> {
     })
 }
 
-/// The largest ordinary window of a process that is on the screen: the number the window
-/// server knows it by, and where it is, in the units of the screen.
-fn window_on_screen(pid: i32) -> Option<(i64, Frame)> {
+/// A window that is on the screen, as the window server tells it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OnScreen {
+    pub(crate) number: i64,
+    pub(crate) process: i32,
+    /// 0: an ordinary window.
+    pub(crate) layer: i64,
+    pub(crate) frame: Frame,
+}
+
+impl OnScreen {
+    pub(crate) fn size(&self) -> f64 {
+        self.frame.width * self.frame.height
+    }
+
+    /// Whether all of a part of the screen lies in it.
+    fn holds(&self, part: Frame) -> bool {
+        part.x >= self.frame.x - 1.0
+            && part.y >= self.frame.y - 1.0
+            && part.x + part.width <= self.frame.x + self.frame.width + 1.0
+            && part.bottom() <= self.frame.bottom() + 1.0
+    }
+}
+
+/// All windows on the screen, the front one first.
+pub(crate) fn windows_on_screen() -> Vec<OnScreen> {
     /// `kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements`
     const ON_SCREEN: u32 = 1 | 16;
+    windows(ON_SCREEN)
+}
+
+/// All windows, also those on another desktop.
+fn all_windows() -> Vec<OnScreen> {
+    windows(0)
+}
+
+fn windows(which: u32) -> Vec<OnScreen> {
     // SAFETY: as in `window_number`; the bounds are a dictionary the system made for a
     // rectangle, read into a rectangle of four numbers.
     unsafe {
-        let list = Cf::new(CGWindowListCopyWindowInfo(ON_SCREEN, 0))?;
+        let Some(list) = Cf::new(CGWindowListCopyWindowInfo(which, 0)) else {
+            return Vec::new();
+        };
         let number = |dictionary: CfRef, key: CfRef| {
             let value = CFDictionaryGetValue(dictionary, key);
             let mut out: i64 = 0;
@@ -1691,28 +1958,66 @@ fn window_on_screen(pid: i32) -> Option<(i64, Frame)> {
         };
         (0..CFArrayGetCount(list.0))
             .map(|i| CFArrayGetValueAtIndex(list.0, i))
-            .filter(|w| {
-                number(*w, kCGWindowOwnerPID) == Some(i64::from(pid))
-                    && number(*w, kCGWindowLayer) == Some(0)
-            })
             .filter_map(|w| {
                 let bounds = CFDictionaryGetValue(w, kCGWindowBounds);
                 let mut rect = [Pair::default(); 2];
                 (!bounds.is_null()
                     && CGRectMakeWithDictionaryRepresentation(bounds, &raw mut rect) != 0)
                     .then_some(())?;
-                Some((
-                    number(w, kCGWindowNumber)?,
-                    Frame {
+                Some(OnScreen {
+                    number: number(w, kCGWindowNumber)?,
+                    process: i32::try_from(number(w, kCGWindowOwnerPID)?).ok()?,
+                    layer: number(w, kCGWindowLayer)?,
+                    frame: Frame {
                         x: rect[0].a,
                         y: rect[0].b,
                         width: rect[1].a,
                         height: rect[1].b,
                     },
-                ))
+                })
             })
-            .max_by(|a, b| (a.1.width * a.1.height).total_cmp(&(b.1.width * b.1.height)))
+            .collect()
     }
+}
+
+/// The largest ordinary window of a process that is on the screen: the number the window
+/// server knows it by, and where it is, in the units of the screen.
+fn window_on_screen(pid: i32) -> Option<(i64, Frame)> {
+    windows_on_screen()
+        .into_iter()
+        .filter(|window| window.process == pid && window.layer == 0)
+        .max_by(|a, b| a.size().total_cmp(&b.size()))
+        .map(|window| (window.number, window.frame))
+}
+
+/// A picture of a part of the screen as LINE's own window shows it: what lies over it, the
+/// cover too, is not in it.
+fn picture_in_window(pid: i32, part: Frame) -> Result<Picture> {
+    let window = windows_on_screen()
+        .into_iter()
+        .filter(|window| window.process == pid && window.holds(part))
+        .min_by(|a, b| a.size().total_cmp(&b.size()));
+    let Some(window) = window else {
+        // It goes beyond the window: as the screen shows it.
+        return picture_of(part);
+    };
+    let whole = crate::vlm::Picture::decode(&window_png(window.number)?)?;
+    let scale = f64::from(whole.width) / window.frame.width.max(1.0);
+    let place = |at: f64| (at * scale).round().max(0.0) as u32;
+    let (left, top) = (
+        place(part.x - window.frame.x),
+        place(part.y - window.frame.y),
+    );
+    let (pixels, width, height) = whole.cut((left, top, place(part.width), place(part.height)));
+    if width == 0 || height == 0 {
+        bail!("that part of LINE's window has no size");
+    }
+    Ok(Picture {
+        png: crate::vlm::encode(&pixels, width, height)?,
+        left: window.frame.x + f64::from(left) / scale,
+        top: window.frame.y + f64::from(top) / scale,
+        scale,
+    })
 }
 
 /// A picture of one window alone, as the window server holds it: the same whether other
@@ -1885,13 +2190,14 @@ impl MacGlass {
         })
         .context("could not create a scroll event")?;
         // SAFETY: `event` is live; posting copies it.
-        unsafe {
+        crate::macpanel::past_the_cover((at.a, at.b), |mark| unsafe {
+            CGEventSetIntegerValueField(event.0, crate::macpanel::FIELD_MARK, mark);
             CGEventSetLocation(event.0, at);
             CGEventSetIntegerValueField(event.0, FIELD_WINDOW_UNDER_POINTER, self.window);
             CGEventSetIntegerValueField(event.0, FIELD_WINDOW_THAT_CAN_HANDLE, self.window);
             CGEventPost(SESSION_TAP, event.0);
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -2218,6 +2524,17 @@ mod glass_tests {
     }
 
     #[test]
+    fn kept_rows_tell_the_way_only_where_they_agree() {
+        assert_eq!(told_by(&[]), Kept::Untold);
+        assert_eq!(told_by(&[None, None]), Kept::Gone);
+        assert_eq!(
+            told_by(&[Some(253.0), None, Some(253.0)]),
+            Kept::Went(253.0)
+        );
+        assert_eq!(told_by(&[Some(253.0), Some(200.0)]), Kept::Untold);
+    }
+
+    #[test]
     fn the_wheel_is_turned_further_where_the_list_goes_half_as_far() {
         let mut reach = Reach::default();
         assert_eq!(reach.turn(300.0), 300.0);
@@ -2235,6 +2552,16 @@ mod glass_tests {
         reach.turn(282.0);
         reach.went(423.0);
         assert_eq!(reach.turn(282.0), 188.0);
+        // Twice as far once, and then as told again: turned half as much for good, it would go a
+        // quarter of the way each time.
+        let mut reach = Reach::default();
+        reach.turn(282.0);
+        reach.went(564.0);
+        assert_eq!(reach.turn(282.0), 141.0);
+        reach.went(70.0);
+        assert_eq!(reach.turn(282.0), 141.0);
+        reach.went(71.0);
+        assert!(reach.turn(282.0) > 400.0);
         // Older versions go as far as they are told.
         let mut reach = Reach::default();
         reach.turn(300.0);

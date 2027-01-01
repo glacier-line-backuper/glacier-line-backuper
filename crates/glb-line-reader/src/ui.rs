@@ -90,6 +90,28 @@ pub struct Picture {
     pub scale: f64,
 }
 
+/// What the top of a list tells of older rows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Older {
+    /// It cannot be told: the whole list has to be read.
+    Unknown,
+    /// Older rows came in.
+    Came,
+    /// None came in, and this is where the first row stands.
+    None { top: f64 },
+}
+
+/// What rows that were kept from the look before tell of the way a list went since.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kept {
+    /// This screen keeps none, or they do not agree.
+    Untold,
+    /// The app knows none of them any more: it laid out its list anew (it put older messages in).
+    Gone,
+    /// They are so much further down.
+    Went(f64),
+}
+
 /// The LINE app on one device.
 pub trait Screen {
     /// Make LINE readable for a while: on a computer this brings its window to the front.
@@ -152,6 +174,77 @@ pub trait Screen {
     /// answer is `false`: what was just seen says nothing about the chat.
     fn in_place(&mut self) -> bool {
         true
+    }
+
+    /// Whether the app at times takes no notice of the wheel for a while, so that a list that
+    /// stands still is not yet at its end.
+    fn may_ignore_the_wheel(&self) -> bool {
+        false
+    }
+
+    /// Whether the rows of the list stand edge to edge, so that room between two of them is a
+    /// row that told nothing.
+    fn rows_touch(&self) -> bool {
+        false
+    }
+
+    /// Whether a row of the messages is told whole, with its real place, also where the edge of
+    /// the list cuts it.
+    fn whole_rows(&self) -> bool {
+        false
+    }
+
+    /// How much of the list's height it is moved by at a time at most, on the way through a chat.
+    fn step_part(&self) -> f64 {
+        0.5
+    }
+
+    /// How far the list may stand from where it was though it did not go: one that gives way to
+    /// a finger at its end comes to rest a few points beside it.
+    fn sways(&self) -> f64 {
+        1.0
+    }
+
+    /// Whether the screen itself saw that another chat was opened.
+    fn elsewhere(&self) -> bool {
+        false
+    }
+
+    /// Of a list that tells all its rows: whether older ones came in since the last look,
+    /// asked of its top only, so that it costs the same however long the chat is. From then
+    /// on [`Screen::rows_in_view`] tells what was gathered, until [`Screen::tell_anew`].
+    fn older(&mut self, _list: Frame) -> Result<Older> {
+        Ok(Older::Unknown)
+    }
+
+    /// Move a list that tells all its rows by this far at least, as [`Screen::scroll`] does
+    /// about: no row has to come into view on the way.
+    fn go(&mut self, list: Frame, distance: f64) -> Result<bool> {
+        self.scroll(list, distance)
+    }
+
+    /// Of a list that tells all its rows: where the last one ends, asked for alone. `None`
+    /// where that cannot be.
+    fn end_of_list(&mut self, _list: Frame) -> Option<f64> {
+        None
+    }
+
+    /// Where the first row of the list stands at this moment, asked for alone. `None` where
+    /// that cannot be.
+    fn first_row(&mut self, _list: Frame) -> Option<f64> {
+        None
+    }
+
+    /// Press the button that goes to the newest message at once and wait until the chat went
+    /// there, where the app shows one that has no name of its own. Whether it was pressed.
+    fn to_newest(&mut self, _window: &Node, _list: Frame) -> bool {
+        false
+    }
+
+    /// The next look reads every row from the app again. Whether the last ones told only what
+    /// was gathered.
+    fn tell_anew(&mut self) -> bool {
+        false
     }
 
     /// A picture of a part of the screen as the app draws it right now, for a device that
@@ -249,6 +342,12 @@ pub trait Screen {
         None
     }
 
+    /// How far the list went between the last two looks at its rows, asked of rows of the first
+    /// one: that holds also where all rows read the same.
+    fn kept(&self) -> Kept {
+        Kept::Untold
+    }
+
     /// Where the list stood when the screen was last looked at, if the screen itself can
     /// tell that against earlier looks, to the dot: a number for the stretch of the chat it
     /// is in, and how far its rows had gone down the screen in that stretch in all. Two
@@ -311,6 +410,17 @@ pub trait Screen {
     /// time. `Ok(false)` where both are on screen.
     fn back(&mut self) -> Result<bool> {
         Ok(false)
+    }
+
+    /// How often the list may be moved without waiting, where it only has to get to its end.
+    fn turns_at_once(&self) -> usize {
+        1
+    }
+
+    /// Wait after the list was moved until it has come to rest, `most` at the longest, for a
+    /// screen that can tell. `false`, at once, where it cannot: then somebody has to wait.
+    fn rests(&mut self, _most: std::time::Duration) -> bool {
+        false
     }
 
     /// How many minutes the clock of the device is ahead of world time, where the app runs on

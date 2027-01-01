@@ -119,6 +119,13 @@ impl Shots {
         });
     }
 
+    /// What stands at this place now is not what the pictures show there.
+    pub fn forget(&mut self, row: (f64, f64)) {
+        for shot in &mut self.all {
+            shot.rows.retain(|known| !same_row(*known, row));
+        }
+    }
+
     /// The places of a stretch (or of all) turned out to lie `by` further on, in `into`.
     pub fn laid(&mut self, stretch: Option<usize>, into: usize, by: f64) {
         for shot in self
@@ -738,6 +745,9 @@ mod tests {
         /// How far the list stands above its newest end.
         back: f64,
         tells_all: bool,
+        /// How many of the older messages LINE has not fetched yet: it fetches some when the
+        /// list stands at its beginning. The divider of the day always stands over the rest.
+        unfetched: usize,
         pictures: usize,
     }
 
@@ -757,14 +767,29 @@ mod tests {
                 rows,
                 back: 0.0,
                 tells_all,
+                unfetched: 0,
                 pictures: 0,
             }
         }
 
+        fn high(&self) -> f64 {
+            self.rows[0] + self.rows[1 + self.unfetched..].iter().sum::<f64>()
+        }
+
+        /// Which of all the rows the one with this number in the list is.
+        fn which(&self, n: usize) -> usize {
+            if n == 0 { 0 } else { n + self.unfetched }
+        }
+
         fn frames(&self) -> Vec<Frame> {
-            let mut y = LIST.bottom() + self.back - self.rows.iter().sum::<f64>();
+            let mut y = LIST.bottom() + self.back - self.high();
             let mut frames = Vec::new();
-            for height in &self.rows {
+            for height in self
+                .rows
+                .iter()
+                .take(1)
+                .chain(&self.rows[1 + self.unfetched..])
+            {
                 let frame = Frame {
                     y,
                     height: *height,
@@ -825,7 +850,7 @@ mod tests {
                 .enumerate()
                 .filter(|(_, frame)| told(frame))
                 .map(|(n, frame)| {
-                    let said = match n {
+                    let said = match self.which(n) {
                         0 => "2026年3月1日".to_string(),
                         n => format!("Alice, message {n}, 下午 1:{n:02}"),
                     };
@@ -844,7 +869,11 @@ mod tests {
         }
 
         fn scroll(&mut self, list: Frame, distance: f64) -> Result<bool> {
-            let most = self.rows.iter().sum::<f64>() - list.height;
+            let most = self.high() - list.height;
+            if distance > 0.0 && self.back >= most && self.unfetched > 0 {
+                self.unfetched = self.unfetched.saturating_sub(4);
+            }
+            let most = self.high() - list.height;
             self.back = (self.back + distance).clamp(0.0, most);
             Ok(true)
         }
@@ -857,8 +886,8 @@ mod tests {
             self.pictures += 1;
             let mut pixels = vec![255; 200 * 300 * 3];
             for (n, frame) in self.frames().iter().enumerate() {
-                for y in frame.y.max(0.0) as usize..frame.bottom().clamp(0.0, 300.0) as usize {
-                    pixels[y * 600..(y + 1) * 600].fill(n as u8);
+                for y in frame.y.max(0.0) as usize..(frame.bottom().min(300.0).max(0.0)) as usize {
+                    pixels[y * 600..(y + 1) * 600].fill(self.which(n) as u8);
                 }
             }
             let picture = Picture {
@@ -876,10 +905,15 @@ mod tests {
 
     /// Read the made-up chat with its screens kept: every message is whole in the pictures
     /// named with it, and the pictures follow each other as the chat does.
-    fn every_message_is_in_its_picture(tells_all: bool) {
-        let out = folder(if tells_all { "all" } else { "strip" });
+    fn every_message_is_in_its_picture(tells_all: bool, unfetched: usize) {
+        let out = folder(match (tells_all, unfetched) {
+            (false, _) => "strip",
+            (true, 0) => "all",
+            (true, _) => "fetched",
+        });
         let read = |keeper: Option<Keeper>| {
             let mut app = App::new(tells_all);
+            app.unfetched = unfetched;
             let options = crate::line::Options::default();
             let mut reader =
                 crate::line::Reader::new(&mut app, "line-test", options, Default::default());
@@ -901,9 +935,10 @@ mod tests {
         let mut oldest_shown = 0;
         for at in 0..pictures {
             let png = std::fs::read(kept.join(final_name(at))).unwrap();
-            let first = Picture::decode(&png).unwrap().pixels[0];
-            assert!(first >= oldest_shown, "picture {at} is out of order");
-            oldest_shown = first;
+            // By its lowest row: the day stands at the top of more than one.
+            let last = *Picture::decode(&png).unwrap().pixels.last().unwrap();
+            assert!(last >= oldest_shown, "picture {at} is out of order");
+            oldest_shown = last;
         }
         for (n, line) in transcript.lines.iter().enumerate() {
             assert_eq!(line.text, format!("message {}", n + 1));
@@ -943,11 +978,16 @@ mod tests {
 
     #[test]
     fn a_chat_read_screen_by_screen_names_the_picture_of_every_message() {
-        every_message_is_in_its_picture(false);
+        every_message_is_in_its_picture(false, 0);
     }
 
     #[test]
     fn a_chat_that_tells_all_its_rows_is_gone_through_and_names_the_picture_of_every_message() {
-        every_message_is_in_its_picture(true);
+        every_message_is_in_its_picture(true, 0);
+    }
+
+    #[test]
+    fn pictures_stay_with_their_messages_where_line_fetches_older_ones_on_the_way() {
+        every_message_is_in_its_picture(true, 8);
     }
 }

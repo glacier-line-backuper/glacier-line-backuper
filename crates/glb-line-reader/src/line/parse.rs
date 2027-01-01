@@ -104,7 +104,7 @@ static RE_THREAD_TAIL: LazyLock<Regex> = LazyLock::new(|| {
 
 static RE_CLOCK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?:(?P<pre>上午|下午|午前|午後|AM|PM|am|pm) ?)?(?P<h>\d{1,2}):(?P<min>\d{2})(?: ?(?P<post>AM|PM|am|pm))?$",
+        r"^(?:(?P<pre>上午|下午|午前|午後|凌晨|清晨|早上|中午|晚上|午夜|AM|PM|am|pm) ?)?(?P<h>\d{1,2}):(?P<min>\d{2})(?: ?(?P<post>AM|PM|am|pm))?$",
     )
     .unwrap()
 });
@@ -257,7 +257,13 @@ fn parse_time(c: &regex::Captures) -> Option<NaiveTime> {
     let minute: u32 = c["min"].parse().ok()?;
     let half = c.name("pre").or_else(|| c.name("post")).map(|m| m.as_str());
     match half {
-        Some("上午" | "午前" | "AM" | "am") => hour %= 12,
+        // (An iPad tells the time of day in the words of its system, of which Chinese has more.)
+        Some("上午" | "午前" | "AM" | "am" | "凌晨" | "清晨" | "早上" | "午夜") => {
+            hour %= 12
+        }
+        // 11:30, 12:30 and 1:30 are all told as noon.
+        Some("中午") if hour < 11 => hour += 12,
+        Some("晚上") => hour = hour % 12 + 12,
         Some("下午" | "午後" | "PM" | "pm") => hour = hour % 12 + 12,
         _ => {}
     }
@@ -456,6 +462,27 @@ mod tests {
             text: text.to_string(),
             time: time(h, m),
         }
+    }
+
+    #[test]
+    fn the_times_of_day_of_an_ipad_are_known() {
+        let at = |text: &str| parse_clock(text).map(|t| t.format("%H:%M").to_string());
+        for (told, is) in [
+            ("凌晨12:05", "00:05"),
+            ("凌晨4:59", "04:59"),
+            ("清晨5:00", "05:00"),
+            ("上午8:22", "08:22"),
+            ("中午11:30", "11:30"),
+            ("中午12:30", "12:30"),
+            ("中午1:10", "13:10"),
+            ("下午1:03", "13:03"),
+            ("晚上7:00", "19:00"),
+            ("晚上11:59", "23:59"),
+            ("午夜12:00", "00:00"),
+        ] {
+            assert_eq!(at(told).as_deref(), Some(is), "{told}");
+        }
+        assert_eq!(at("已讀8:22"), None);
     }
 
     #[test]

@@ -3192,6 +3192,12 @@ pub trait Glass {
     /// The lengths the chat in such a picture is laid out by.
     fn measures(&mut self, picture: &Picture) -> Measures;
 
+    /// Why a chat shown like that is not read from pictures, if it is not: where the screen
+    /// is set up in a way in which what is read was seen to be wrong and nothing told it.
+    fn unfit(&mut self, _picture: &Picture) -> Option<String> {
+        None
+    }
+
     /// Click at a place of the picture.
     fn tap(&mut self, x: f64, y: f64) -> Result<()>;
 
@@ -3226,7 +3232,42 @@ pub trait Glass {
     fn describe(&self) -> String;
 }
 
+/// How large letters may be set on the device for its pictures to be read. Larger, the time
+/// beside a message is wider than the place it is looked for in, its first digit is left out
+/// (`12:08 PM` becomes `2:08 PM`), and nothing tells it: seen at 1.3 and at 2.0. At 1.15,
+/// the largest below those on Android's own scale, every time was right.
+const LETTERS_UP_TO: f64 = 1.15;
+
+/// Why the pictures of a phone set up like that are not read, if they are not: where it was
+/// seen that what is read is wrong and nothing tells it, or that nothing can be read. Its
+/// screen is `width` dots wide, `density` dots to the inch; `letters` is how large letters
+/// are set to be, where the device tells.
+fn unfit(width: u32, density: f64, letters: Option<f64>) -> Option<String> {
+    // Android's large screens begin at 600 points of 1/160 inch. Seen at 800, and not at 508.
+    if f64::from(width) * 160.0 / density >= 600.0 {
+        return Some(
+            "On a screen this wide (a tablet, or a phone turned on its side) LINE shows the \
+             list of chats beside the chat, which is not understood from pictures"
+                .to_string(),
+        );
+    }
+    letters
+        .filter(|letters| *letters > LETTERS_UP_TO + 0.01)
+        .map(|letters| {
+            format!(
+                "Letters are set to {letters} times their size on this device, and from \
+                 pictures times are then read wrong. Set the font size in Android's display \
+                 settings to its default (up to {LETTERS_UP_TO} is read)"
+            )
+        })
+}
+
 impl Glass for AndroidLine {
+    fn unfit(&mut self, picture: &Picture) -> Option<String> {
+        let density = self.density().unwrap_or(420.0);
+        unfit(picture.width, density, self.font_scale())
+    }
+
     /// The chat to read is open already, and stays open.
     fn begin(&mut self) -> Result<()> {
         AndroidLine::wake(self)
@@ -3500,6 +3541,11 @@ impl<G: Glass> Sight<G> {
         let mut sure = false;
         for look in 0..LEARNT_FROM.0 {
             let picture = self.still()?;
+            if look == 0
+                && let Some(why) = self.phone.unfit(&picture)
+            {
+                anyhow::bail!("{why}. Without `--method picture` the chat can be read as it is");
+            }
             let metrics = self.measures(&picture);
             let flat = Layout::by(&picture, &metrics, None);
             wall = flat.wall;
@@ -5529,6 +5575,27 @@ fn title_of(read: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Seen on an emulator: which of these is read right, and which wrong without a word.
+    #[test]
+    fn a_phone_set_up_in_a_way_that_is_read_wrong_is_refused_with_the_reason() {
+        for (width, density) in [(1080, 420.0), (1080, 540.0), (720, 280.0)] {
+            for letters in [0.85, 1.0, 1.15] {
+                assert_eq!(unfit(width, density, Some(letters)), None);
+            }
+        }
+        // What the device does not tell is no reason.
+        assert_eq!(unfit(1080, 420.0, None), None);
+        for letters in [1.3, 2.0] {
+            let why = unfit(1080, 420.0, Some(letters)).unwrap();
+            assert!(why.contains(&letters.to_string()) && why.contains("font size"));
+        }
+        // A tablet, whatever the letters: the list of chats is beside the chat.
+        for letters in [None, Some(1.0), Some(1.3)] {
+            let why = unfit(1600, 320.0, letters).unwrap();
+            assert!(why.contains("list of chats"));
+        }
+    }
 
     const WALL: Colour = [142, 170, 218];
     const WHITE: Colour = [254, 254, 254];

@@ -9,7 +9,8 @@ use crate::ui::{Frame, Node, Role, Screen};
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use std::process::Command;
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, LazyLock};
 
 /// The helper, as the device runs it: see `android-helper/`.
 const HELPER: &[u8] = include_bytes!("../android-helper/helper.dex");
@@ -145,9 +146,92 @@ pub struct AndroidLine {
     bare: std::cell::Cell<Option<bool>>,
     /// How much memory Android lets LINE use, in KB, once it was asked for.
     heap_limit: Option<u64>,
+    /// LINE is read on a screen of its own that nobody sees, and the phone's screen stays its
+    /// user's: the number of that screen, 0 until it is open.
+    second: Option<Arc<AtomicI32>>,
 }
 
 impl AndroidLine {
+    /// Read LINE on a second screen that nobody sees. The number of that screen is written to
+    /// `number` when the reading begins, for whoever else looks after the same device.
+    pub fn on_second_screen(mut self, number: Arc<AtomicI32>) -> Self {
+        self.second = Some(number);
+        self
+    }
+
+    /// The number of the second screen, once it is open.
+    fn second_screen(&self) -> Option<i32> {
+        self.second
+            .as_ref()
+            .map(|number| number.load(Ordering::SeqCst))
+            .filter(|number| *number != 0)
+    }
+
+    /// Open the second screen and move LINE there, with the chat that is open in it.
+    fn open_second_screen(&mut self, number: &AtomicI32) -> Result<()> {
+        let version = self.shell("getprop ro.build.version.sdk")?;
+        if version.trim().parse::<u32>().unwrap_or(0) < 30 {
+            bail!("--in-background needs Android 11 or later");
+        }
+        let (width, height) = last_size(&self.shell("wm size")?)
+            .context("the device did not tell the size of its screen")?;
+        let density = self
+            .density()
+            .context("the device did not tell the density of its screen")?;
+        let opened = self
+            .helped(&format!(
+                "second {width} {height} {density:.0} {LINE_PACKAGE}"
+            ))
+            .and_then(|told| String::from_utf8_lossy(&told).trim().parse::<i32>().ok())
+            .filter(|number| *number > 0)
+            .context(
+                "This phone did not open a second screen for LINE. Try again without \
+                 --in-background",
+            )?;
+        number.store(opened, Ordering::SeqCst);
+        match task_of_line(&self.shell("am stack list")?) {
+            Some(task) => self.shell(&format!("am display move-stack {task} {opened}"))?,
+            None => self.shell(&format!(
+                "am start --display {opened} -n \
+                 $(cmd package resolve-activity --brief -a android.intent.action.MAIN \
+                 -c android.intent.category.LAUNCHER {LINE_PACKAGE} | tail -n 1)"
+            ))?,
+        };
+        for _ in 0..12 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if self.shows_line_in_front() {
+                // It draws itself anew for the other screen.
+                std::thread::sleep(std::time::Duration::from_millis(1000));
+                self.latest = None;
+                return Ok(());
+            }
+        }
+        bail!("LINE did not move to the second screen. Try again without --in-background")
+    }
+
+    /// What Android says of the screen in front on the screen that is read.
+    fn front(&self) -> Result<String> {
+        // A screen LINE has left goes on naming it, so where LINE is comes first.
+        if let Some(number) = self.second_screen()
+            && display_of_line(&self.shell("am stack list")?) != Some(number)
+        {
+            return Ok(String::new());
+        }
+        self.shell(&match self.second_screen() {
+            Some(number) => format!(
+                "dumpsys activity activities | sed -n '/^Display #{number} /,/^Display #/p' \
+                 | grep -m1 ResumedActivity"
+            ),
+            None => "dumpsys activity activities | grep -m1 ResumedActivity".to_string(),
+        })
+    }
+
+    /// `input`, for the screen that is read.
+    fn input(&self) -> String {
+        self.second_screen()
+            .map_or_else(|| "input".to_string(), |n| format!("input -d {n}"))
+    }
+
     /// What lay over the list whose rows [`Screen::rows_in_view`] last handed out.
     pub fn covers(&self) -> &[Frame] {
         &self.covers
@@ -155,7 +239,7 @@ impl AndroidLine {
 
     /// Find the device. `serial` is needed when more than one is connected.
     pub fn connect(serial: Option<String>) -> Result<Self> {
-        let adb = std::env::var("GLB_ADB").unwrap_or_else(|_| "adb".to_string());
+        let adb = std::env::var("GLB_ADB").unwrap_or_else(|_| find_adb());
         let line = Self {
             adb,
             serial,
@@ -165,6 +249,7 @@ impl AndroidLine {
             named: std::collections::HashSet::new(),
             bare: std::cell::Cell::new(None),
             heap_limit: None,
+            second: None,
             helper: std::cell::RefCell::new(None),
             scrolled: std::cell::Cell::new(None),
             dragged: std::cell::Cell::new(false),
@@ -183,10 +268,13 @@ impl AndroidLine {
         if let Some(serial) = &self.serial {
             command.args(["-s", serial]);
         }
-        let out = command
-            .args(arguments)
-            .output()
-            .with_context(|| format!("could not run {}", self.adb))?;
+        let out = command.args(arguments).output().with_context(|| {
+            format!(
+                "could not run {}, which comes with Android's platform-tools. Put this program in \
+                     the platform-tools folder",
+                self.adb
+            )
+        })?;
         if !out.status.success() {
             bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
         }
@@ -215,6 +303,10 @@ impl AndroidLine {
 
     /// The picture of the screen, as a PNG.
     pub fn screenshot(&self) -> Result<Vec<u8>> {
+        if self.second_screen().is_some() {
+            let picture = self.picture()?;
+            return crate::vlm::encode(&picture.pixels, picture.width, picture.height);
+        }
         self.bytes("screencap -p")
     }
 
@@ -224,6 +316,13 @@ impl AndroidLine {
     /// both ways and the sooner way is kept. Where the bare dots come in a way that is not
     /// understood, the PNG is taken.
     pub fn picture(&self) -> Result<crate::vlm::Picture> {
+        // Android's own pictures are of the phone's screen.
+        if self.second_screen().is_some() {
+            return self
+                .helped("picture")
+                .and_then(|raw| bare_picture(&raw))
+                .context("there is no picture of the second screen");
+        }
         let bare = || {
             self.bytes("screencap")
                 .ok()
@@ -262,6 +361,12 @@ impl AndroidLine {
             .next_back()
     }
 
+    /// How large letters are set to be on the device: 1.0 is what it comes with.
+    pub fn font_scale(&self) -> Option<f64> {
+        let told = self.shell("settings get system font_scale").ok()?;
+        told.trim().parse().ok()
+    }
+
     /// How high the bar at the top of the screen is, in pixels.
     pub fn status_bar(&self) -> Option<usize> {
         let told = self
@@ -272,17 +377,15 @@ impl AndroidLine {
 
     /// Whether the screen in front is a chat of LINE, by the name Android knows it under.
     pub fn shows_chat(&self) -> bool {
-        self.shell("dumpsys activity activities | grep -m1 ResumedActivity")
-            .is_ok_and(|front| {
-                // The menu of a chat has "chathistory" in its name too, and is no chat.
-                front.contains(LINE_PACKAGE) && front.to_lowercase().contains("chathistoryactivity")
-            })
+        self.front().is_ok_and(|front| {
+            // The menu of a chat has "chathistory" in its name too, and is no chat.
+            front.contains(LINE_PACKAGE) && front.to_lowercase().contains("chathistoryactivity")
+        })
     }
 
     /// Whether the screen in front is one of LINE's.
     pub fn shows_line_in_front(&self) -> bool {
-        self.shell("dumpsys activity activities | grep -m1 ResumedActivity")
-            .is_ok_and(|front| front.contains(LINE_PACKAGE))
+        self.front().is_ok_and(|front| front.contains(LINE_PACKAGE))
     }
 
     /// Light the screen, whatever it shows.
@@ -293,13 +396,15 @@ impl AndroidLine {
     /// The key that goes back.
     pub fn press_back(&mut self) -> Result<()> {
         self.latest = None;
-        self.shell("input keyevent KEYCODE_BACK").map(drop)
+        self.shell(&format!("{} keyevent KEYCODE_BACK", self.input()))
+            .map(drop)
     }
 
     /// Touch the screen at one place.
     pub fn tap(&mut self, x: f64, y: f64) -> Result<()> {
         self.latest = None;
-        self.shell(&format!("input tap {x:.0} {y:.0}")).map(drop)
+        self.shell(&format!("{} tap {x:.0} {y:.0}", self.input()))
+            .map(drop)
     }
 
     /// How a command is to be worded so that it may read an app's private folder, if the
@@ -493,7 +598,7 @@ impl AndroidLine {
     /// The layout of the screen as Android describes it.
     pub fn dump(&self) -> Result<String> {
         // Once nothing has moved for a moment, or after a second and a half at most.
-        if let Some(xml) = self.helped("dump 120 1500") {
+        if let Some(xml) = self.helped("dump 60 1500") {
             let xml = String::from_utf8_lossy(&xml).to_string();
             // Android counts a list as scrolled further the further down it shows: the rows
             // then moved up the screen.
@@ -506,6 +611,10 @@ impl AndroidLine {
             return Ok(xml);
         }
         self.scrolled.set(None);
+        if self.second.is_some() {
+            // It went with the helper, and what is on the phone's own screen is not ours.
+            bail!("the second screen was closed");
+        }
         // The dump fails while something on screen keeps moving; a second try usually works.
         let mut last = String::new();
         for _ in 0..4 {
@@ -572,6 +681,31 @@ pub fn covers_of(root: &Node, list: &Node) -> Vec<Frame> {
         .map(|n| n.frame)
         .filter(|f| f.width > 0.0 && f.height > 0.0 && overlap(f, &l))
         .collect()
+}
+
+/// Where a finger is put down and where it is lifted to move a list by this far. LINE lays an
+/// announcement, and in some chats an advertisement, over the top of the list: a finger put
+/// down on those moves nothing, so it is put down under them.
+fn finger(list: Frame, covers: &[Frame], distance: f64) -> (f64, f64) {
+    let room = list.height * 0.8;
+    let distance = distance.clamp(-room, room);
+    let from = list.y + list.height / 2.0 - distance / 2.0;
+    let middle = list.x + list.width / 2.0;
+    let highest = covers
+        .iter()
+        .filter(|c| c.x <= middle && middle <= c.x + c.width)
+        .map(|c| c.bottom() + list.height * 0.01)
+        // (What reaches further down than this is no banner.)
+        .filter(|bottom| *bottom < list.y + list.height * 0.45)
+        .fold(list.y + list.height * 0.27, f64::max);
+    if distance > 0.0 && from < highest {
+        (
+            highest,
+            (highest + distance).min(list.y + list.height * 0.97),
+        )
+    } else {
+        (from, from + distance)
+    }
 }
 
 /// Whether two places share any of the screen.
@@ -687,6 +821,71 @@ fn calendar_days(root: &Node, today: chrono::NaiveDate) -> Vec<(chrono::NaiveDat
 /// "Search" in a chat, in the languages of LINE's interface. The button beside it may be the
 /// one for calls: only what is called this is pressed.
 const SEARCH_LABELS: [&str; 6] = ["搜尋", "搜索", "Search", "検索", "ค้นหา", "검색"];
+/// Where `adb` is. A window opened from the Finder or the Explorer does not know the folders a
+/// terminal does, so it is looked for beside this program first, then where it is usually put.
+fn find_adb() -> String {
+    let name = format!("adb{}", std::env::consts::EXE_SUFFIX);
+    let mut folders = Vec::new();
+    if let Ok(program) = std::env::current_exe() {
+        // Beside the program, and beside the app it is part of (`….app/Contents/MacOS`).
+        for folder in [program.ancestors().nth(1), program.ancestors().nth(4)] {
+            folders.extend(folder.map(std::path::Path::to_path_buf));
+        }
+    }
+    for folder in folders.clone() {
+        folders.push(folder.join("platform-tools"));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        folders.extend(std::env::split_paths(&path));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        folders.push(std::path::Path::new(&home).join("Library/Android/sdk/platform-tools"));
+    }
+    if let Some(data) = std::env::var_os("LOCALAPPDATA") {
+        folders.push(std::path::Path::new(&data).join("Android/Sdk/platform-tools"));
+    }
+    folders.extend(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
+    folders
+        .into_iter()
+        .map(|folder| folder.join(&name))
+        .find(|adb| adb.is_file())
+        .map_or(name, |adb| adb.to_string_lossy().into_owned())
+}
+
+/// The size of the screen as `wm size` tells it: `Physical size: 1008x2244`, and under it an
+/// `Override size` where one is set.
+fn last_size(told: &str) -> Option<(u32, u32)> {
+    let (width, height) = told
+        .lines()
+        .filter_map(|line| line.rsplit(':').next()?.trim().split_once('x'))
+        .next_back()?;
+    Some((width.parse().ok()?, height.parse().ok()?))
+}
+
+/// The task LINE runs in, by what `am stack list` tells.
+fn task_of_line(told: &str) -> Option<u32> {
+    told.lines()
+        .filter_map(|line| line.trim().strip_prefix("taskId="))
+        .filter_map(|line| line.split_once(": "))
+        .find(|(_, what)| what.starts_with(LINE_PACKAGE))
+        .and_then(|(number, _)| number.parse().ok())
+}
+
+/// The screen LINE's task is on, by what `am stack list` tells.
+fn display_of_line(told: &str) -> Option<i32> {
+    let mut display = None;
+    for line in told.lines() {
+        if line.starts_with("RootTask ") || line.starts_with("Stack ") {
+            display = line
+                .split_whitespace()
+                .find_map(|word| word.strip_prefix("displayId="))
+                .and_then(|number| number.parse().ok());
+        } else if task_of_line(line).is_some() {
+            return display;
+        }
+    }
+    None
+}
 
 const LINE_PACKAGE: &str = "jp.naver.line.android";
 
@@ -794,6 +993,9 @@ impl crate::line::Beside for AndroidLine {
 impl Screen for AndroidLine {
     /// Wake the device and bring LINE to the front, as tapping its icon would.
     fn begin(&mut self) -> Result<()> {
+        if let Some(number) = self.second.clone() {
+            return self.open_second_screen(&number);
+        }
         self.wake()?;
         let front = self
             .shell("dumpsys activity activities | grep -m1 ResumedActivity")
@@ -819,6 +1021,13 @@ impl Screen for AndroidLine {
             std::thread::sleep(std::time::Duration::from_millis(800));
         }
         Ok(())
+    }
+
+    /// The second screen goes with the helper, and Android moves LINE back by itself.
+    fn end(&mut self) {
+        if self.second.is_some() {
+            self.helper.replace(Some(Err(())));
+        }
     }
 
     fn utc_offset_minutes(&self) -> Option<i32> {
@@ -855,6 +1064,16 @@ impl Screen for AndroidLine {
 
     fn scrolled(&self) -> Option<f64> {
         self.scrolled.get()
+    }
+
+    fn step_part(&self) -> f64 {
+        // As the app on the device does. Without the helper nothing tells how far the list went,
+        // and more rows in common are needed.
+        if matches!(*self.helper.borrow(), Some(Ok(_))) {
+            0.65
+        } else {
+            0.5
+        }
     }
 
     fn shown(&mut self, list: Frame) -> Result<Option<crate::keep::Shown>> {
@@ -929,19 +1148,20 @@ impl Screen for AndroidLine {
 
     fn scroll(&mut self, list: Frame, distance: f64) -> Result<bool> {
         let x = list.x + list.width / 2.0;
-        let room = list.height * 0.8;
-        let distance = distance.clamp(-room, room);
-        let from = list.y + list.height / 2.0 - distance / 2.0;
-        let to = from + distance;
+        let (from, to) = finger(list, &self.covers, distance);
+        let distance = to - from;
         self.latest = None;
         // A finger that rests before it lifts: lifted in motion, it would fling the list on by
         // an unknown amount.
         if self
-            .helped(&format!("drag {x:.0} {from:.0} {x:.0} {to:.0} 220 160"))
+            .helped(&format!("drag {x:.0} {from:.0} {x:.0} {to:.0} 120 80"))
             .is_some()
         {
             self.dragged.set(true);
             return Ok(true);
+        }
+        if self.second.is_some() {
+            bail!("the second screen was closed");
         }
         self.dragged.set(false);
         let at = |part: f64| format!("{x:.0} {:.0}", from + distance * part);
@@ -1112,6 +1332,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_finger_is_put_down_under_the_banners() {
+        let list = Frame {
+            x: 0.0,
+            y: 271.0,
+            width: 1008.0,
+            height: 1798.0,
+        };
+        let banner = |y: f64, height: f64| Frame { y, height, ..list };
+        // An advertisement and an announcement under it.
+        let covers = [banner(271.0, 225.0), banner(496.0, 133.0)];
+        let (from, to) = finger(list, &covers, 1169.0);
+        assert!(from > 629.0 && to < list.bottom());
+        assert_eq!((to - from).round(), 1169.0);
+        // Higher banners: under them too, and as far as there is room.
+        let (from, to) = finger(list, &[banner(271.0, 600.0)], 1169.0);
+        assert!(from > 871.0 && to < list.bottom() && to - from > 1000.0);
+        // A short way, and one back, go over the middle.
+        assert_eq!(finger(list, &covers, 400.0), (970.0, 1370.0));
+        assert_eq!(finger(list, &covers, -400.0), (1370.0, 970.0));
+    }
+
+    #[test]
     fn the_heap_in_use_is_that_of_the_fullest_process() {
         let told = "** MEMINFO in pid 10762 [x:web] **\n  Dalvik Heap     3000     2900      0       10     5000    12000     6500     5500\n\
                     ** MEMINFO in pid 9751 [x] **\n  Native Heap    90000    89000      0       10   95000   130000   110000    20000\n\
@@ -1120,6 +1362,39 @@ mod tests {
         assert_eq!(heap_in_use("No process found for: x"), None);
         assert_eq!(kilobytes("512m\n"), Some(524288));
         assert_eq!(kilobytes(""), None);
+    }
+
+    #[test]
+    fn the_screen_line_is_on_is_the_one_its_task_is_under() {
+        let told = "RootTask id=1 bounds=[0,0][1008,2244] displayId=0 userId=0\n \
+                    configuration={1.15}\n  taskId=9: com.example/com.example.Main visible=true\n\n\
+                    RootTask id=7 bounds=[0,0][1008,2244] displayId=50 userId=0\n  \
+                    taskId=7: jp.naver.line.android/jp.naver.line.android.a visible=true\n";
+        assert_eq!(display_of_line(told), Some(50));
+        assert_eq!(
+            display_of_line(&told.replace("displayId=50", "displayId=0")),
+            Some(0)
+        );
+        assert_eq!(
+            display_of_line("RootTask id=1 displayId=0 userId=0\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn the_second_screen_is_as_large_as_the_first_and_lines_task_moves_there() {
+        assert_eq!(last_size("Physical size: 1008x2244\n"), Some((1008, 2244)));
+        assert_eq!(
+            last_size("Physical size: 1344x2992\nOverride size: 1008x2244\n"),
+            Some((1008, 2244))
+        );
+        assert_eq!(last_size("nothing"), None);
+        let told = "RootTask id=3173 bounds=[0,0][1008,2244] displayId=0 userId=0\n  \
+                    taskId=3173: some.app/some.app.Main bounds=[0,0][1008,2244]\n\
+                    RootTask id=3181 bounds=[0,0][1008,2244] displayId=0 userId=0\n  \
+                    taskId=3181: jp.naver.line.android/jp.naver.line.android.activity.Splash\n";
+        assert_eq!(task_of_line(told), Some(3181));
+        assert_eq!(task_of_line(""), None);
     }
 
     #[test]

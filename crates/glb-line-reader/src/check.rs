@@ -118,6 +118,12 @@ impl Check {
         let Some(picture) = screen.picture(list)? else {
             return Ok(());
         };
+        // The list may have moved since it was read: then other rows stand there by now.
+        if let (Some(first), Some(now)) = (rows.first(), screen.first_row(list))
+            && (first.frame.y - now).abs() > 1.0
+        {
+            return Ok(());
+        }
         // Where the words are, in the units the rows are told in.
         let words: Vec<TextLine> = self
             .recognizer
@@ -139,9 +145,11 @@ impl Check {
             let Item::Message { text, time, .. } = parse::parse_row(told, &[]) else {
                 continue;
             };
+            // (LINE for Windows tells a photo by its name in brackets.)
             let word = text
                 .split_once(", ")
-                .map_or(text.as_str(), |(word, _)| word);
+                .map_or(text.as_str(), |(word, _)| word)
+                .trim_matches(['[', ']']);
             if text == parse::MEDIA_PLACEHOLDER || NOT_TEXT.contains(&word) {
                 continue;
             }
@@ -197,5 +205,102 @@ impl Check {
                 line.seen = Some((found * 100 / told).min(100) as u8);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::Picture;
+
+    const LIST: Frame = Frame {
+        x: 0.0,
+        y: 0.0,
+        width: 400.0,
+        height: 600.0,
+    };
+
+    /// Shows one text at the height of the first row.
+    struct Shows(&'static str);
+
+    impl Recognizer for Shows {
+        fn lines(&mut self, _png: &[u8]) -> Result<Vec<TextLine>> {
+            Ok(vec![TextLine {
+                text: self.0.to_string(),
+                frame: Frame {
+                    y: 110.0,
+                    height: 20.0,
+                    ..LIST
+                },
+            }])
+        }
+        fn describe(&self) -> String {
+            String::new()
+        }
+    }
+
+    /// A list whose first row stands here by now.
+    struct List(f64);
+
+    impl Screen for List {
+        fn read(&mut self) -> Result<Node> {
+            anyhow::bail!("not asked for")
+        }
+        fn rows_in_view(&mut self, _list: Frame) -> Result<Vec<Node>> {
+            Ok(Vec::new())
+        }
+        fn press(&mut self, _handle: usize) -> Result<()> {
+            Ok(())
+        }
+        fn scroll(&mut self, _list: Frame, _distance: f64) -> Result<bool> {
+            Ok(false)
+        }
+        fn first_row(&mut self, _list: Frame) -> Option<f64> {
+            Some(self.0)
+        }
+        fn picture(&mut self, _part: Frame) -> Result<Option<Picture>> {
+            Ok(Some(Picture {
+                png: Vec::new(),
+                left: 0.0,
+                top: 0.0,
+                scale: 1.0,
+            }))
+        }
+        fn describe(&self) -> String {
+            String::new()
+        }
+    }
+
+    fn row(text: &str) -> Node {
+        Node {
+            role: Role::Text,
+            native_role: String::new(),
+            label: text.to_string(),
+            value: String::new(),
+            frame: Frame {
+                y: 100.0,
+                height: 40.0,
+                ..LIST
+            },
+            handle: 0,
+            children: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_list_that_moved_and_a_photo_are_not_laid_against_the_picture() {
+        let text = "Alice, hello there, 上午 9:10";
+        let mut check = Check::new(Box::new(Shows("something else")));
+        // The list went on by half a row since: that picture says nothing about the row.
+        check.look(&mut List(120.0), &[row(text)], LIST).unwrap();
+        assert!(check.rows.is_empty() && check.looked.is_empty());
+        check.look(&mut List(100.0), &[row(text)], LIST).unwrap();
+        assert_eq!(check.rows.len(), 1);
+        // LINE for Windows tells a photo by a name that stands nowhere on the screen.
+        let mut check = Check::new(Box::new(Shows("something else")));
+        check
+            .look(&mut List(100.0), &[row("Alice, [照片], 上午 9:10")], LIST)
+            .unwrap();
+        assert!(check.rows.is_empty());
     }
 }

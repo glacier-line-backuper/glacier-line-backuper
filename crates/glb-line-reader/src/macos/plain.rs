@@ -30,35 +30,19 @@ fn trace(what: &str) {
 
 /// The program whose window is the topmost at a place of the screen.
 pub(super) fn owner_at(at: Pair) -> Option<i32> {
-    /// `kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements`
-    const ON_SCREEN: u32 = 1 | 16;
     /// Under the menu bar and what the system lays over everything.
     const ORDINARY: i64 = 20;
-    // SAFETY: as in `window_on_screen`; the windows come in order, the front one first.
-    unsafe {
-        let list = Cf::new(CGWindowListCopyWindowInfo(ON_SCREEN, 0))?;
-        (0..CFArrayGetCount(list.0))
-            .map(|i| CFArrayGetValueAtIndex(list.0, i))
-            .find_map(|window| {
-                let number = |key: CfRef| {
-                    let value = CFDictionaryGetValue(window, key);
-                    let mut out: i64 = 0;
-                    (!value.is_null()
-                        && CFNumberGetValue(value, NUMBER_I64, (&raw mut out).cast()) != 0)
-                        .then_some(out)
-                };
-                let bounds = CFDictionaryGetValue(window, kCGWindowBounds);
-                let mut rect = [Pair::default(); 2];
-                let there = !bounds.is_null()
-                    && CGRectMakeWithDictionaryRepresentation(bounds, &raw mut rect) != 0
-                    && (rect[0].a..rect[0].a + rect[1].a).contains(&at.a)
-                    && (rect[0].b..rect[0].b + rect[1].b).contains(&at.b);
-                (there && number(kCGWindowLayer)? < ORDINARY)
-                    .then(|| number(kCGWindowOwnerPID))
-                    .flatten()
-            })
-            .and_then(|pid| i32::try_from(pid).ok())
-    }
+    // The cover lets through what is sent past it: what counts is what lies under it.
+    let cover = crate::macpanel::number();
+    windows_on_screen()
+        .into_iter()
+        .filter(|window| Some(window.number) != cover && window.layer < ORDINARY)
+        .find(|window| {
+            let place = window.frame;
+            (place.x..place.x + place.width).contains(&at.a)
+                && (place.y..place.bottom()).contains(&at.b)
+        })
+        .map(|window| window.process)
 }
 
 /// A part of a picture that an element stands on, by where both are on the screen, and by
@@ -193,8 +177,9 @@ impl MacLine {
         let nth = swatch.at(dark);
         let (handle, frame) = (buttons[nth].handle, buttons[nth].frame);
         // Which colour is chosen is told by nothing but the picture: LINE frames it green.
+        let line = self.pid;
         let seen = || -> Result<(bool, Colour)> {
-            let taken = picture_of(told.frame)?;
+            let taken = picture_in_window(line, told.frame)?;
             let at = part_of(frame, &taken);
             let picture = crate::vlm::Picture::decode(&taken.png)?;
             Ok((plain::framed(&picture, at), plain::colour_in(&picture, at)))
@@ -249,19 +234,22 @@ impl MacLine {
             );
         }
         // SAFETY: owned events, or null; posting copies a live event.
-        unsafe {
+        crate::macpanel::past_the_cover((at.a, at.b), |mark| unsafe {
             let was = Cf::new(CGEventCreate(std::ptr::null())).map(|e| CGEventGetLocation(e.0));
             for kind in MOVE_AND_CLICK {
                 let event = Cf::new(CGEventCreateMouseEvent(std::ptr::null(), kind, at, 0))
                     .context("could not create a click")?;
+                if kind == MOVE_AND_CLICK[2] {
+                    CGEventSetIntegerValueField(event.0, crate::macpanel::FIELD_MARK, mark);
+                }
                 CGEventPost(SESSION_TAP, event.0);
                 sleep(Duration::from_millis(60));
             }
             if let Some(was) = was {
                 CGWarpMouseCursorPosition(was);
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn choose_tab(&mut self, wanted: Option<ChatKind>) -> Result<bool> {

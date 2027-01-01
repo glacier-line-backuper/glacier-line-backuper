@@ -10,7 +10,7 @@
 //! controls that take a text and a click as messages.
 
 use crate::line::{SAVE_CHAT_LABELS, Window};
-use crate::ui::{Frame, Node, Role, Screen};
+use crate::ui::{Frame, Node, Older, Picture, Role, Screen};
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
@@ -18,17 +18,18 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
 };
+use windows::Win32::System::Ole::SafeArrayDestroy;
 use windows::Win32::UI::Accessibility::{
     AutomationElementMode_Full, CUIAutomation, IUIAutomation, IUIAutomation2,
     IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
-    IUIAutomationElementArray, IUIAutomationInvokePattern, IUIAutomationValuePattern, TreeScope,
-    TreeScope_Children, TreeScope_Element, TreeScope_Subtree, UIA_BoundingRectanglePropertyId,
-    UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_CheckBoxControlTypeId,
-    UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_InvokePatternId,
-    UIA_ListControlTypeId, UIA_NamePropertyId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
-    UIA_ValuePatternId, UIA_WindowControlTypeId,
+    IUIAutomationElementArray, IUIAutomationInvokePattern, IUIAutomationTreeWalker,
+    IUIAutomationValuePattern, TreeScope, TreeScope_Children, TreeScope_Element, TreeScope_Subtree,
+    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID,
+    UIA_CheckBoxControlTypeId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
+    UIA_EditControlTypeId, UIA_InvokePatternId, UIA_ListControlTypeId, UIA_NamePropertyId,
+    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, FindWindowExW, GetClassNameW, GetDlgCtrlID, GetForegroundWindow,
@@ -42,7 +43,7 @@ use windows::core::{BOOL, BSTR, Interface, PCWSTR, w};
 mod looks;
 mod plain;
 pub use crate::plain::Plain;
-use looks::{Grasp, Pace};
+use looks::{FIRST, Gathered, Grasp, Id, Pace};
 
 /// What LINE's main window is called by the program itself.
 const MAIN_WINDOW: &str = "AllInOneWindow";
@@ -55,8 +56,10 @@ const DIALOG_CANCEL: usize = 2;
 
 /// With `GLB_READER_TRACE` set, the steps are told on the error output, for diagnosis.
 fn trace(step: &str) {
+    static BEGAN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let began = BEGAN.get_or_init(Instant::now);
     if std::env::var_os("GLB_READER_TRACE").is_some() {
-        eprintln!("windows: {step}");
+        eprintln!("windows: {:.1} s: {step}", began.elapsed().as_secs_f64());
     }
 }
 
@@ -105,6 +108,17 @@ pub struct WinLine {
     both: bool,
     /// How many times the rows of a list were read.
     looks: usize,
+    /// The list that was read last, its rows, and how deep in the window it is.
+    listed: Option<Listed>,
+}
+
+/// A list whose rows were read once as a whole, so that its top is enough from then on.
+struct Listed {
+    element: IUIAutomationElement,
+    depth: usize,
+    gathered: Gathered,
+    /// Whether its top was asked for since: the rows told are the gathered ones then.
+    by_top: bool,
 }
 
 /// What is asked along when elements are fetched, so that they need not be asked one by one.
@@ -288,6 +302,7 @@ impl WinLine {
                 },
                 both: way.as_deref() == Some("both"),
                 looks: 0,
+                listed: None,
             })
         }
     }
@@ -578,19 +593,180 @@ impl WinLine {
                 fetched
             };
             self.pace.took(began.elapsed());
-            return Ok(self.cached_node(fetched?, depth)?.children);
+            let fetched = fetched?;
+            // SAFETY: as in `connect`.
+            let ids = elements(unsafe { fetched.GetCachedChildren() })?
+                .iter()
+                .map(|row| self.id(row))
+                .collect();
+            let rows = self.cached_node(fetched, depth)?.children;
+            self.listed = Gathered::new(ids, rows.clone()).map(|gathered| Listed {
+                element,
+                depth,
+                gathered,
+                by_top: false,
+            });
+            return Ok(rows);
         }
         // SAFETY: as in `connect`.
         let rows = elements(unsafe {
             element.FindAllBuildCache(TreeScope_Children, &self.all, &bulk.alone)
         })?;
-        rows.into_iter()
+        let mut ids = Vec::new();
+        // While LINE fetches messages this takes long: the user need not wait for its end.
+        // (A look that begins after they asked to stop is the last one, and is finished.)
+        let stopped = self.stopping();
+        let rows = rows
+            .into_iter()
             .map(|row| {
+                if !stopped && self.stopping() {
+                    anyhow::bail!("stopped by the user");
+                }
                 // SAFETY: as in `connect`.
                 let row = unsafe { row.BuildUpdatedCache(&bulk.whole)? };
+                ids.push(self.id(&row));
                 self.cached_node(row, depth + 1)
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        self.listed = Gathered::new(ids, rows.clone()).map(|gathered| Listed {
+            element,
+            depth,
+            gathered,
+            by_top: false,
+        });
+        Ok(rows)
+    }
+
+    /// By what Windows tells an element from every other; empty where it does not.
+    fn id(&self, element: &IUIAutomationElement) -> Id {
+        // SAFETY: as in `connect`; the array is copied as long as Windows says it is, and
+        // given back the way Windows asks for.
+        unsafe {
+            let Ok(array) = element.GetRuntimeId() else {
+                return Id::new();
+            };
+            let mut numbers = std::ptr::null_mut();
+            let count = self
+                ._automation
+                .IntSafeArrayToNativeArray(array, &mut numbers);
+            let _ = SafeArrayDestroy(array);
+            let Ok(count) = count else {
+                return Id::new();
+            };
+            if numbers.is_null() {
+                return Id::new();
+            }
+            let id = std::slice::from_raw_parts(numbers, usize::try_from(count).unwrap_or(0));
+            let id = id.to_vec();
+            CoTaskMemFree(Some(numbers.cast()));
+            id
+        }
+    }
+
+    /// One row after the other from the top of a list, until `enough` says so.
+    fn from_top(
+        &mut self,
+        list: &IUIAutomationElement,
+        depth: usize,
+        mut enough: impl FnMut(&mut Vec<(Id, Node)>) -> bool,
+    ) -> Result<bool> {
+        /// So many rows are asked for singly at most: with more, the whole list is as quick.
+        const MOST: usize = 300;
+        let Some(bulk) = self.bulk.take() else {
+            return Ok(false);
+        };
+        let mut top = Vec::new();
+        // SAFETY: as in `connect`.
+        let read = (|| unsafe {
+            let walker: IUIAutomationTreeWalker = self.automation.CreateTreeWalker(&self.all)?;
+            let mut next = walker.GetFirstChildElementBuildCache(list, &bulk.whole);
+            while top.len() < MOST {
+                let row = match next {
+                    Ok(row) => row,
+                    // No answer without an error: that was the last row.
+                    Err(error) if error.code().is_ok() => break,
+                    Err(error) => return Err(error.into()),
+                };
+                next = walker.GetNextSiblingElementBuildCache(&row, &bulk.whole);
+                top.push((self.id(&row), self.cached_node(row, depth + 1)?));
+                if enough(&mut top) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })();
+        self.bulk = Some(bulk);
+        read
+    }
+
+    /// As [`Screen::older`], of the list that was read last.
+    fn older_in(&mut self, listed: &mut Listed, list: Frame) -> Result<Older> {
+        // The list still has to be where it was, or something else is read.
+        // SAFETY: as in `connect`.
+        let place = framed(unsafe { listed.element.CurrentBoundingRectangle() });
+        if apart(&place, &list) > 4.0 {
+            return Ok(Older::Unknown);
+        }
+        let (handles, told) = (self.handles.len(), self.told.len());
+        let mut first = None;
+        let mut same = false;
+        let gathered = &listed.gathered;
+        self.from_top(&listed.element, listed.depth, |top| {
+            first = top.first().map(|(_, row)| row.frame.y);
+            same = gathered.same_top(top);
+            top.len() >= FIRST
+        })?;
+        self.handles.truncate(handles);
+        self.told.truncate(told);
+        let Some(first) = first else {
+            return Ok(Older::Unknown);
+        };
+        if same {
+            listed.gathered.stands_at(first);
+            return Ok(Older::None { top: first });
+        }
+        let gathered = &mut listed.gathered;
+        let before = gathered.rows().len();
+        let began = Instant::now();
+        let laid = self.from_top(&listed.element, listed.depth, |top| gathered.lay(top))?;
+        trace(&format!(
+            "older: {} rows, {} before, {} ms{}",
+            gathered.rows().len(),
+            before,
+            began.elapsed().as_millis(),
+            if laid { "" } else { ", not reached" }
+        ));
+        if !laid {
+            return Ok(Older::Unknown);
+        }
+        listed.by_top = true;
+        Ok(Older::Came)
+    }
+
+    fn stopping(&self) -> bool {
+        self.control
+            .as_ref()
+            .is_some_and(|control| control.stopping())
+    }
+
+    /// Where the first or the last row of the list that was read last stands now.
+    fn edge_row(&self, list: Frame, last: bool) -> Option<Frame> {
+        let listed = self.listed.as_ref()?;
+        let bulk = self.bulk.as_ref()?;
+        // SAFETY: as in `connect`.
+        unsafe {
+            let place = framed(listed.element.CurrentBoundingRectangle());
+            if apart(&place, &list) > 4.0 {
+                return None;
+            }
+            let walker = self.automation.CreateTreeWalker(&self.all).ok()?;
+            let row = if last {
+                walker.GetLastChildElementBuildCache(&listed.element, &bulk.alone)
+            } else {
+                walker.GetFirstChildElementBuildCache(&listed.element, &bulk.alone)
+            };
+            Some(Self::cached(&row.ok()?).ok()?.frame)
+        }
     }
 
     fn element(&self, handle: usize) -> Result<&IUIAutomationElement> {
@@ -1514,6 +1690,7 @@ impl Screen for WinLine {
         if self.cover.is_none()
             && std::env::var_os("GLB_READER_NO_COVER").is_none()
             && let Some(control) = &self.control
+            && control.shows_cover()
         {
             self.cover = crate::cover::Cover::over(self.hwnd, std::sync::Arc::clone(control));
         }
@@ -1568,7 +1745,12 @@ impl Screen for WinLine {
     /// LINE for Windows tells every row of a list, also those out of view.
     fn rows_in_view(&mut self, list: Frame) -> Result<Vec<Node>> {
         self.show_behind();
+        if let Some(listed) = self.listed.as_ref().filter(|listed| listed.by_top) {
+            return Ok(listed.gathered.rows().to_vec());
+        }
+        self.listed = None;
         self.looks += 1;
+        let stopped = self.stopping();
         let began = Instant::now();
         let mut grasp = self.pace.grasp();
         let mut rows = Vec::new();
@@ -1582,6 +1764,7 @@ impl Screen for WinLine {
                     self.pace.answered();
                     rows = read;
                 }
+                Err(error) if !stopped && self.stopping() => return Err(error),
                 Err(error) => {
                     trace(&format!("the list in bulk: {error:#}"));
                     self.pace.failed();
@@ -1639,6 +1822,110 @@ impl Screen for WinLine {
         if let Some(pieces) = &mut self.pieces {
             pieces.reading(title);
         }
+    }
+
+    /// LINE goes half a screen at most for one message of the wheel, however far that tells it
+    /// to go: a long way is told in many.
+    fn go(&mut self, list: Frame, distance: f64) -> Result<bool> {
+        /// What moves the list as far as one message can.
+        const NOTCHES: isize = 12;
+        let (x, y) = (list.x + list.width / 2.0, list.y + list.height / 2.0);
+        // (Half a screen is taken for less than it is: going too far does no harm.)
+        let times = (distance.abs() / (list.height * 0.4)).ceil() + 1.0;
+        let turn = if distance > 0.0 { NOTCHES } else { -NOTCHES } * 120;
+        let place = LPARAM(((y as isize) << 16) | (x as isize & 0xffff));
+        for _ in 0..times.min(150.0) as usize {
+            // SAFETY: as in `scroll`.
+            unsafe {
+                PostMessageW(
+                    Some(self.hwnd),
+                    WM_MOUSEWHEEL,
+                    WPARAM(((turn & 0xffff) << 16) as usize),
+                    place,
+                )?;
+            }
+            sleep(Duration::from_millis(4));
+        }
+        Ok(true)
+    }
+
+    fn to_newest(&mut self, window: &Node, list: Frame) -> bool {
+        let Some(arrow) = looks::arrow_down(window, list) else {
+            trace("no button to the newest message");
+            return false;
+        };
+        if let Err(error) = self.press(arrow.handle) {
+            trace(&format!("the button to the newest message: {error:#}"));
+            return false;
+        }
+        // LINE puts other rows into the list then. Turned in the middle of that, the wheel
+        // would hold it where it was: the button goes when LINE is done.
+        let began = Instant::now();
+        let mut asked = false;
+        while began.elapsed() < Duration::from_secs(8) && !self.stopping() {
+            sleep(Duration::from_millis(150));
+            // A click told to LINE's window may come to nothing while something lies over it.
+            if !asked && began.elapsed() > Duration::from_millis(1500) {
+                asked = true;
+                if let Err(error) = self.invoke(arrow.handle) {
+                    trace(&format!("the button could not be asked to act: {error:#}"));
+                }
+            }
+            let Some(bulk) = self.bulk.take() else {
+                sleep(Duration::from_secs(1));
+                break;
+            };
+            let outline = self.outline(&bulk);
+            self.bulk = Some(bulk);
+            if outline.is_ok_and(|outline| !outline.buttons.contains(&arrow.frame)) {
+                break;
+            }
+        }
+        trace(&format!(
+            "to the newest message by LINE's own button: {} ms",
+            began.elapsed().as_millis()
+        ));
+        true
+    }
+
+    fn first_row(&mut self, list: Frame) -> Option<f64> {
+        self.edge_row(list, false).map(|row| row.y)
+    }
+
+    fn end_of_list(&mut self, list: Frame) -> Option<f64> {
+        self.edge_row(list, true).map(|row| row.bottom())
+    }
+
+    fn older(&mut self, list: Frame) -> Result<Older> {
+        self.show_behind();
+        // (With both ways asked for, each look is a whole one: that is for measuring.)
+        let Some(mut listed) = self.listed.take().filter(|_| !self.both) else {
+            return Ok(Older::Unknown);
+        };
+        // LINE may put rows in between two questions, and then one of them is not answered.
+        let mut answer = self.older_in(&mut listed, list);
+        for _ in 0..3 {
+            if answer.is_ok() {
+                break;
+            }
+            sleep(Duration::from_millis(60));
+            answer = self.older_in(&mut listed, list);
+        }
+        match answer {
+            Ok(Older::Unknown) => Ok(Older::Unknown),
+            Ok(older) => {
+                self.listed = Some(listed);
+                Ok(older)
+            }
+            Err(error) => {
+                trace(&format!("the top of the list: {error:#}"));
+                Ok(Older::Unknown)
+            }
+        }
+    }
+
+    fn tell_anew(&mut self) -> bool {
+        self.listed.take_if(|listed| listed.by_top).is_some()
     }
 
     fn press(&mut self, handle: usize) -> Result<()> {

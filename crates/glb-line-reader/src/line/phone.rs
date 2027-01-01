@@ -101,9 +101,12 @@ pub struct Piece {
 /// What stands in for a message without words, named as LINE's own text export names it.
 fn kind_of(all: &[&Node]) -> Option<&'static str> {
     let has = |part: &str| all.iter().any(|n| n.id().contains(part));
-    if has("sticker") {
+    // Several photos sent at once are one message on screen, and a line each in LINE's export.
+    if has("grid_image") {
+        Some("[照片（多張）]")
+    } else if has("sticker") {
         Some("[貼圖]")
-    } else if has("row_image") || has("image_balloon") || has("grid_image") {
+    } else if has("row_image") || has("image_balloon") {
         Some("[照片]")
     } else if has("video") && !has("link_preview") {
         Some("[影片]")
@@ -385,7 +388,7 @@ mod tests {
             "[114,400][600,560]",
             "",
         );
-        assert_eq!(text(&grid), "[照片]");
+        assert_eq!(text(&grid), "[照片（多張）]");
     }
 
     fn message_row(top: u32, parts: &str) -> String {

@@ -1,102 +1,49 @@
 //! The cover over LINE's window while its chats are read (Windows).
 //!
-//! While the reader goes through the chats, LINE's window changes by itself, and a click of the
-//! user's in it would send the reading astray. So a plain panel lies over the window that says a
-//! backup is going on and has one button: pause. Paused, the panel shrinks to a small bar and
-//! LINE is the user's again, until they press continue.
+//! While the reader goes through a chat, LINE's window changes by itself, and a click of the
+//! user's in it would send the reading astray. So a cover lies over the window that takes the
+//! clicks. The user can shrink it to a small bar and watch: see `helper.rs`, which says what
+//! is on it. Where a program that uses this library lets a run pause, the bar is there too, and
+//! LINE is the user's again until they press continue.
 //!
 //! The panel is a window of this program that LINE's window owns: Windows keeps it right above
 //! LINE's window and nowhere else, so other programs are not covered, and it goes away with
 //! this program whatever happens.
 
 use crate::control::Control;
+use crate::helper::{self, Area, Part, Picture, Shown};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreateSolidBrush, DT_CENTER, DT_SINGLELINE,
-    DT_VCENTER, DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint, FONT_CHARSET, FONT_CLIP_PRECISION,
-    FONT_OUTPUT_PRECISION, FillRect, HDC, InvalidateRect, PAINTSTRUCT, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    BeginPaint, BitBlt, CLEARTYPE_QUALITY, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+    CreatePen, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, EndPaint, FONT_CHARSET,
+    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FillRect, HDC, InvalidateRect, PAINTSTRUCT,
+    PS_SOLID, RoundRect, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GetClientRect,
-    GetMessageW, GetWindowRect, GetWindowThreadProcessId, IDC_ARROW, IsIconic, IsWindow,
-    IsWindowVisible, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetTimer,
-    SetWindowPos, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP, WM_PAINT,
-    WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    FindWindowExW, GetClientRect, GetMessageW, GetWindowRect, GetWindowThreadProcessId, IDC_ARROW,
+    IsIconic, IsWindow, IsWindowVisible, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetTimer, SetWindowPos, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+    WM_LBUTTONUP, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
-/// The words on the cover, in the language of this Windows.
-struct Words {
-    running: &'static str,
-    hint: &'static str,
-    pause: &'static str,
-    pausing: &'static str,
-    paused: &'static str,
-    resume: &'static str,
-    /// "{done} / {total}" is put after it.
-    chats: &'static str,
-}
-
-const ZH: Words = Words {
-    running: "備份進行中",
-    hint: "Glacier Line Backuper 正在備份聊天記錄，這段時間請不要操作 LINE。\n按「暫停」後就可以照常使用。",
-    pause: "暫停",
-    pausing: "正在暫停，等這個聊天備份完…",
-    paused: "備份已暫停",
-    resume: "繼續",
-    chats: "已完成的聊天",
-};
-const EN: Words = Words {
-    running: "Backup in progress",
-    hint: "Glacier Line Backuper is backing up your chats. Please leave LINE alone meanwhile.\nPress Pause to use LINE as usual.",
-    pause: "Pause",
-    pausing: "Pausing after this chat…",
-    paused: "Backup paused",
-    resume: "Continue",
-    chats: "Chats done",
-};
-const JA: Words = Words {
-    running: "バックアップ中",
-    hint: "Glacier Line Backuper がトーク履歴をバックアップしています。その間 LINE を操作しないでください。\n「一時停止」を押すと通常どおり使えます。",
-    pause: "一時停止",
-    pausing: "このトークの後で一時停止します…",
-    paused: "バックアップを一時停止中",
-    resume: "再開",
-    chats: "完了したトーク",
-};
-const TH: Words = Words {
-    running: "กำลังสำรองข้อมูล",
-    hint: "Glacier Line Backuper กำลังสำรองแชท โปรดอย่าใช้งาน LINE ในระหว่างนี้\nกด “หยุดชั่วคราว” เพื่อใช้งานได้ตามปกติ",
-    pause: "หยุดชั่วคราว",
-    pausing: "จะหยุดหลังแชทนี้…",
-    paused: "หยุดสำรองข้อมูลชั่วคราว",
-    resume: "ทำต่อ",
-    chats: "แชทที่เสร็จแล้ว",
-};
-
-fn words() -> &'static Words {
+/// The words on the cover, in the language of this Windows, and the font they are in.
+fn words() -> (&'static helper::Words, PCWSTR) {
     // SAFETY: a plain call without arguments.
-    match unsafe { GetUserDefaultUILanguage() } & 0x3ff {
-        0x04 => &ZH,
-        0x11 => &JA,
-        0x1e => &TH,
-        _ => &EN,
+    match (unsafe { GetUserDefaultUILanguage() }) & 0x3ff {
+        0x04 => (helper::words("zh"), w!("Microsoft JhengHei UI")),
+        0x11 => (helper::words("ja"), w!("Yu Gothic UI")),
+        0x1e => (helper::words("th"), w!("Leelawadee UI")),
+        _ => (helper::words("en"), w!("Segoe UI")),
     }
-}
-
-/// What the panel shows; drawn again when it changes.
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-struct Shown {
-    parked: bool,
-    pause_wanted: bool,
-    done: usize,
-    total: usize,
 }
 
 struct State {
@@ -105,19 +52,19 @@ struct State {
     process: u32,
     control: Arc<Control>,
     shown: Shown,
-    /// Where the button is inside the panel.
-    button: RECT,
+    /// What was drawn last, and so where the buttons are.
+    picture: Picture,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Set when the panel is to go; a close asked for by anyone else is not followed.
 static LEAVING: AtomicBool = AtomicBool::new(false);
 
-/// How much of the top of LINE's window the panel leaves free.
-static TOP: AtomicI32 = AtomicI32::new(0);
+/// How much of the top of LINE's window the panel leaves free; less than nothing: not told yet.
+static TOP: AtomicI32 = AtomicI32::new(-1);
+/// What is left free until it is told, in units of a screen at 100 %.
+const USUAL_TOP: f64 = 34.0;
 
-const BAR_WIDTH: i32 = 340;
-const BAR_HEIGHT: i32 = 40;
 const TICK: u32 = 100;
 
 /// The cover while it is up. Dropping it takes it down.
@@ -138,7 +85,7 @@ impl Cover {
             process,
             control,
             shown: Shown::default(),
-            button: RECT::default(),
+            picture: Picture::default(),
         });
         let (tell, told) = mpsc::channel();
         let line = line.0 as isize;
@@ -192,6 +139,8 @@ fn run(line: isize, tell: &mpsc::Sender<Option<isize>>) {
         };
         let class = w!("GlbLineReaderCover");
         let description = WNDCLASSW {
+            // All of it is drawn again when LINE's window gets another size.
+            style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(serve),
             hInstance: module.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -256,13 +205,7 @@ fn place(window: HWND) {
     let mut guard = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(state) = guard.as_mut() else { return };
     let line = HWND(state.line as *mut _);
-    let (done, total) = state.control.progress();
-    let shown = Shown {
-        parked: state.control.parked(),
-        pause_wanted: state.control.pause_wanted(),
-        done,
-        total,
-    };
+    let shown = Shown::of(&state.control);
     // SAFETY: as in `Cover::over`.
     unsafe {
         let mut frame = RECT::default();
@@ -282,25 +225,23 @@ fn place(window: HWND) {
             );
             return;
         }
-        let (x, y, width, height) = if shown.parked {
-            let width = BAR_WIDTH.min(frame.right - frame.left);
-            (
-                frame.left + (frame.right - frame.left - width) / 2,
-                frame.top + TOP.load(Ordering::SeqCst).clamp(0, 80) + 4,
-                width,
-                BAR_HEIGHT,
-            )
-        } else {
-            // The strip with the window's own buttons stays free: the user can still move the
-            // window and put it away.
-            let top = TOP.load(Ordering::SeqCst).clamp(0, 80);
-            (
-                frame.left,
-                frame.top + top,
-                frame.right - frame.left,
-                frame.bottom - frame.top - top,
-            )
+        // The strip with the window's own buttons stays free: the user can still move the
+        // window and put it away.
+        let scale = scale_of(window);
+        let top = match TOP.load(Ordering::SeqCst) {
+            told @ 0.. => told.min(80),
+            _ => (USUAL_TOP * scale).round() as i32,
         };
+        let units = |length: i32| f64::from(length) / scale;
+        let area = helper::area(
+            &shown,
+            units(frame.right - frame.left),
+            units(frame.bottom - frame.top),
+            units(top),
+        );
+        let dots = |length: f64| (length * scale).round() as i32;
+        let (x, y) = (frame.left + dots(area.x), frame.top + dots(area.y));
+        let (width, height) = (dots(area.width), dots(area.height));
         let _ = SetWindowPos(
             window,
             None,
@@ -310,7 +251,7 @@ fn place(window: HWND) {
             height,
             SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER,
         );
-        if !shown.parked {
+        if !shown.is_bar() {
             // A dialog of LINE's goes behind the panel, not in front of it.
             for dialog in dialogs_of(state.process) {
                 let _ = SetWindowPos(
@@ -326,165 +267,157 @@ fn place(window: HWND) {
         }
         if shown != state.shown {
             state.shown = shown;
-            let _ = InvalidateRect(Some(window), None, true);
+            let _ = InvalidateRect(Some(window), None, false);
         }
     }
 }
 
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().collect()
+/// How much larger than at 100 % things are drawn where the window is.
+fn scale_of(window: HWND) -> f64 {
+    // SAFETY: a plain call with a window of this program.
+    match unsafe { GetDpiForWindow(window) } {
+        0 => 1.0,
+        dots => f64::from(dots) / 96.0,
+    }
 }
 
-/// Draw `text` into `area`.
-unsafe fn write(
-    canvas: HDC,
-    text: &str,
-    area: &mut RECT,
-    size: i32,
-    bold: bool,
-    colour: u32,
-    wrap: bool,
-) {
-    // Windows does not take a text without letters.
-    if text.is_empty() {
-        return;
+/// A colour as Windows wants it: the red last.
+fn colour(rgb: u32) -> COLORREF {
+    COLORREF((rgb & 0xff) << 16 | rgb & 0xff00 | rgb >> 16 & 0xff)
+}
+
+fn dots(area: &Area, scale: f64) -> RECT {
+    let at = |length: f64| (length * scale).round() as i32;
+    RECT {
+        left: at(area.x),
+        top: at(area.y),
+        right: at(area.x + area.width),
+        bottom: at(area.y + area.height),
     }
-    // SAFETY: the canvas is the one Windows handed to `paint`; the font lives until deleted.
+}
+
+/// Draw one part of the cover.
+unsafe fn draw(canvas: HDC, part: &Part, scale: f64, font: PCWSTR) {
+    // SAFETY: the canvas is the one `paint` made; what is made here lives until deleted here.
     unsafe {
-        let font = CreateFontW(
-            -size,
-            0,
-            0,
-            0,
-            if bold { 600 } else { 400 },
-            0,
-            0,
-            0,
-            FONT_CHARSET(1),
-            FONT_OUTPUT_PRECISION(0),
-            FONT_CLIP_PRECISION(0),
-            CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
-        );
-        let before = SelectObject(canvas, font.into());
-        SetTextColor(canvas, COLORREF(colour));
-        let mut text = wide(text);
-        let format = if wrap {
-            DT_CENTER | DT_WORDBREAK
-        } else {
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE
-        };
-        DrawTextW(canvas, &mut text, area, format);
-        SelectObject(canvas, before);
-        let _ = DeleteObject(font.into());
+        match part {
+            Part::Field {
+                area,
+                radius,
+                colour: filled,
+                edge,
+            } => {
+                let place = dots(area, scale);
+                let round = (radius * 2.0 * scale).round() as i32;
+                let brush = CreateSolidBrush(colour(*filled));
+                let pen = CreatePen(PS_SOLID, 1, colour(edge.unwrap_or(*filled)));
+                let brush_before = SelectObject(canvas, brush.into());
+                let pen_before = SelectObject(canvas, pen.into());
+                let _ = RoundRect(
+                    canvas,
+                    place.left,
+                    place.top,
+                    place.right,
+                    place.bottom,
+                    round,
+                    round,
+                );
+                SelectObject(canvas, brush_before);
+                SelectObject(canvas, pen_before);
+                let _ = DeleteObject(brush.into());
+                let _ = DeleteObject(pen.into());
+            }
+            Part::Text {
+                area,
+                text,
+                size,
+                bold,
+                colour: ink,
+                middle,
+            } => {
+                let font = CreateFontW(
+                    -(size * scale).round() as i32,
+                    0,
+                    0,
+                    0,
+                    if *bold { 600 } else { 400 },
+                    0,
+                    0,
+                    0,
+                    FONT_CHARSET(1),
+                    FONT_OUTPUT_PRECISION(0),
+                    FONT_CLIP_PRECISION(0),
+                    CLEARTYPE_QUALITY,
+                    0,
+                    font,
+                );
+                let before = SelectObject(canvas, font.into());
+                SetTextColor(canvas, colour(*ink));
+                let mut place = dots(area, scale);
+                let mut letters: Vec<u16> = text.encode_utf16().collect();
+                let across = if *middle { DT_CENTER } else { DT_LEFT };
+                let down = if text.contains('\n') {
+                    DT_WORDBREAK
+                } else {
+                    DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS
+                };
+                DrawTextW(
+                    canvas,
+                    &mut letters,
+                    &mut place,
+                    across | down | DT_NOPREFIX,
+                );
+                SelectObject(canvas, before);
+                let _ = DeleteObject(font.into());
+            }
+        }
     }
 }
-
-unsafe fn fill(canvas: HDC, area: &RECT, colour: u32) {
-    // SAFETY: as in `write`.
-    unsafe {
-        let brush = CreateSolidBrush(COLORREF(colour));
-        FillRect(canvas, area, brush);
-        let _ = DeleteObject(brush.into());
-    }
-}
-
-// Colours as Windows wants them: 0x00BBGGRR.
-const BACK: u32 = 0x0027_1b11;
-const BUTTON: u32 = 0x0055_c706;
-const BRIGHT: u32 = 0x00ff_ffff;
-const DIM: u32 = 0x00b8_a394;
 
 fn paint(window: HWND) {
     let mut guard = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(state) = guard.as_mut() else { return };
-    let words = words();
-    let shown = state.shown;
-    // SAFETY: plain drawing calls between BeginPaint and EndPaint.
+    let (words, font) = words();
+    let scale = scale_of(window);
+    // SAFETY: plain drawing calls between BeginPaint and EndPaint; what is made here is
+    // deleted here.
     unsafe {
         let mut paint = PAINTSTRUCT::default();
-        let canvas = BeginPaint(window, &mut paint);
+        let screen = BeginPaint(window, &mut paint);
         let mut all = RECT::default();
         let _ = GetClientRect(window, &mut all);
-        fill(canvas, &all, BACK);
+        state.picture = Picture::of(
+            &state.shown,
+            words,
+            f64::from(all.right) / scale,
+            f64::from(all.bottom) / scale,
+        );
+        // Drawn out of sight and shown at once: the time changes every second, and the cover
+        // is not to flicker.
+        let canvas = CreateCompatibleDC(Some(screen));
+        let sheet = CreateCompatibleBitmap(screen, all.right.max(1), all.bottom.max(1));
+        let before = SelectObject(canvas, sheet.into());
+        let ground = CreateSolidBrush(colour(helper::CREAM));
+        FillRect(canvas, &all, ground);
+        let _ = DeleteObject(ground.into());
         SetBkMode(canvas, TRANSPARENT);
-        if shown.parked {
-            // A bar: what it is on the left, the button on the right.
-            let mut button = RECT {
-                left: all.right - 104,
-                top: 6,
-                right: all.right - 8,
-                bottom: all.bottom - 6,
-            };
-            let mut label = RECT {
-                left: 8,
-                top: 0,
-                right: button.left - 8,
-                bottom: all.bottom,
-            };
-            write(canvas, words.paused, &mut label, 16, false, BRIGHT, false);
-            fill(canvas, &button, BUTTON);
-            state.button = button;
-            write(canvas, words.resume, &mut button, 16, true, BRIGHT, false);
-        } else {
-            let middle = (all.bottom - all.top) / 2;
-            let mut title = RECT {
-                left: 0,
-                top: middle - 120,
-                right: all.right,
-                bottom: middle - 76,
-            };
-            write(canvas, words.running, &mut title, 30, true, BRIGHT, false);
-            let mut count = RECT {
-                left: 0,
-                top: middle - 70,
-                right: all.right,
-                bottom: middle - 40,
-            };
-            let counted = match (shown.done, shown.total) {
-                (0, 0) => String::new(),
-                (done, 0) => format!("{} {done}", words.chats),
-                (done, total) => format!("{} {done} / {total}", words.chats),
-            };
-            write(canvas, &counted, &mut count, 18, false, BRIGHT, false);
-            let mut hint = RECT {
-                left: 32,
-                top: middle - 24,
-                right: all.right - 32,
-                bottom: middle + 44,
-            };
-            write(canvas, words.hint, &mut hint, 15, false, DIM, true);
-            if shown.pause_wanted {
-                let mut pausing = RECT {
-                    left: 0,
-                    top: middle + 60,
-                    right: all.right,
-                    bottom: middle + 100,
-                };
-                state.button = RECT::default();
-                write(
-                    canvas,
-                    words.pausing,
-                    &mut pausing,
-                    16,
-                    false,
-                    BRIGHT,
-                    false,
-                );
-            } else {
-                let centre = all.right / 2;
-                let mut button = RECT {
-                    left: centre - 80,
-                    top: middle + 60,
-                    right: centre + 80,
-                    bottom: middle + 100,
-                };
-                fill(canvas, &button, BUTTON);
-                state.button = button;
-                write(canvas, words.pause, &mut button, 17, true, BRIGHT, false);
-            }
+        for part in &state.picture.parts {
+            draw(canvas, part, scale, font);
         }
+        let _ = BitBlt(
+            screen,
+            0,
+            0,
+            all.right,
+            all.bottom,
+            Some(canvas),
+            0,
+            0,
+            SRCCOPY,
+        );
+        SelectObject(canvas, before);
+        let _ = DeleteObject(sheet.into());
+        let _ = DeleteDC(canvas);
         let _ = EndPaint(window, &paint);
     }
 }
@@ -492,9 +425,12 @@ fn paint(window: HWND) {
 fn clicked(window: HWND, at: POINT) {
     let guard = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(state) = guard.as_ref() else { return };
-    let button = state.button;
-    if at.x >= button.left && at.x < button.right && at.y >= button.top && at.y < button.bottom {
-        state.control.want_pause(!state.control.pause_wanted());
+    let scale = scale_of(window);
+    let pressed = state
+        .picture
+        .at(f64::from(at.x) / scale, f64::from(at.y) / scale);
+    if let Some(button) = pressed {
+        helper::press(button, &state.control);
         drop(guard);
         place(window);
     }

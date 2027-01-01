@@ -10,6 +10,7 @@ pub mod app;
 pub mod check;
 pub mod control;
 pub mod files;
+pub mod helper;
 pub mod keep;
 pub mod known;
 pub mod line;
@@ -30,6 +31,8 @@ pub mod front;
 pub mod macocr;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(target_os = "macos")]
+pub mod macpanel;
 #[cfg(windows)]
 pub mod windows;
 // The part of it that needs no Windows is tested on every system.
