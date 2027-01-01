@@ -1,7 +1,9 @@
-import { RefreshCw } from 'lucide-react';
+import { Plus, RefreshCw } from 'lucide-react';
+import { FormEvent, useState } from 'react';
 import { CollectorStatus } from '../../api';
 import { useApp } from '../../AppContext';
 import { CollectorController } from '../../hooks/useCollector';
+import { sourcesOf } from '../../lib/sources';
 
 interface RemoteChatsCardProps {
   collector: CollectorStatus;
@@ -13,8 +15,24 @@ export function RemoteChatsCard({ collector, collectorCtl }: RemoteChatsCardProp
   const { t } = useApp();
   const { remoteChats, loadingRemoteChats, updateConfig, toggleRemoteChat, refreshRemoteChats } =
     collectorCtl;
+  const [name, setName] = useState('');
+  const all = collector.config.select_all_chats;
+  const sources = sourcesOf(collector.config);
+  const fromLineApp = sources.includes('line_app');
+  // Only the Chrome extension can be asked for its list.
+  const connected =
+    sources.includes('chrome_extension') &&
+    (collector.phase === 'logged_in' || collector.phase === 'syncing');
+  const addByName = (e: FormEvent) => {
+    e.preventDefault();
+    const title = name.trim();
+    if (!title) return;
+    setName('');
+    // With all chats chosen, one is named to be left out.
+    void toggleRemoteChat(title, !all);
+  };
   return (
-    <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
+    <div className="card" style={{ padding: 0, overflow: 'hidden', marginBottom: 16 }}>
       <div
         style={{
           padding: '16px 20px',
@@ -41,7 +59,7 @@ export function RemoteChatsCard({ collector, collectorCtl }: RemoteChatsCardProp
           >
             <input
               type="checkbox"
-              checked={collector.config.select_all_chats}
+              checked={all}
               onChange={(e) =>
                 void updateConfig({
                   select_all_chats: e.target.checked,
@@ -56,17 +74,55 @@ export function RemoteChatsCard({ collector, collectorCtl }: RemoteChatsCardProp
           </label>
         </div>
 
-        <button
-          className="btn"
-          disabled={loadingRemoteChats || collector.phase === 'syncing'}
-          onClick={() => void refreshRemoteChats()}
-        >
-          <RefreshCw size={14} />
-          {t.refreshRemoteChats}
-        </button>
+        {connected && (
+          <button
+            className="btn"
+            disabled={loadingRemoteChats || collector.phase === 'syncing'}
+            onClick={() => void refreshRemoteChats()}
+          >
+            <RefreshCw size={14} />
+            {t.refreshRemoteChats}
+          </button>
+        )}
       </div>
 
+      {fromLineApp && (
+        <div
+          style={{
+            padding: '12px 20px',
+            borderBottom: '1px solid var(--border)',
+            fontSize: 13,
+            color: 'var(--text-muted)',
+          }}
+        >
+          <div>{all ? t.chatsAllHint : t.chatsChosenHint}</div>
+          {!connected && <div style={{ marginTop: 4 }}>{t.chatsKnownHint}</div>}
+          <form
+            onSubmit={addByName}
+            style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}
+          >
+            <input
+              className="input"
+              style={{ flex: '1 1 240px', minWidth: 0 }}
+              value={name}
+              placeholder={t.chatNamePlaceholder}
+              aria-label={t.chatNamePlaceholder}
+              onChange={(e) => setName(e.target.value)}
+            />
+            <button type="submit" className="btn" disabled={!name.trim()}>
+              <Plus size={14} />
+              {all ? t.chatLeaveOutBtn : t.chatAddBtn}
+            </button>
+          </form>
+        </div>
+      )}
+
       <div>
+        {fromLineApp && remoteChats.length === 0 && (
+          <div style={{ padding: '16px 20px', fontSize: 13, color: 'var(--text-muted)' }}>
+            {t.chatsNoneYet}
+          </div>
+        )}
         {remoteChats.map((rc) => (
           <label key={rc.title} className="remote-chat-row">
             <input

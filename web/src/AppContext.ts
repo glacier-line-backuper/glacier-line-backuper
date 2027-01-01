@@ -1,5 +1,6 @@
 import { createContext, useContext } from 'react';
 import { MessageDict } from './i18n';
+import type { KeptTarget } from './lib/keepsakes';
 import { MediaRef } from './lib/media';
 
 export interface AppContextValue {
@@ -12,6 +13,10 @@ export interface AppContextValue {
   download: (save: () => Promise<string | null>) => Promise<void>;
   showInfo: (message: string) => void;
   openChat: (chatId: string, seq?: number) => void;
+  /** Open a chat with its albums or notes beside it. */
+  openKept: (chatId: string, kept: KeptTarget) => void;
+  /** Show where the source of automatic backups is chosen. */
+  openSourceSetting: () => void;
   openLightbox: (item: MediaRef) => void;
 }
 

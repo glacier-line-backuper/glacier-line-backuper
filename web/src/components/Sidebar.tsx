@@ -6,18 +6,19 @@ import {
   LucideIcon,
   MessageSquare,
   Plus,
-  QrCode,
+  RefreshCw,
   Search,
   Settings,
   Trash2,
   UserCircle2,
 } from 'lucide-react';
 import { FormEvent, useState } from 'react';
-import { AccountProfile, Capabilities, CollectorStatus, IS_DEMO } from '../api';
+import { AccountProfile, Capabilities, CollectorStatus, IS_DEMO, LineAppStatus } from '../api';
 import { useApp } from '../AppContext';
 import { accountLabel } from '../i18n';
 import { isCollectorBusy } from '../hooks/useCollector';
 import { MessageDict } from '../i18n';
+import { sourcesOf } from '../lib/sources';
 
 export type Tab =
   | 'overview'
@@ -31,7 +32,7 @@ export type Tab =
 
 const TABS: { id: Tab; icon: LucideIcon; label: keyof MessageDict }[] = [
   { id: 'overview', icon: LayoutDashboard, label: 'navOverview' },
-  { id: 'auto', icon: QrCode, label: 'navAutoBackup' },
+  { id: 'auto', icon: RefreshCw, label: 'navAutoBackup' },
   { id: 'chats', icon: MessageSquare, label: 'navChats' },
   { id: 'media', icon: ImageIcon, label: 'navMedia' },
   { id: 'search', icon: Search, label: 'navSearch' },
@@ -45,6 +46,7 @@ interface SidebarProps {
   onSelect: (tab: Tab) => void;
   caps: Capabilities | null;
   collector: CollectorStatus | null;
+  lineApp: LineAppStatus | null;
   accounts: AccountProfile[];
   onSwitchAccount: (accountId: string) => Promise<void>;
   onCreateAccount: (label: string) => Promise<void>;
@@ -56,6 +58,7 @@ export function Sidebar({
   onSelect,
   caps,
   collector,
+  lineApp,
   accounts,
   onSwitchAccount,
   onCreateAccount,
@@ -95,7 +98,7 @@ export function Sidebar({
           >
             <Icon size={17} />
             <span className="nav-label">{t[label]}</span>
-            {id === 'auto' && <CollectorDot collector={collector} />}
+            {id === 'auto' && <BackupDot collector={collector} lineApp={lineApp} />}
           </button>
         ))}
       </nav>
@@ -256,15 +259,30 @@ export function Sidebar({
   );
 }
 
-function CollectorDot({ collector }: { collector: CollectorStatus | null }) {
-  if (collector?.phase === 'logged_in') {
+/** How automatic backups are, from every source in use: what needs the user comes first. */
+function BackupDot({
+  collector,
+  lineApp,
+}: {
+  collector: CollectorStatus | null;
+  lineApp: LineAppStatus | null;
+}) {
+  if (!collector) return null;
+  const { phase } = collector;
+  const sources = sourcesOf(collector.config);
+  const chrome = sources.includes('chrome_extension');
+  const app = sources.includes('line_app') ? lineApp : null;
+  if (app?.running || isCollectorBusy(collector)) {
+    return <span className="status-dot busy" title={app?.running ? 'Running' : phase} />;
+  }
+  if (chrome && (phase === 'session_expired' || phase === 'error')) {
+    return <span className="status-dot warn" title={phase} />;
+  }
+  if (app?.run?.error) {
+    return <span className="status-dot warn" title={app.run.error} />;
+  }
+  if ((chrome && phase === 'logged_in') || app?.last_success) {
     return <span className="status-dot online" title="Connected" />;
-  }
-  if (isCollectorBusy(collector)) {
-    return <span className="status-dot busy" title={collector?.phase} />;
-  }
-  if (collector?.phase === 'session_expired' || collector?.phase === 'error') {
-    return <span className="status-dot warn" title={collector.phase} />;
   }
   return null;
 }

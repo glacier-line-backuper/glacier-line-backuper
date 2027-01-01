@@ -1,8 +1,9 @@
 import { ChevronDown, ChevronRight, ImagePlus } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Album, api, KeptItem, Note } from '../api';
 import { useApp } from '../AppContext';
 import { errorMessage, formatTimestamp } from '../lib/format';
+import { findNote, KeptTarget } from '../lib/keepsakes';
 import { keptItemRef } from '../lib/media';
 import { MediaThumb } from './MediaThumb';
 import { LinkifiedText } from './RichText';
@@ -13,6 +14,10 @@ const FIRST_ITEMS = 60;
 const MAX_FILE_MB = 90;
 /** More reasons than these would fill the page. */
 const MAX_REASONS = 5;
+
+function showKept(id: string) {
+  document.getElementById(`kept-${id}`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
 
 function Gone() {
   const { t } = useApp();
@@ -64,17 +69,31 @@ function Items({ chatId, title, items }: { chatId: string; title: string; items:
 interface AlbumsProps {
   chatId: string;
   albums: Album[];
+  target: KeptTarget | null;
   onChanged: () => void;
 }
 
 /** The albums of a chat, and bringing one in from files. */
-export function Albums({ chatId, albums, onChanged }: AlbumsProps) {
+export function Albums({ chatId, albums, target, onChanged }: AlbumsProps) {
   const { t, run, showInfo } = useApp();
   const [open, setOpen] = useState<string | null>(null);
   const [name, setName] = useState<string | null>(null);
   const [progress, setProgress] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement | null>(null);
   const album = (name ?? '').trim();
+
+  // The album the user went for, by the name it has or had. It is opened once.
+  const wanted = target?.tab === 'albums' ? target.name : undefined;
+  const meant = wanted
+    ? (albums.find((a) => a.name === wanted) ??
+      albums.find((a) => a.earlier_names?.includes(wanted)))
+    : undefined;
+  const meantId = meant?.id;
+  useEffect(() => {
+    if (!meantId) return;
+    setOpen(meantId);
+    showKept(meantId);
+  }, [target, meantId]);
 
   const bringIn = async (files: File[]) => {
     if (files.length === 0 || !album || progress) return;
@@ -172,7 +191,7 @@ export function Albums({ chatId, albums, onChanged }: AlbumsProps) {
         const here = entry.items.filter((item) => !item.gone_since).length;
         const isPart = entry.told !== undefined && !entry.whole;
         return (
-          <div key={entry.id} className="cabinet-row">
+          <div key={entry.id} id={`kept-${entry.id}`} className="cabinet-row">
             <button
               type="button"
               className="album-title"
@@ -203,19 +222,33 @@ export function Albums({ chatId, albums, onChanged }: AlbumsProps) {
 }
 
 /** The notes of a chat, the newest first. */
-export function Notes({ chatId, notes }: { chatId: string; notes: Note[] }) {
+export function Notes({
+  chatId,
+  notes,
+  target,
+}: {
+  chatId: string;
+  notes: Note[];
+  target: KeptTarget | null;
+}) {
+  const meantId = target ? findNote(notes, target)?.id : undefined;
+  useEffect(() => {
+    if (meantId) showKept(meantId);
+  }, [target, meantId]);
   return [...notes]
     .reverse()
-    .map((note) => <NoteRow key={note.id} chatId={chatId} note={note} />);
+    .map((note) => (
+      <NoteRow key={note.id} chatId={chatId} note={note} isMeant={note.id === meantId} />
+    ));
 }
 
-function NoteRow({ chatId, note }: { chatId: string; note: Note }) {
+function NoteRow({ chatId, note, isMeant }: { chatId: string; note: Note; isMeant: boolean }) {
   const { t } = useApp();
   const [showEarlier, setShowEarlier] = useState(false);
   const earlier = note.earlier_texts ?? [];
   const items = note.items ?? [];
   return (
-    <div className="cabinet-row">
+    <div id={`kept-${note.id}`} className={`cabinet-row ${isMeant ? 'meant' : ''}`}>
       <div style={{ fontWeight: 600 }}>{note.author}</div>
       <div className="cabinet-row-meta">{formatTimestamp(note.at)}</div>
       {note.gone_since && <Gone />}

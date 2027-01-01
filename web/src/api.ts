@@ -53,6 +53,8 @@ export interface SystemStatus {
   video_count: number;
   file_count: number;
   sticker_count: number;
+  /** Albums and notes of all chats; the photos in them are not in the counts above. */
+  kept?: { albums: number; album_items: number; notes: number };
   storage: StorageBreakdown;
   avatar_ids: string[];
   line_pc_installed: boolean;
@@ -348,6 +350,17 @@ export interface SearchHit {
   chat_title: string;
 }
 
+/** A note that was found by a search. */
+export interface NoteHit {
+  chat_id: string;
+  chat_title: string;
+  note_id: string;
+  author: string;
+  at: string;
+  /** The note, or else what it said before or a comment on it. */
+  text: string;
+}
+
 export interface ImportResult {
   chat_id: string;
   chat_title: string;
@@ -464,6 +477,8 @@ export interface LineAppStatus {
   available: boolean;
   /** Whether LINE on this computer can stay behind the other windows (a Mac). */
   background?: boolean;
+  /** Whether there is a LINE app for this computer to read at all: not on Linux. */
+  computer?: boolean;
   running: boolean;
   /** Whether the run stands still because a pause was asked for. */
   paused?: boolean;
@@ -885,6 +900,13 @@ export const api = {
     if (dateFrom) params.set('date_from', dateFrom);
     if (dateTo) params.set('date_to', dateTo);
     return apiFetch<SearchHit[]>(`/api/search?${params.toString()}`);
+  },
+  searchNotes: (q: string, chatId?: string, dateFrom?: string, dateTo?: string) => {
+    const params = new URLSearchParams({ q });
+    if (chatId) params.set('chat_id', chatId);
+    if (dateFrom) params.set('date_from', dateFrom);
+    if (dateTo) params.set('date_to', dateTo);
+    return apiFetch<NoteHit[]>(`/api/search/notes?${params.toString()}`);
   },
   exportHtml: (chatId: string, selfSender?: string) => {
     const params = new URLSearchParams();

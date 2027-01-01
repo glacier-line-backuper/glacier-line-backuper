@@ -1,20 +1,22 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useState } from 'react';
 import {
-  api,
   BackupSource,
+  CollectorConfig,
   CollectorStatus,
   LineAppDevice,
   LineAppMethod,
   LineAppRun,
-  LineAppStatus,
 } from '../../api';
 import { useApp } from '../../AppContext';
 import { CollectorController } from '../../hooks/useCollector';
+import { LineAppController } from '../../hooks/useLineApp';
 import { formatTimestamp } from '../../lib/format';
+import { sourcesOf, sourcesPatch } from '../../lib/sources';
 
 interface SourceCardProps {
   collector: CollectorStatus;
   collectorCtl: CollectorController;
+  lineApp: LineAppController;
 }
 
 const row = {
@@ -26,16 +28,20 @@ const row = {
   marginTop: 10,
 } as const;
 
+export const ANDROID_ONLY = {
+  line_app_device: 'android',
+  line_app_devices: [],
+} satisfies Partial<CollectorConfig>;
+
 /** Where automatic backups come from: LINE's Chrome extension, or the LINE app itself. */
 export function SourceCard({
   collector,
   collectorCtl: { updateConfig },
+  lineApp: { status, sync, steer: steerRun },
 }: SourceCardProps) {
   const { t } = useApp();
   const cfg = collector.config;
-  const sources: BackupSource[] = cfg.sources?.length
-    ? cfg.sources
-    : [cfg.source ?? 'chrome_extension'];
+  const sources = sourcesOf(cfg);
   const devices: LineAppDevice[] = cfg.line_app_devices?.length
     ? cfg.line_app_devices
     : [cfg.line_app_device ?? 'computer'];
@@ -44,43 +50,30 @@ export function SourceCard({
   // What is offered goes by the phone as soon as one is read: it can do more.
   const device: LineAppDevice = withAndroid ? 'android' : 'computer';
   const method: LineAppMethod = cfg.line_app_method ?? 'auto';
-  const [status, setStatus] = useState<LineAppStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [serial, setSerial] = useState(cfg.line_app_android_serial ?? '');
   const [recognizer, setRecognizer] = useState(cfg.line_app_recognizer ?? '');
   const fromApp = sources.includes('line_app');
   const fromChrome = sources.includes('chrome_extension');
+  const nowhere = status?.computer === false && devices.includes('computer');
   // Sources are ticked on and off; the last one stays.
   const toggle = (source: BackupSource) => {
     const next = sources.includes(source)
       ? sources.filter((s) => s !== source)
       : [...sources, source];
     if (next.length === 0) return;
-    // The LINE app first: older settings know one source only.
-    const first = next.includes('line_app') ? 'line_app' : next[0];
-    void updateConfig({ sources: next, source: first });
+    void updateConfig({
+      ...sourcesPatch(next),
+      // Where there is no LINE app to read, it is an Android device that is meant.
+      ...(source === 'line_app' && nowhere ? ANDROID_ONLY : {}),
+    });
   };
   const running = status?.running ?? false;
-
-  const refresh = useCallback(async () => {
-    try {
-      setStatus(await api.getLineAppStatus());
-    } catch {
-      // The status is shown when it can be had; the card works without it.
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!fromApp) return;
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), running ? 2000 : 15000);
-    return () => window.clearInterval(timer);
-  }, [fromApp, running, refresh]);
 
   const backUpNow = async (unchecked = false) => {
     setError(null);
     try {
-      setStatus(await api.syncLineApp(unchecked));
+      await sync(unchecked);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -97,7 +90,7 @@ export function SourceCard({
   const steer = async (what: 'pause' | 'resume' | 'stop') => {
     setError(null);
     try {
-      setStatus(await api.steerLineApp(what));
+      await steerRun(what);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -159,7 +152,7 @@ export function SourceCard({
   const run = status?.run ?? null;
 
   return (
-    <div className="card" style={{ marginBottom: 16 }}>
+    <div id="backup-source" className="card" style={{ marginBottom: 16 }}>
       <h3 style={{ marginTop: 0, marginBottom: 4 }}>{t.sourceTitle}</h3>
       <p style={{ fontSize: 13, color: 'var(--text-muted)', margin: 0 }}>{t.importAdvice}</p>
       <div style={row}>
@@ -198,9 +191,9 @@ export function SourceCard({
                 });
               }}
             >
-              <option value="computer">{t.sourceDeviceComputer}</option>
+              <option value="computer" disabled={status?.computer === false}>{t.sourceDeviceComputer}</option>
               <option value="android">{t.sourceDeviceAndroid}</option>
-              <option value="both">{t.sourceDeviceBoth}</option>
+              <option value="both" disabled={status?.computer === false}>{t.sourceDeviceBoth}</option>
             </select>
             {device === 'android' && (
               <input
@@ -218,6 +211,11 @@ export function SourceCard({
               />
             )}
           </div>
+          {nowhere && (
+            <p role="alert" style={{ color: 'var(--danger, #c0392b)', fontSize: 13, margin: '8px 0 0' }}>
+              {t.sourceComputerNotHere}
+            </p>
+          )}
           {devices.map((which) => (
             <fieldset key={which} className="method-set">
               <legend>

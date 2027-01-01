@@ -2,6 +2,7 @@ import { api, CollectorStatus } from '../../api';
 import { useApp } from '../../AppContext';
 import { CollectorController } from '../../hooks/useCollector';
 import { formatTimestamp } from '../../lib/format';
+import { sourcesOf } from '../../lib/sources';
 
 interface ScheduleCardProps {
   collector: CollectorStatus;
@@ -15,6 +16,8 @@ export function ScheduleCard({
 }: ScheduleCardProps) {
   const { t } = useApp();
   const cfg = collector.config;
+  // Stickers, media and the browser are matters of the Chrome extension alone.
+  const fromChrome = sourcesOf(cfg).includes('chrome_extension');
   const saveStickers = cfg.save_stickers ?? true;
   const dlThumbs = cfg.auto_download_thumbnails ?? true;
   const dlImages = cfg.auto_download_images ?? true;
@@ -71,118 +74,122 @@ export function ScheduleCard({
         </select>
       </div>
 
-      <div style={{ marginTop: 12 }}>
-        <label
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 8,
-            fontSize: 14,
-            cursor: 'pointer',
-          }}
-        >
-          <input
-            type="checkbox"
-            checked={saveStickers}
-            onChange={(e) =>
-              void updateConfig({
-                save_stickers: e.target.checked,
-              })
-            }
-          />
-          <span>{t.saveStickersLabel}</span>
-        </label>
-      </div>
-
-      <div style={{ marginTop: 10 }}>
-        <label
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 8,
-            fontSize: 14,
-            cursor: 'pointer',
-          }}
-        >
-          <input
-            type="checkbox"
-            checked={cfg.auto_download_media}
-            onChange={(e) =>
-              void updateConfig({
-                auto_download_media: e.target.checked,
-              })
-            }
-          />
-          <span>{t.autoDownloadMedia}</span>
-        </label>
-
-        {cfg.auto_download_media && (
-          <div
-            style={{
-              marginTop: 8,
-              marginLeft: 24,
-              display: 'flex',
-              flexWrap: 'wrap',
-              alignItems: 'center',
-              gap: 16,
-              fontSize: 13,
-            }}
-          >
-            <span style={{ color: 'var(--text-muted)' }}>
-              {t.autoDownloadCategoriesLabel}
-            </span>
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={dlThumbs}
-                onChange={(e) => void updateConfig({ auto_download_thumbnails: e.target.checked })}
-              />
-              <span>{t.catThumbnail}</span>
-            </label>
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={dlImages}
-                onChange={(e) => void updateConfig({ auto_download_images: e.target.checked })}
-              />
-              <span>{t.catImageOrig}</span>
-            </label>
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={dlVideos}
-                onChange={(e) => void updateConfig({ auto_download_videos: e.target.checked })}
-              />
-              <span>{t.catVideoOrig}</span>
-            </label>
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={dlFiles}
-                onChange={(e) => void updateConfig({ auto_download_files: e.target.checked })}
-              />
-              <span>{t.catFile}</span>
-            </label>
+      {fromChrome && (
+        <>
+          <div style={{ marginTop: 12 }}>
             <label
               style={{
-                display: 'inline-flex',
+                display: 'flex',
                 alignItems: 'center',
-                gap: 6,
-                cursor: saveStickers ? 'pointer' : 'not-allowed',
-                opacity: saveStickers ? 1 : 0.45,
+                gap: 8,
+                fontSize: 14,
+                cursor: 'pointer',
               }}
             >
               <input
                 type="checkbox"
-                disabled={!saveStickers}
-                checked={saveStickers && dlStickers}
-                onChange={(e) => void updateConfig({ auto_download_stickers: e.target.checked })}
+                checked={saveStickers}
+                onChange={(e) =>
+                  void updateConfig({
+                    save_stickers: e.target.checked,
+                  })
+                }
               />
-              <span>{t.catSticker}</span>
+              <span>{t.saveStickersLabel}</span>
             </label>
           </div>
-        )}
-      </div>
+
+          <div style={{ marginTop: 10 }}>
+            <label
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                fontSize: 14,
+                cursor: 'pointer',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={cfg.auto_download_media}
+                onChange={(e) =>
+                  void updateConfig({
+                    auto_download_media: e.target.checked,
+                  })
+                }
+              />
+              <span>{t.autoDownloadMedia}</span>
+            </label>
+
+            {cfg.auto_download_media && (
+              <div
+                style={{
+                  marginTop: 8,
+                  marginLeft: 24,
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  gap: 16,
+                  fontSize: 13,
+                }}
+              >
+                <span style={{ color: 'var(--text-muted)' }}>
+                  {t.autoDownloadCategoriesLabel}
+                </span>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={dlThumbs}
+                    onChange={(e) => void updateConfig({ auto_download_thumbnails: e.target.checked })}
+                  />
+                  <span>{t.catThumbnail}</span>
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={dlImages}
+                    onChange={(e) => void updateConfig({ auto_download_images: e.target.checked })}
+                  />
+                  <span>{t.catImageOrig}</span>
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={dlVideos}
+                    onChange={(e) => void updateConfig({ auto_download_videos: e.target.checked })}
+                  />
+                  <span>{t.catVideoOrig}</span>
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={dlFiles}
+                    onChange={(e) => void updateConfig({ auto_download_files: e.target.checked })}
+                  />
+                  <span>{t.catFile}</span>
+                </label>
+                <label
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    cursor: saveStickers ? 'pointer' : 'not-allowed',
+                    opacity: saveStickers ? 1 : 0.45,
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    disabled={!saveStickers}
+                    checked={saveStickers && dlStickers}
+                    onChange={(e) => void updateConfig({ auto_download_stickers: e.target.checked })}
+                  />
+                  <span>{t.catSticker}</span>
+                </label>
+              </div>
+            )}
+          </div>
+        </>
+      )}
 
       <div style={{ marginTop: 10 }}>
         <label
@@ -205,26 +212,28 @@ export function ScheduleCard({
           />
           <span>{t.preserveUnreadBadge}</span>
         </label>
-        <label
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 8,
-            fontSize: 14,
-            cursor: 'pointer',
-          }}
-        >
-          <input
-            type="checkbox"
-            checked={Boolean(cfg.keep_browser_running)}
-            onChange={(e) =>
-              void updateConfig({
-                keep_browser_running: e.target.checked,
-              })
-            }
-          />
-          <span>{t.keepBrowserRunning}</span>
-        </label>
+        {fromChrome && (
+          <label
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              fontSize: 14,
+              cursor: 'pointer',
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={Boolean(cfg.keep_browser_running)}
+              onChange={(e) =>
+                void updateConfig({
+                  keep_browser_running: e.target.checked,
+                })
+              }
+            />
+            <span>{t.keepBrowserRunning}</span>
+          </label>
+        )}
       </div>
 
       <div

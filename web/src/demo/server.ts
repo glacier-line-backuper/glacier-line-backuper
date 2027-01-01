@@ -7,7 +7,9 @@ import {
   ChatSummary,
   CollectorStatus,
   MediaItem,
+  LineAppStatus,
   MessageRecord,
+  NoteHit,
   SearchHit,
   TrashedChat,
 } from '../api';
@@ -97,6 +99,32 @@ const collector: CollectorStatus = {
     paused_until: null,
   },
 };
+
+/** A backup from the LINE app that finds nothing new, and takes a moment for it. */
+const DEMO_RUN_MS = 4000;
+const lineApp: LineAppStatus = {
+  available: true,
+  computer: true,
+  background: false,
+  running: false,
+  paused: false,
+  run: null,
+  last_success: null,
+};
+
+function startLineApp(): LineAppStatus {
+  const run = { started_at: new Date().toISOString(), chats: 0, messages_added: 0, failed_chats: 0 };
+  lineApp.running = true;
+  lineApp.run = { ...run, total: chats.length, finished_at: null, error: null };
+  setTimeout(() => {
+    const finished_at = new Date().toISOString();
+    lineApp.running = false;
+    lineApp.paused = false;
+    lineApp.run = { ...run, chats: chats.length, finished_at, error: null };
+    lineApp.last_success = finished_at;
+  }, DEMO_RUN_MS);
+  return { ...lineApp };
+}
 
 export class DemoError extends Error {}
 
@@ -193,6 +221,30 @@ function search(query: URLSearchParams): SearchHit[] {
     .slice(0, 200);
 }
 
+function searchNotes(query: URLSearchParams): NoteHit[] {
+  const q = (query.get('q') ?? '').trim().toLowerCase();
+  const chatId = query.get('chat_id');
+  const [from, to] = [query.get('date_from'), query.get('date_to')];
+  if (!q && !from && !to) return [];
+  return chats
+    .filter((chat) => !chatId || chat.info.chat_id === chatId)
+    .flatMap((chat) =>
+      (chat.keepsakes?.notes ?? [])
+        .filter((note) => !from || note.at.slice(0, 10) >= from)
+        .filter((note) => !to || note.at.slice(0, 10) <= to)
+        .flatMap((note) => {
+          const comments = (note.comments ?? []).map((c) => `${c.author}: ${c.text}`);
+          const has = (text: string) => text.toLowerCase().includes(q);
+          const text = has(note.author)
+            ? note.text
+            : [note.text, ...(note.earlier_texts ?? []), ...comments].find(has);
+          if (text === undefined) return [];
+          const { chat_id, title } = chat.info;
+          return { chat_id, chat_title: title, note_id: note.id, author: note.author, at: note.at, text };
+        })
+    );
+}
+
 /** Add a file to an album, as the backend does. */
 function addToAlbum(chat: DemoChat, name: string, filename: string, base64: string) {
   const now = new Date().toISOString();
@@ -233,6 +285,12 @@ function status() {
   const mediaBytes = all.reduce((sum, m) => sum + (m.type === 'sticker' ? 0 : (m.media?.size ?? 0)), 0);
   const jsonl = all.length * 412;
   const stickers = new Set(all.filter((m) => m.type === 'sticker').map((m) => m.media?.path)).size;
+  const albums = chats.flatMap((chat) => chat.keepsakes?.albums ?? []);
+  const kept = {
+    albums: albums.length,
+    album_items: albums.reduce((sum, album) => sum + album.items.length, 0),
+    notes: chats.reduce((sum, chat) => sum + (chat.keepsakes?.notes.length ?? 0), 0),
+  };
   const storage = {
     jsonl_bytes: jsonl,
     media_bytes: mediaBytes,
@@ -253,6 +311,7 @@ function status() {
     video_count: 0,
     file_count: count('file'),
     sticker_count: count('sticker'),
+    kept,
     storage,
     avatar_ids: [],
     line_pc_installed: false,
@@ -355,6 +414,8 @@ export function demoRequest(pathWithQuery: string, method: string, body: unknown
       return mediaItems(query.get('chat_id'));
     case 'GET /search':
       return search(query);
+    case 'GET /search/notes':
+      return searchNotes(query);
     case 'GET /archive':
       return { target_dir: null, auto: false, encrypted: false, months: archiveMonths(), files: [], needs_password: [], remote: null };
     case 'GET /trash':
@@ -366,14 +427,17 @@ export function demoRequest(pathWithQuery: string, method: string, body: unknown
       return {};
     case 'GET /collector/status':
       return collector;
-    case 'GET /line-app/status':
     case 'POST /line-app/sync':
+      return lineApp.running ? { ...lineApp } : startLineApp();
+    case 'GET /line-app/status':
+    case 'POST /line-app/stop':
+      return { ...lineApp };
     case 'POST /line-app/pause':
     case 'POST /line-app/resume':
-    case 'POST /line-app/stop':
-      return { available: false, running: false, paused: false, run: null, last_success: null };
+      lineApp.paused = lineApp.running && path.endsWith('pause');
+      return { ...lineApp };
     case 'GET /collector/chats':
-      return demoRemoteChats(chats);
+      return demoRemoteChats(chats, collector.config);
     case 'POST /collector/config':
       collector.config = data as unknown as CollectorStatus['config'];
       return collector.config;

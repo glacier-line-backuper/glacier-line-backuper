@@ -19,6 +19,7 @@ import { MessageList, ReplyJumpTarget } from '../components/MessageList';
 import { SelfNames } from '../hooks/useSelfNames';
 import { useStoredState } from '../hooks/useStoredState';
 import { errorMessage, formatTimestamp } from '../lib/format';
+import type { KeptTarget } from '../lib/keepsakes';
 import { readBackNote, methodsOf, ReadingView } from '../lib/readings';
 
 const INITIAL_MESSAGES = 300;
@@ -31,6 +32,8 @@ const NEAR_BOTTOM_PX = 80;
 export interface ChatTarget {
   chatId: string;
   seq?: number;
+  /** The albums or the note to show beside it. */
+  kept?: KeptTarget;
   /** The user went for this chat from another page: a narrow window shows it, not the list. */
   asked?: boolean;
 }
@@ -90,6 +93,14 @@ export function ChatsPage({
   const [localHighlightSeq, setLocalHighlightSeq] = useState<number | undefined>(undefined);
   const [mobilePane, setMobilePane] = useState<'list' | 'chat'>(target?.asked ? 'chat' : 'list');
   const [showCabinet, setShowCabinet] = useStoredState('glb.showCabinet', false, sessionStorage);
+  const [kept, setKept] = useState<KeptTarget | null>(null);
+  const openKept = useCallback(
+    (next: KeptTarget) => {
+      setKept(next);
+      setShowCabinet(true);
+    },
+    [setShowCabinet]
+  );
   /** The messages ticked for deletion; `null` when messages are not being picked. */
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string> | null>(null);
   const openChatId = conversation?.info.chat_id;
@@ -125,6 +136,8 @@ export function ChatsPage({
     if (target?.seq !== undefined) {
       setMobilePane('chat');
     }
+    setKept(null);
+    if (target?.kept) openKept(target.kept);
     if (!target) {
       setConversation(null);
       return;
@@ -149,7 +162,7 @@ export function ChatsPage({
     return () => {
       stale = true;
     };
-  }, [target, load]);
+  }, [target, load, openKept]);
 
   // Show what a backup, TXT import, or gap backfill has added without losing the reading position
   // (updating renumbered `seq` values via permanent `aroundId` when viewing older messages).
@@ -521,6 +534,7 @@ export function ChatsPage({
                   onAttach={pickAttachments}
                   onDelete={deleteMessage}
                   onJumpToReply={handleJumpToReply}
+                  onOpenKept={openKept}
                   selectedIds={selectedIds}
                   onToggleSelect={toggleSelected}
                   view={view}
@@ -538,6 +552,8 @@ export function ChatsPage({
                 <Cabinet
                   chatId={conversation.info.chat_id}
                   refreshKey={`${refreshKey}/${mediaCount}`}
+                  target={kept}
+                  onClose={() => setShowCabinet(false)}
                 />
               )}
             </div>

@@ -1,9 +1,10 @@
-import { ExternalLink } from 'lucide-react';
+import { ExternalLink, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api, ChatLinkItem, Keepsakes, MediaItem } from '../api';
 import { useApp } from '../AppContext';
 import { saveMedia } from '../lib/download';
 import { formatBytes, formatTimestamp } from '../lib/format';
+import type { KeptTarget } from '../lib/keepsakes';
 import { mediaFileName, toMediaRef } from '../lib/media';
 import { Albums, Notes } from './Keepsakes';
 import { MediaThumb } from './MediaThumb';
@@ -14,12 +15,18 @@ type CabinetTab = 'photos' | 'files' | 'links' | 'albums' | 'notes';
 interface CabinetProps {
   chatId: string;
   refreshKey: string;
+  /** The albums or the note to show, when the user went for them. */
+  target: KeptTarget | null;
+  onClose: () => void;
 }
 
 /** Side panel with all media, files, links, albums and notes of a chat. */
-export function Cabinet({ chatId, refreshKey }: CabinetProps) {
+export function Cabinet({ chatId, refreshKey, target, onClose }: CabinetProps) {
   const { t, load, download, openChat, openLightbox } = useApp();
-  const [tab, setTab] = useState<CabinetTab>('photos');
+  const [tab, setTab] = useState<CabinetTab>(target?.tab ?? 'photos');
+  useEffect(() => {
+    if (target) setTab(target.tab);
+  }, [target]);
   const [media, setMedia] = useState<MediaItem[]>([]);
   const [links, setLinks] = useState<ChatLinkItem[]>([]);
   const [kept, setKept] = useState<Keepsakes>({ albums: [], notes: [] });
@@ -83,6 +90,16 @@ export function Cabinet({ chatId, refreshKey }: CabinetProps) {
         {tabButton('links', `${t.cabinetLinksTab} (${links.length})`)}
         {tabButton('albums', `${t.cabinetAlbumsTab} (${kept.albums.length})`)}
         {tabButton('notes', `${t.cabinetNotesTab} (${kept.notes.length})`)}
+        {/* In a narrow window the panel covers the button that opened it. */}
+        <button
+          type="button"
+          className="cabinet-tab-btn cabinet-close"
+          aria-label={t.closeBtn}
+          title={t.closeBtn}
+          onClick={onClose}
+        >
+          <X size={14} />
+        </button>
       </div>
 
       <div style={{ flex: 1, overflowY: 'auto', padding: 12 }}>
@@ -93,11 +110,14 @@ export function Cabinet({ chatId, refreshKey }: CabinetProps) {
             key={chatId}
             chatId={chatId}
             albums={kept.albums}
+            target={target}
             onChanged={() => setBroughtIn((n) => n + 1)}
           />
         )}
 
-        {tab === 'notes' && <Notes key={chatId} chatId={chatId} notes={kept.notes} />}
+        {tab === 'notes' && (
+          <Notes key={chatId} chatId={chatId} notes={kept.notes} target={target} />
+        )}
 
         {tab === 'photos' && (
           <div className="cabinet-photos">
