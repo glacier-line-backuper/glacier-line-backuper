@@ -19,6 +19,10 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
+/// What the album is called that has the thumbnails LINE still had as files and of which nothing
+/// tells the message.
+pub const THUMBNAILS_ALBUM: &str = "LINE 留下的縮圖（不知道屬於哪則訊息）";
+
 pub(crate) const KEEPSAKES_FILE: &str = "keepsakes.json";
 
 /// A file of an album or a note as it comes in.
@@ -135,6 +139,51 @@ impl BackupStore {
         })
     }
 
+    /// Keep the thumbnails LINE still has of a chat and of which nothing tells the message, as an
+    /// album in the order they come in. Those `of_messages` are only noted, so that they do not
+    /// get in later either, and what a message of the chat has as its file is not added again.
+    /// What LINE has no more stays. Returns how many are new.
+    pub fn keep_thumbnails(
+        &self,
+        chat_id: &str,
+        files: Vec<KeepsakeFile>,
+        of_messages: &[Vec<u8>],
+        now: DateTime<FixedOffset>,
+    ) -> Result<usize> {
+        let of_messages: Vec<String> = of_messages.iter().map(|b| sha256_hex(b)).collect();
+        let attached: HashSet<String> = self
+            .read_messages_jsonl_on_disk(chat_id)?
+            .into_iter()
+            .filter_map(|message| message.media?.sha256)
+            .collect();
+        self.change_keepsakes(chat_id, |store, dir, kept| {
+            let mut noted: HashSet<String> = kept.thumbnails_of_messages.iter().cloned().collect();
+            for sum in of_messages {
+                if noted.insert(sum.clone()) {
+                    kept.thumbnails_of_messages.push(sum);
+                }
+            }
+            let files: Vec<KeepsakeFile> = (files.into_iter())
+                .filter(|file| {
+                    let sum = sha256_hex(&file.bytes);
+                    !file.bytes.is_empty() && !noted.contains(&sum) && !attached.contains(&sum)
+                })
+                .collect();
+            if files.is_empty() {
+                return Ok(0);
+            }
+            let at = (kept.albums.iter())
+                .position(|album| album.name == THUMBNAILS_ALBUM)
+                .unwrap_or_else(|| new_album(kept, THUMBNAILS_ALBUM, now));
+            let album = &mut kept.albums[at];
+            let before = album.items.len();
+            let folder = format!("media/albums/{}", album.id);
+            store.keep_items(dir, &folder, &mut album.items, files, now)?;
+            album.read_at = now;
+            Ok(album.items.len() - before)
+        })
+    }
+
     /// Add notes, or what has changed in those the backup has. Returns how many are new.
     pub fn keep_notes(
         &self,
@@ -226,6 +275,11 @@ impl BackupStore {
         }
         for note in back.notes {
             add_note(&mut kept, note);
+        }
+        for sum in back.thumbnails_of_messages {
+            if !kept.thumbnails_of_messages.contains(&sum) {
+                kept.thumbnails_of_messages.push(sum);
+            }
         }
         kept.notes.sort_by_key(|note| note.at);
         write_note(&path, &kept, &self.cipher)

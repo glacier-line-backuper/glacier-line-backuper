@@ -804,7 +804,7 @@ fn sync_covered(args: SyncArgs) -> Result<()> {
 }
 
 fn sync(args: SyncArgs, control: std::sync::Arc<glb_line_reader::control::Control>) -> Result<()> {
-    use glb_line_reader::line::{Chat, Chats, ChatsOptions};
+    use glb_line_reader::line::{Chat, ChatPictures, Chats, ChatsOptions, Over};
     let SyncArgs {
         out,
         days,
@@ -869,6 +869,8 @@ fn sync(args: SyncArgs, control: std::sync::Arc<glb_line_reader::control::Contro
     // The clock of the device the app runs on, where that is not this computer: the times in
     // what is read off it are that device's.
     let clock = std::cell::Cell::new(None::<i32>);
+    // What the photos of the chats look like, for the files LINE has of them.
+    let shown = std::cell::RefCell::new(Vec::new());
     let mut take = |chat: Chat| -> Result<()> {
         number += 1;
         match chat {
@@ -904,13 +906,14 @@ fn sync(args: SyncArgs, control: std::sync::Arc<glb_line_reader::control::Contro
                     );
                 }
             }
-            Chat::Read(transcript) => {
-                hand_over(
-                    &out,
-                    &format!("chat-{number:04}.json"),
-                    &transcript,
-                    clock.get(),
-                )?;
+            Chat::Read(mut transcript) => {
+                let name = format!("chat-{number:04}.json");
+                shown.borrow_mut().push(ChatPictures {
+                    transcript: name.clone(),
+                    title: transcript.title.clone(),
+                    pictures: std::mem::take(&mut transcript.pictured),
+                });
+                hand_over(&out, &name, &transcript, clock.get())?;
             }
             Chat::Failed { title, why, method } => {
                 report(
@@ -1052,6 +1055,32 @@ fn sync(args: SyncArgs, control: std::sync::Arc<glb_line_reader::control::Contro
         }));
     }
     let read = reader.read_all(take)?;
+    // What LINE has of these chats beside the messages that were read.
+    let mut folders = None;
+    if android && !no_media && reader.why_over() != Over::Stopped {
+        match reader.thumbnails_kept(&shown.borrow()) {
+            Ok(kept) => {
+                folders = Some((kept.folders, kept.left_out));
+                for (at, chat) in kept.chats.iter().enumerate() {
+                    let name = format!("thumbnails-{:04}.json", at + 1);
+                    let partial = out.join(format!("{name}.part"));
+                    std::fs::write(&partial, serde_json::to_vec(chat)?)?;
+                    std::fs::rename(&partial, out.join(&name))?;
+                    // (An event of its own: a server that does not know it passes over it.)
+                    report(
+                        "thumbnails",
+                        serde_json::json!({
+                            "file": name,
+                            "title": chat.title,
+                            "transcript": chat.transcript,
+                            "files": chat.files.len(),
+                        }),
+                    );
+                }
+            }
+            Err(error) => eprintln!("LINE's thumbnails were not taken: {error:#}"),
+        }
+    }
     report(
         "finished",
         serde_json::json!({
@@ -1066,6 +1095,8 @@ fn sync(args: SyncArgs, control: std::sync::Arc<glb_line_reader::control::Contro
             "whole_list": reader.whole_list(),
             "ended": reader.why_over(),
             "line_is_full": reader.line_is_full(),
+            "thumbnail_folders": folders.map(|f| f.0),
+            "thumbnail_folders_left_out": folders.map(|f| f.1),
         }),
     );
     Ok(())

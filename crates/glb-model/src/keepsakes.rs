@@ -70,6 +70,10 @@ pub struct Keepsakes {
     pub albums: Vec<Album>,
     #[serde(default)]
     pub notes: Vec<Note>,
+    /// The sums of the thumbnails LINE kept as files whose message is known: they are not among
+    /// those without one, also where the message has a better picture.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thumbnails_of_messages: Vec<String>,
 }
 
 /// How many albums and notes all chats have together.

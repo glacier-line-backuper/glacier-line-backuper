@@ -39,7 +39,7 @@ LINE 擴充功能的畫面結構可能隨版本改變。讀取畫面用的選擇
 │   ├── readings.json             哪個來源在何時讀過、讀到哪裡、哪裡可能缺漏
 │   ├── screens/…                 保留下來的讀取畫面（選用）
 │   ├── media/YYYY/MM/…           原始媒體檔
-│   ├── keepsakes.json            相簿與記事本（LINE 不再顯示的也留著，只加上標記）
+│   ├── keepsakes.json            相簿、記事本與對不到訊息的縮圖（LINE 不再顯示的也留著，只加上標記）
 │   ├── media/albums/…、notes/…   相簿與記事本的照片和影片
 │   └── purged.json               已永久刪除訊息的指紋，每個來源的說法各一（避免再次備份回來）
 ├── stickers/…                    去重後共用的貼圖

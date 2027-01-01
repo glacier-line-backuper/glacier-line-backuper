@@ -9,6 +9,7 @@ mod runs;
 mod thumbs;
 
 pub use chats::*;
+pub use thumbs::{ChatPictures, Collected, Leftover, Leftovers, Pictured};
 
 use crate::control::Control;
 use crate::keep::{Keeper, Shots};
@@ -1791,6 +1792,10 @@ pub struct Transcript {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screens: Option<String>,
     pub lines: Vec<Line>,
+    /// What its photos and videos look like on screen, by which the app's own files of them are
+    /// known. Not written anywhere.
+    #[serde(skip)]
+    pub pictured: Vec<Pictured>,
 }
 
 pub const FORMAT: &str = "glb-line-transcript/2";
@@ -2576,7 +2581,7 @@ impl<'a> Reader<'a> {
         let placed = self.placed.take();
         if let (Some(mut pictures), Some((_, rows))) = (self.pictures.take(), &placed) {
             pictures.take_files(&mut *self.screen);
-            pictures.hand_over(&mut transcript.lines, rows);
+            transcript.pictured = pictures.hand_over(&mut transcript.lines, rows);
         }
         if let (Some(keeper), Some((shots, rows))) = (&mut self.keeper, placed) {
             // Where the app tells which part of a row is the picture, none is guessed.
@@ -2934,6 +2939,7 @@ impl<'a> Reader<'a> {
                 kind: None,
                 screens: None,
                 lines,
+                pictured: Vec::new(),
             });
         }
 
@@ -3364,6 +3370,7 @@ impl<'a> Reader<'a> {
             kind: None,
             screens: None,
             lines,
+            pictured: Vec::new(),
         })
     }
 
@@ -3917,6 +3924,7 @@ mod tests {
             kind: None,
             screens: None,
             lines: vec![line("one\ntwo", true), line("three", false)],
+            pictured: Vec::new(),
         };
         assert_eq!(
             as_export(&transcript, "me"),
@@ -3980,6 +3988,7 @@ mod tests {
             kind: None,
             screens: None,
             lines: to_lines(entries, None, day, "Alice"),
+            pictured: Vec::new(),
         };
         // The JSON keeps every line, and says no time where LINE shows none.
         let json = serde_json::to_value(&transcript).unwrap();

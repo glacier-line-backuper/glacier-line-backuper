@@ -15,7 +15,7 @@ use glb_model::{
     MessageType, Reading, ReadingGap, ReadingMethod, ReadingPlatform, ReadingRun, ReadingSource,
     Sender, TimestampPrecision, UNKNOWN_SENDER_ID, Untold,
 };
-use glb_store::{BackupStore, ChatMatch, MediaUpload};
+use glb_store::{BackupStore, ChatMatch, KeepsakeFile, MediaUpload};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -712,6 +712,8 @@ pub(super) struct Taken {
     pub(super) left_out: usize,
     /// The chat was read back to where it was read before, and none of that is in the backup.
     pub(super) not_met: bool,
+    /// The chat of the backup it went to.
+    pub(super) chat_id: Option<String>,
 }
 
 /// The pictures of the screen that the lines of a transcript name, from its folder.
@@ -819,6 +821,7 @@ pub(super) async fn take_in(
                 left_out: result.left_out_count,
                 not_met: transcript.ended.as_deref() == Some("since")
                     && result.duplicate_count == 0,
+                chat_id: Some(result.chat_id),
             })
         }
         // Pictures of the photos of the chat that was handed over just before: nothing to
@@ -838,6 +841,54 @@ pub(super) async fn take_in(
         }
         other => bail!("the reader handed over something unknown: {other}"),
     }
+}
+
+/// Thumbnails LINE keeps as files of a chat that was handed over before. Those of no message
+/// that was read go into an album: nothing tells their message, or their day.
+#[derive(Deserialize)]
+struct Thumbnails {
+    #[serde(default)]
+    files: Vec<ThumbnailFile>,
+}
+
+#[derive(Deserialize)]
+struct ThumbnailFile {
+    file: String,
+    #[serde(default)]
+    of_message: bool,
+}
+
+/// Returns how many are new in the backup.
+pub(super) async fn take_thumbnails(
+    state: &AppState,
+    out: &Path,
+    event: &Event,
+    chat_id: &str,
+) -> Result<usize> {
+    let name = plain_name(event.file.as_deref().context("the reader named no file")?)?;
+    let told: Thumbnails = serde_json::from_slice(&tokio::fs::read(out.join(name)).await?)?;
+    let (mut files, mut of_messages) = (Vec::new(), Vec::new());
+    for one in told.files {
+        let path = out.join(plain_name(&one.file)?);
+        let Ok(bytes) = tokio::fs::read(&path).await else {
+            continue;
+        };
+        let _ = tokio::fs::remove_file(&path).await;
+        if one.of_message {
+            of_messages.push(bytes);
+        } else {
+            files.push(KeepsakeFile {
+                filename: one.file,
+                bytes,
+            });
+        }
+    }
+    let id = chat_id.to_string();
+    let now = Local::now().fixed_offset();
+    state
+        .with_store(move |store| store.keep_thumbnails(&id, files, &of_messages, now))
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))
 }
 
 #[cfg(test)]

@@ -1039,6 +1039,8 @@ chat() {
 }
 if [ -f HERE/finish ]; then
   cp HERE/t3.json "$out/t3.json"; cp HERE/t3.json "$out/t3-again.json"
+  for n in 1 2 3; do [ -f HERE/thumb-$n ] && cp HERE/thumb-$n "$out/t3-thumb-$n.jpg"; done
+  printf '{"format":"glb-line-thumbnails/1","files":[{"file":"t3-thumb-1.jpg","of_message":true},{"file":"t3-thumb-2.jpg","of_message":false},{"file":"t3-thumb-3.jpg","of_message":false}]}' > "$out/thumbnails.json"
   echo known > "$state"
   cat HERE/finish; exit 0
 fi
@@ -1236,6 +1238,45 @@ exit 1
     let chats: Vec<Value> = parse(app.get("/api/chats").await).await;
     let of_t3 = chats.iter().find(|chat| chat["title"] == "T3").unwrap();
     assert_eq!(of_t3["coverage"]["whole"], true, "{}", of_t3["coverage"]);
+
+    // LINE has thumbnails of T3 as files: those of no message that was read go into an album,
+    // once, and stay when the device has them no more. Of a chat that did not come in they
+    // are not taken.
+    for n in 1..=3u8 {
+        let picture = [b"\xff\xd8\xff".as_slice(), &[n; 9]].concat();
+        std::fs::write(folder.join(format!("thumb-{n}")), picture).unwrap();
+    }
+    let thumbnails = |of: &str| {
+        format!(
+            r#"{{"event":"thumbnails","file":"thumbnails.json","transcript":"{of}.json","title":"T3"}}"#
+        )
+    };
+    let finished =
+        r#"{"event":"finished","chats":1,"thumbnail_folders":4,"thumbnail_folders_left_out":3}"#;
+    for (of, gone, added, items) in [
+        ("t9", None, 0, 0),
+        ("t3", None, 2, 2),
+        ("t3", None, 0, 2),
+        ("t3", Some(2), 0, 2),
+    ] {
+        if let Some(gone) = gone {
+            std::fs::remove_file(folder.join(format!("thumb-{gone}"))).unwrap();
+        }
+        let said = format!("{}\n{}\n{finished}\n", chat("t3"), thumbnails(of));
+        std::fs::write(folder.join("finish"), said).unwrap();
+        let run = run_with(json!({ "unchecked": true })).await;
+        assert_eq!(run["error"], Value::Null);
+        assert_eq!(
+            (&run["files_added"], &run["failed_chats"]),
+            (&json!(added), &json!(0))
+        );
+        let kept: Value = parse(app.get(&format!("/api/chats/{id}/keepsakes")).await).await;
+        let here = kept["albums"].as_array().unwrap().iter();
+        let here: usize = here.map(|a| a["items"].as_array().unwrap().len()).sum();
+        assert_eq!(here, items);
+    }
+    let finished = format!("{}\n{}\n", chat("t3"), r#"{"event":"finished","chats":1}"#);
+    std::fs::write(folder.join("finish"), finished).unwrap();
 
     let remove = async |id: &str| {
         let uri = format!("/api/chats/{id}");

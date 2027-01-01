@@ -4,7 +4,7 @@
 //! pictured there. What LINE saves itself takes the place of either.
 
 use super::chats::stands_for;
-use super::thumbs::{self, Looks, Wanted};
+use super::thumbs::{self, Looks, Pictured, Wanted};
 use super::{Entry, Line, Media, Seen};
 use crate::keep::Shown;
 use crate::ui::{Frame, InView, Opened, Screen};
@@ -358,8 +358,10 @@ impl Pictures {
     }
 
     /// Hand the pictures over with the lines they are of, whose places in the chat `rooms` are.
-    /// What is of no line (of a day that was not wanted) goes.
-    pub(super) fn hand_over(&mut self, lines: &mut [Line], rooms: &[(f64, f64)]) {
+    /// What is of no line (of a day that was not wanted) goes. Returns what the photos and videos
+    /// look like, those of no line as well.
+    pub(super) fn hand_over(&mut self, lines: &mut [Line], rooms: &[(f64, f64)]) -> Vec<Pictured> {
+        let mut pictured_ones = Vec::new();
         for had in std::mem::take(&mut self.had) {
             let line = lines.iter_mut().zip(rooms).find(|(line, room)| {
                 line.media.is_none()
@@ -369,6 +371,16 @@ impl Pictures {
                         (top - room.0).abs() < 1.0 && (bottom - room.1).abs() < 1.0
                     })
             });
+            if let Some((looks, ratio)) = had.looks {
+                pictured_ones.push(Pictured {
+                    wanted: Wanted {
+                        looks,
+                        ratio,
+                        video: had.kind == "video",
+                    },
+                    day: line.as_ref().map(|(line, _)| line.date),
+                });
+            }
             let file = had.file.file_name().map(|n| n.to_string_lossy());
             match (line, file) {
                 (Some((line, _)), Some(file)) => {
@@ -402,6 +414,7 @@ impl Pictures {
                 none.collect::<Vec<_>>()
             );
         }
+        pictured_ones
     }
 }
 

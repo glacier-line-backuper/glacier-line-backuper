@@ -380,3 +380,37 @@ fn albums_are_counted_and_notes_are_found_by_a_search() {
     assert!(find(of("公園")).is_empty());
     assert_eq!(store.keepsake_counts().unwrap(), Default::default());
 }
+
+#[test]
+fn thumbnails_without_a_message_are_kept_once_and_stay() {
+    let (_dir, store, id) = store_with_chat();
+    let now = at("2027-01-01T10:00:00+08:00");
+    let bytes = |n: u8| [b"\xff\xd8\xff".as_slice(), &[n; 9]].concat();
+    let files = |of: &[u8]| -> Vec<KeepsakeFile> {
+        (of.iter())
+            .map(|n| KeepsakeFile {
+                filename: format!("{n}.jpg"),
+                bytes: bytes(*n),
+            })
+            .collect()
+    };
+    // Of 9 the message is known, which has a better picture.
+    let kept = store.keep_thumbnails(&id, files(&[1, 2, 3]), &[bytes(9)], now);
+    assert_eq!(kept.unwrap(), 3);
+    // The same again: nothing is new, also where this time nothing tells of whom 9 is.
+    let kept = store.keep_thumbnails(&id, files(&[1, 2, 3, 9]), &[], now);
+    assert_eq!(kept.unwrap(), 0);
+    // 1 is gone from the device, 4 is new.
+    let kept = store.keep_thumbnails(&id, files(&[2, 3, 4]), &[], now);
+    assert_eq!(kept.unwrap(), 1);
+    let all = store.keepsakes(&id).unwrap();
+    let [album] = all.albums.as_slice() else {
+        panic!("{all:?}")
+    };
+    assert_eq!(album.name, crate::THUMBNAILS_ALBUM);
+    let sums: Vec<&str> = album.items.iter().map(|i| i.sha256.as_str()).collect();
+    assert_eq!(sums, [1, 2, 3, 4].map(|n| crate::sha256_hex(&bytes(n))));
+    let chat = store.chat_dir(&id);
+    assert!(album.items.iter().all(|i| chat.join(&i.path).is_file()));
+    assert!(album.items.iter().all(|i| i.gone_since.is_none()));
+}

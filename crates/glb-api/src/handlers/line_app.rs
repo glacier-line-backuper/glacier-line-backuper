@@ -5,7 +5,7 @@
 //! the same messages are recognised whichever way they came.
 
 use super::line_version::{self, Outcome, VersionCheck};
-use super::transcripts::{Folders, take_in};
+use super::transcripts::{Folders, take_in, take_thumbnails};
 use crate::AppState;
 use crate::error::ApiError;
 use anyhow::{Context, Result, bail};
@@ -276,6 +276,15 @@ pub(super) struct Event {
     /// that was read already.
     #[serde(default)]
     not_told_apart: usize,
+    /// With `thumbnails`: the file name of the transcript of the chat they are of.
+    #[serde(default)]
+    transcript: Option<String>,
+    /// With `finished`: how many folders of thumbnails LINE has on the device, and how many of
+    /// them are of no chat for certain and were left out.
+    #[serde(default)]
+    thumbnail_folders: Option<usize>,
+    #[serde(default)]
+    thumbnail_folders_left_out: Option<usize>,
     /// With `finished`: what ended the run (`done`, `enough`, `stopped`, `full`).
     #[serde(default)]
     ended: Option<String>,
@@ -605,6 +614,8 @@ async fn run_device(
         // How many chats each way of reading handed over: read in several ways, a chat comes
         // once for each of them and is still one chat.
         let mut by_way: HashMap<Option<String>, usize> = HashMap::new();
+        // The chats of this run in the backup, by the names of their transcripts.
+        let mut handed: HashMap<String, String> = HashMap::new();
         let chats_before = line_app.lock().run.as_ref().map_or(0, |run| run.chats);
         loop {
             let line = tokio::select! {
@@ -626,6 +637,21 @@ async fn run_device(
             let Ok(event) = serde_json::from_str::<Event>(&line) else {
                 continue;
             };
+            if event.event == "thumbnails" {
+                // (None for a chat that is not to be backed up.)
+                let chat = event.transcript.as_ref().and_then(|name| handed.get(name));
+                let Some(chat) = chat else { continue };
+                match take_thumbnails(state, &folder, &event, chat).await {
+                    Ok(added) => {
+                        let mut status = line_app.lock();
+                        status.run.get_or_insert_with(Run::default).files_added += added;
+                    }
+                    Err(error) => {
+                        tracing::warn!("LINE's thumbnails of a chat were not stored: {error:#}");
+                    }
+                }
+                continue;
+            }
             if event.event != "chat" {
                 let mut guard = line_app.lock();
                 let status = &mut *guard;
@@ -660,6 +686,14 @@ async fn run_device(
                         run.chats_silent += event.nothing_shown;
                         // Those that were told of one by one are among them.
                         run.chats_not_read = run.chats_not_read.max(failed_then + event.failed);
+                        if let (Some(all), Some(left)) =
+                            (event.thumbnail_folders, event.thumbnail_folders_left_out)
+                        {
+                            tracing::info!(
+                                "Folders of LINE's thumbnails: {all}, {left} of them of no chat \
+                                 for certain and left out"
+                            );
+                        }
                     }
                     _ => {}
                 }
@@ -685,6 +719,9 @@ async fn run_device(
             let run = status.run.get_or_insert_with(Run::default);
             match taken {
                 Ok(taken) => {
+                    if let (Some(file), Some(chat)) = (event.file.clone(), taken.chat_id) {
+                        handed.insert(file, chat);
+                    }
                     // Pictures belong to a chat that was counted already.
                     if !pictures {
                         *by_way.entry(event.method.clone()).or_default() += 1;

@@ -667,6 +667,12 @@ impl<'a> Chats<'a> {
         self.nothing_shown.len()
     }
 
+    /// The thumbnails the app keeps as files of the chats this run read, whose pictures are
+    /// `chats`, put into the folder of the transcripts.
+    pub fn thumbnails_kept(&mut self, chats: &[super::ChatPictures]) -> Result<super::Collected> {
+        super::thumbs::collect(self.screen, chats, &self.options.folder)
+    }
+
     /// What ended the run.
     pub fn why_over(&self) -> Over {
         self.why_over

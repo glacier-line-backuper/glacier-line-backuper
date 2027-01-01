@@ -22,7 +22,7 @@ pub use archive::{
 };
 pub use canonical::{atomic_write, sanitize_filename, sanitize_path_segment};
 pub use data_export::{DataExportFormat, DateRange};
-pub use keepsakes::{AlbumRead, KeepsakeFile, NoteRead};
+pub use keepsakes::{AlbumRead, KeepsakeFile, NoteRead, THUMBNAILS_ALBUM};
 pub use media::MediaUpload;
 pub use query::{MessageWindow, SearchFilter};
 pub use readings::ChatMatch;
