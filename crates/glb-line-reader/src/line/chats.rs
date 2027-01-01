@@ -1733,7 +1733,14 @@ impl<'a> Chats<'a> {
     fn read_chat(&mut self, row: &ChatRow, number: usize) -> Result<Vec<Chat>> {
         self.anew = false;
         self.open(row)?;
-        let (title, list) = self.wait_for_chat(row)?;
+        let (title, list) = match self.wait_for_chat(row) {
+            // LINE may miss a click, as while it is busy with something else: once more.
+            Err(_) if self.shown.is_some() => {
+                self.open_again(row)?;
+                self.wait_for_chat(row)?
+            }
+            opened => opened?,
+        };
         self.screen.reading_chat(&title);
         let mut readings = Vec::new();
         if self.options.saving != Saving::Never {

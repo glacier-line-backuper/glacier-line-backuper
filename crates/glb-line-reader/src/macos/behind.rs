@@ -13,21 +13,16 @@
 //! followed, and a reading ends where another chat was opened.
 
 use super::{
-    AX_VALUE_POINT, AX_VALUE_SIZE, AXUIElementCreateApplication, CFBooleanGetValue,
-    CGEventPostToPid, CGEventSetIntegerValueField, CGEventSetLocation, Cf, CfRef, MacLine,
-    OnScreen, Pair, all_windows, app_in_front, attribute, pair_attribute, set_flag, strokes,
-    text_attribute,
+    AX_VALUE_POINT, AX_VALUE_SIZE, CFBooleanGetValue, CGEventCreateMouseEvent, CGEventPostToPid,
+    CGEventSetIntegerValueField, CGEventSetLocation, Cf, CfRef, FIELD_WINDOW_THAT_CAN_HANDLE,
+    FIELD_WINDOW_UNDER_POINTER, MacLine, OnScreen, Pair, all_windows, app_in_front, attribute,
+    pair_attribute, set_flag, strokes, text_attribute,
 };
 use crate::line::{Window, strip_member_count};
 use crate::ui::{Frame, Node, Role, Screen};
 use anyhow::{Context, Result, bail};
 use std::ffi::{c_char, c_void};
-use std::time::{Duration, Instant};
-
-#[link(name = "CoreGraphics", kind = "framework")]
-unsafe extern "C" {
-    fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
-}
+use std::time::Duration;
 
 unsafe extern "C" {
     fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
@@ -35,11 +30,17 @@ unsafe extern "C" {
 
 /// The field of an event that holds the number of the window it is for.
 const FIELD_WINDOW: u32 = 51;
-/// How long after a press LINE may still come to the front for it.
-const COMES_FORWARD: Duration = Duration::from_millis(900);
-/// So long no key was pressed before something in LINE is, and so long that is waited for.
-const HANDS_OFF: f64 = 1.2;
-const WAITS_FOR_HANDS: Duration = Duration::from_secs(120);
+/// Of a click: which one in a row it is.
+const FIELD_CLICKS: u32 = 1;
+const LEFT_DOWN: u32 = 1;
+const LEFT_UP: u32 = 2;
+/// Less than so much of something in view is not clicked.
+const LEAST_TO_CLICK: f64 = 16.0;
+/// A row of which at least so much is in view is clicked where it stands.
+const SEEN_ENOUGH: f64 = 0.6;
+/// How much further than needed the list is turned to get a row into view, and how often.
+const INTO_VIEW: f64 = 20.0;
+const TURNS_INTO_VIEW: usize = 3;
 /// How often a look is taken again because the window moved or was drawn anew meanwhile.
 const LOOKS: usize = 5;
 
@@ -120,6 +121,14 @@ impl MacLine {
             .flatten()
     }
 
+    /// The window on the screen that is read, which holds `part`.
+    fn window_around(&self, part: Frame) -> Option<OnScreen> {
+        let own = self.window_behind().map(|window| frame_of(window.0));
+        let all = all_windows();
+        let ours = all.into_iter().filter(|window| window.process == self.pid);
+        window_of(ours.collect(), part, own)
+    }
+
     /// Get LINE's window ready to be read where it is.
     pub(super) fn begin_behind(&mut self) -> Result<()> {
         let window = self.main_window()?;
@@ -153,36 +162,120 @@ impl MacLine {
         Ok(false)
     }
 
-    /// Press something in LINE and leave the user's app in front. LINE comes to the front a
-    /// moment after a chat is opened in it, so it is waited for, and the app that was there is
-    /// given its place back. An app the user turns to meanwhile, LINE as well if it was in front
-    /// before, is left alone.
+    /// Click something in LINE, in events for LINE alone as in [`MacLine::turn`]: the pointer
+    /// stays where it is and LINE behind the other windows. (Asked to press a chat through the
+    /// accessibility interface, LINE opens it and comes to the front by itself.)
     pub(super) fn press_behind(&mut self, handle: usize) -> Result<()> {
-        // By the order of the windows: not every app answers the system whether it is in front.
-        let front = front_process().filter(|process| *process != self.pid);
-        // (A click sent to LINE alone leaves the front as it is, but does not always open a chat.)
-        if front.is_some() {
-            until_nobody_types()?;
-        }
-        self.perform(handle, "AXPress")?;
-        let Some(front) = front else { return Ok(()) };
-        let began = Instant::now();
-        while began.elapsed() < COMES_FORWARD {
-            std::thread::sleep(Duration::from_millis(15));
-            if front_process() == Some(self.pid) {
-                // SAFETY: creates an owned reference to the app; a process that ended meanwhile
-                // only makes setting the flag fail.
-                let app = Cf::new(unsafe { AXUIElementCreateApplication(front) });
-                let given = app.is_some_and(|app| set_flag(app.0, "AXFrontmost", true));
-                if std::env::var_os("GLB_READER_TRACE").is_some() {
-                    eprintln!(
-                        "LINE came forward after {:?}, given back: {given}",
-                        began.elapsed()
-                    );
-                }
+        self.bring_back()?;
+        let mut part = self.part_in_view(handle)?;
+        for _ in 0..TURNS_INTO_VIEW {
+            let place = frame_of(self.element(handle)?);
+            let Some(list) = self.list_around(handle)? else {
+                break;
+            };
+            if part.height >= place.height.min(list.height) * SEEN_ENOUGH {
+                break;
             }
+            // A row at the edge of the list: move it in, and a little further.
+            let way = if place.y < list.y {
+                list.y - place.y + INTO_VIEW
+            } else {
+                list.bottom() - place.bottom() - INTO_VIEW
+            };
+            self.turn(list, way.round() as i32)?;
+            self.until_still(handle)?;
+            part = self.part_in_view(handle)?;
+        }
+        if part.height < LEAST_TO_CLICK || part.width < LEAST_TO_CLICK {
+            bail!("what is to be pressed in LINE is not in view");
+        }
+        // (The list may still glide from before.)
+        if self.until_still(handle)? {
+            part = self.part_in_view(handle)?;
+        }
+        if std::env::var_os("GLB_READER_TRACE").is_some() {
+            let list = self.list_around(handle)?;
+            eprintln!("click in {part:?} of {list:?}");
+        }
+        let window = self
+            .window_around(part)
+            .context("LINE's window was not found")?;
+        let set_window_location = set_window_location().context("the system lost a function")?;
+        let middle = Pair {
+            a: part.x + part.width / 2.0,
+            b: part.y + part.height / 2.0,
+        };
+        for kind in [LEFT_DOWN, LEFT_UP] {
+            // SAFETY: the event is made here and live until the end of the turn; posting
+            // copies it.
+            unsafe {
+                let event = Cf::new(CGEventCreateMouseEvent(std::ptr::null(), kind, middle, 0))
+                    .context("a click could not be made")?;
+                CGEventSetIntegerValueField(event.0, FIELD_CLICKS, 1);
+                for field in [
+                    FIELD_WINDOW,
+                    FIELD_WINDOW_UNDER_POINTER,
+                    FIELD_WINDOW_THAT_CAN_HANDLE,
+                ] {
+                    CGEventSetIntegerValueField(event.0, field, window.number);
+                }
+                set_window_location(
+                    event.0,
+                    Pair {
+                        a: middle.a - window.frame.x,
+                        b: middle.b - window.frame.y,
+                    },
+                );
+                CGEventPostToPid(self.pid, event.0);
+            }
+            std::thread::sleep(Duration::from_millis(40));
         }
         Ok(())
+    }
+
+    /// Wait until an element stands still. Whether it moved meanwhile.
+    fn until_still(&self, handle: usize) -> Result<bool> {
+        let element = self.element(handle)?;
+        let first = frame_of(element).y;
+        let (mut last, mut still) = (first, 0);
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(25));
+            let now = frame_of(element).y;
+            still = if (now - last).abs() < 0.5 {
+                still + 1
+            } else {
+                0
+            };
+            last = now;
+            if still >= 6 {
+                break;
+            }
+        }
+        Ok((last - first).abs() >= 0.5)
+    }
+
+    /// The list an element is a row of.
+    fn list_around(&self, handle: usize) -> Result<Option<Frame>> {
+        let place = frame_of(self.element(handle)?);
+        let frames = self.lists.iter().map(|(_, list)| frame_of(list.0));
+        Ok(frames
+            .filter(|list| {
+                let middle = place.x + place.width / 2.0;
+                (list.x..list.x + list.width).contains(&middle)
+                    && place.y < list.bottom()
+                    && place.bottom() > list.y
+            })
+            .min_by(|a, b| a.width.total_cmp(&b.width)))
+    }
+
+    /// Where an element is now, as far as its list shows it: under the edge of the list lies
+    /// something else, which a click would go to.
+    fn part_in_view(&self, handle: usize) -> Result<Frame> {
+        let place = frame_of(self.element(handle)?);
+        Ok(match self.list_around(handle)? {
+            Some(list) => within(place, list),
+            None => place,
+        })
     }
 
     pub(super) fn reading_behind(&mut self, title: &str) {
@@ -300,7 +393,7 @@ impl MacLine {
     /// Turn the wheel for LINE alone. `false` if its window cannot be told.
     pub(super) fn turn(&self, asked: Frame, pixels: i32) -> Result<bool> {
         let list = self.known_list().unwrap_or(asked);
-        let Some(window) = window_of(self.pid, list) else {
+        let Some(window) = self.window_around(list) else {
             return Ok(false);
         };
         let set_window_location = set_window_location().context("the system lost a function")?;
@@ -327,38 +420,48 @@ impl MacLine {
     }
 }
 
-/// Wait until the user makes a pause in typing. While LINE comes to the front it gets the keys,
-/// and what is typed would end up in the chat, and be sent by the return key.
-fn until_nobody_types() -> Result<()> {
-    /// The keyboard itself, not what programs make up; a key that goes down.
-    const HARDWARE: i32 = 1;
-    const KEY_DOWN: u32 = 10;
-    let began = Instant::now();
-    // SAFETY: takes two numbers and gives one.
-    while unsafe { CGEventSourceSecondsSinceLastEventType(HARDWARE, KEY_DOWN) } < HANDS_OFF {
-        if began.elapsed() > WAITS_FOR_HANDS {
-            bail!("somebody was typing all the time, so no chat was opened in LINE");
-        }
-        std::thread::sleep(Duration::from_millis(100));
+/// Where an element is now.
+fn frame_of(element: CfRef) -> Frame {
+    let at = pair_attribute(element, "AXPosition", AX_VALUE_POINT);
+    let size = pair_attribute(element, "AXSize", AX_VALUE_SIZE);
+    Frame {
+        x: at.a,
+        y: at.b,
+        width: size.a,
+        height: size.b,
     }
-    Ok(())
 }
 
-/// The process whose ordinary window is the front one.
-fn front_process() -> Option<i32> {
-    super::windows_on_screen()
-        .into_iter()
-        .find(|window| window.layer == 0)
-        .map(|window| window.process)
+/// The part of a row between the upper and the lower edge of its list.
+fn within(row: Frame, list: Frame) -> Frame {
+    let y = row.y.max(list.y);
+    Frame {
+        y,
+        height: (row.bottom().min(list.bottom()) - y).max(0.0),
+        ..row
+    }
 }
 
-/// The window of a process that holds a part of the screen, seen or not: the smallest, since
-/// a window of LINE's that has nothing to do with the chat may lie around it.
-fn window_of(pid: i32, part: Frame) -> Option<OnScreen> {
-    all_windows()
+/// Which of LINE's windows holds a part of the screen, seen or not: the one that lies where the
+/// window that is read does. LINE has others one does not see, and one of them may lie over a
+/// part of the list: what is sent to that one is lost. Else the smallest.
+fn window_of(windows: Vec<OnScreen>, part: Frame, own: Option<Frame>) -> Option<OnScreen> {
+    let near = |a: f64, b: f64| (a - b).abs() < 2.0;
+    let is_own = |window: &OnScreen| {
+        own.is_some_and(|own| {
+            near(window.frame.x, own.x)
+                && near(window.frame.y, own.y)
+                && near(window.frame.width, own.width)
+                && near(window.frame.height, own.height)
+        })
+    };
+    windows
         .into_iter()
-        .filter(|window| window.process == pid && window.layer == 0 && window.holds(part))
-        .min_by(|a, b| a.size().total_cmp(&b.size()))
+        .filter(|window| window.layer == 0 && window.holds(part))
+        .min_by(|a, b| {
+            let other = (!is_own(a)).cmp(&!is_own(b));
+            other.then(a.size().total_cmp(&b.size()))
+        })
 }
 
 #[cfg(test)]
@@ -368,6 +471,48 @@ mod tests {
     #[test]
     fn the_system_can_tell_an_event_where_in_its_window_it_is() {
         assert!(set_window_location().is_some());
+    }
+
+    #[test]
+    fn a_row_is_clicked_where_its_list_shows_it() {
+        let frame = |y: f64, height: f64| Frame {
+            x: 255.0,
+            y,
+            width: 302.0,
+            height,
+        };
+        let list = frame(152.0, 660.0);
+        assert_eq!(within(frame(300.0, 71.0), list), frame(300.0, 71.0));
+        // The last row goes on under what lies below the list, the first over its upper edge.
+        assert_eq!(within(frame(791.0, 71.0), list), frame(791.0, 21.0));
+        assert_eq!(within(frame(91.0, 71.0), list), frame(152.0, 10.0));
+        assert_eq!(within(frame(900.0, 71.0), list).height, 0.0);
+    }
+
+    #[test]
+    fn a_click_goes_to_the_window_that_is_read_and_not_to_an_unseen_one_over_it() {
+        let window = |number, width, height| OnScreen {
+            number,
+            process: 1,
+            layer: 0,
+            frame: Frame {
+                x: 193.0,
+                y: 40.0,
+                width,
+                height,
+            },
+        };
+        let windows = || vec![window(1, 604.0, 421.0), window(2, 1029.0, 852.0)];
+        let row = Frame {
+            x: 255.0,
+            y: 365.0,
+            width: 302.0,
+            height: 71.0,
+        };
+        let own = window(2, 1029.0, 852.0).frame;
+        let chosen = |own| window_of(windows(), row, own).map(|window| window.number);
+        assert_eq!(chosen(Some(own)), Some(2));
+        assert_eq!(chosen(None), Some(1));
     }
 
     #[test]
