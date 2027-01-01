@@ -20,6 +20,7 @@ glacier-line-backuper/
 │   ├── desktop/               桌面版（Tauri v2）
 │   └── server/                伺服器版 Dockerfile、docker-compose 與 NAS 範本
 ├── deploy/android/            在 Docker 裡執行 Android 的映像檔（供讀取程式使用）
+├── deploy/ocr/                文字辨識服務的映像檔（供讀取程式使用，實驗）
 ├── rules/chrome-ext.json      LINE 擴充功能的選擇器規則包
 ├── web/                       共用的 React + TypeScript 介面（含展示版）
 ├── site/                      官方網站（靜態頁面）
@@ -57,7 +58,7 @@ docker compose up -d --build
 cargo build --release -p glb-line-reader
 ```
 
-安裝檔與伺服器映像檔都內含這支程式：發布流程用 `scripts/build-reader.sh` 把它建到 `apps/desktop/binaries/`，再以 `--config tauri.reader.conf.json` 讓 Tauri 把它放進安裝檔（平常的開發建置不需要它，所以這段設定獨立成一個檔）；`scripts/bundle-macos-app.sh` 與伺服器版的 Dockerfile 也會一併建置。自己建置時，把 `target/release/glb-line-reader` 放在桌面版或伺服器版執行檔旁邊，或以 `GLB_LINE_READER` 指定路徑。它也能單獨執行：`glb-line-reader sync --out <資料夾>` 會把讀到的聊天寫進資料夾，並在標準輸出逐行回報 JSON 事件；加上 `--android` 讀取以 `adb` 連接的裝置，`--method` 選擇讀取方式。`probe`、`chats` 等子指令用來診斷，輸出的文字預設會遮蔽。使用方式與各平台的狀態見 [從 LINE 應用程式備份](line-app.md)。
+安裝檔與伺服器映像檔都內含這支程式：發布流程用 `scripts/build-reader.sh` 把它建到 `apps/desktop/binaries/`，再以 `--config tauri.reader.conf.json` 讓 Tauri 把它放進安裝檔（平常的開發建置不需要它，所以這段設定獨立成一個檔）；`scripts/bundle-macos-app.sh` 與伺服器版的 Dockerfile 也會一併建置。自己建置時，把 `target/release/glb-line-reader` 放在桌面版或伺服器版執行檔旁邊，或以 `GLB_LINE_READER` 指定路徑。它也能單獨執行：`glb-line-reader sync --out <資料夾>` 會把讀到的聊天寫進資料夾，並在標準輸出逐行回報 JSON 事件；加上 `--android` 讀取以 `adb` 連接的裝置，`--method` 選擇讀取方式。`probe`、`chats` 等子指令用來診斷，輸出的文字預設會遮蔽。指令列的用法見[讀取程式](line-reader.md)，各平台的狀態見[從 LINE 應用程式備份](line-app.md#測試到什麼程度)。
 
 Windows 版可以在 Linux 上交叉編譯（`x86_64-pc-windows-gnu`，需要 MinGW-w64）。
 
