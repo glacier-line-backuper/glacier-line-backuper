@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+mod aside;
 mod behind;
 mod plain;
 
@@ -20,7 +21,7 @@ const AX_VALUE_POINT: u32 = 1;
 const AX_VALUE_SIZE: u32 = 2;
 
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 struct Pair {
     a: f64,
     b: f64,
@@ -60,6 +61,7 @@ unsafe extern "C" {
     fn AXUIElementPerformAction(element: CfRef, action: CfRef) -> i32;
     fn AXUIElementSetAttributeValue(element: CfRef, attribute: CfRef, value: CfRef) -> i32;
     fn AXValueGetValue(value: CfRef, kind: u32, out: *mut c_void) -> u8;
+    fn AXValueCreate(kind: u32, value: *const c_void) -> CfRef;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -1663,6 +1665,7 @@ impl Screen for MacLine {
     }
 
     fn end(&mut self) {
+        self.end_behind();
         if let Some(app) = self.was_in_front.take() {
             set_flag(app.0, "AXFrontmost", true);
         }
@@ -1745,7 +1748,7 @@ impl Screen for MacLine {
     }
 
     fn picture(&mut self, part: Frame) -> Result<Option<Picture>> {
-        if self.behind.is_some() {
+        if !self.is_drawn() {
             return Ok(None);
         }
         picture_in_window(self.pid, part).map(Some)
@@ -1754,7 +1757,7 @@ impl Screen for MacLine {
     /// A picture of LINE's window alone, not of that part of the screen: a notification or
     /// another window over it is not in it.
     fn shown(&mut self, list: Frame) -> Result<Option<crate::keep::Shown>> {
-        if self.behind.is_some() {
+        if !self.is_drawn() {
             return Ok(None);
         }
         let Some((window, place)) = window_on_screen(self.pid) else {

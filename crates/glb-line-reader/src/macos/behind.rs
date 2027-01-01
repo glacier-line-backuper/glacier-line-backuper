@@ -12,17 +12,18 @@
 //! Nothing lies over LINE meanwhile, so the user may turn to it: a window that was moved is
 //! followed, and a reading ends where another chat was opened.
 
+use super::aside::Aside;
 use super::{
-    AX_VALUE_POINT, AX_VALUE_SIZE, CFBooleanGetValue, CGEventCreateMouseEvent, CGEventPostToPid,
-    CGEventSetIntegerValueField, CGEventSetLocation, Cf, CfRef, FIELD_WINDOW_THAT_CAN_HANDLE,
-    FIELD_WINDOW_UNDER_POINTER, MacLine, OnScreen, Pair, all_windows, app_in_front, attribute,
-    pair_attribute, set_flag, strokes, text_attribute,
+    AX_VALUE_POINT, AX_VALUE_SIZE, AXUIElementSetAttributeValue, AXValueCreate, CFBooleanGetValue,
+    CGEventCreateMouseEvent, CGEventPostToPid, CGEventSetIntegerValueField, CGEventSetLocation, Cf,
+    CfRef, FIELD_WINDOW_THAT_CAN_HANDLE, FIELD_WINDOW_UNDER_POINTER, MacLine, OnScreen, Pair,
+    all_windows, app_in_front, attribute, pair_attribute, set_flag, strokes, text_attribute,
 };
 use crate::line::{Window, strip_member_count};
 use crate::ui::{Frame, Node, Role, Screen};
 use anyhow::{Context, Result, bail};
 use std::ffi::{c_char, c_void};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 unsafe extern "C" {
     fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
@@ -34,6 +35,10 @@ const FIELD_WINDOW: u32 = 51;
 const FIELD_CLICKS: u32 = 1;
 const LEFT_DOWN: u32 = 1;
 const LEFT_UP: u32 = 2;
+/// How much room there is around LINE's window on a display of its own.
+const MARGIN: f64 = 40.0;
+/// So long after the user left LINE its window is put aside again.
+const LEFT_ALONE: Duration = Duration::from_secs(5);
 /// Less than so much of something in view is not clicked.
 const LEAST_TO_CLICK: f64 = 16.0;
 /// A row of which at least so much is in view is clicked where it stands.
@@ -58,6 +63,13 @@ pub(super) struct Behind {
     list: Option<Frame>,
     /// Whether another chat was opened.
     pub(super) left: bool,
+    /// The display LINE's window lies on, where macOS makes one.
+    aside: Option<Aside>,
+    /// Where the window was before.
+    was: Option<Pair>,
+    /// Whether the window lies there now, and since when the user has left LINE.
+    is_aside: bool,
+    left_alone: Option<Instant>,
 }
 
 type SetWindowLocation = unsafe extern "C" fn(CfRef, Pair);
@@ -136,6 +148,89 @@ impl MacLine {
             behind.window = Some(window);
         }
         self.bring_back()?;
+        if std::env::var_os("GLB_READER_NO_DISPLAY").is_none() {
+            let size = frame_of(self.main_window()?.0);
+            let aside = Aside::new(size.width + 2.0 * MARGIN, size.height + 2.0 * MARGIN);
+            if aside.is_none() {
+                eprintln!("macOS made no display for LINE: only its text can be read");
+            }
+            if let Some(behind) = &mut self.behind {
+                behind.aside = aside;
+            }
+            self.keep_aside()?;
+        }
+        Ok(())
+    }
+
+    /// Put LINE's window back where it was.
+    pub(super) fn end_behind(&mut self) {
+        let _ = self.move_aside(false);
+        if let Some(behind) = &mut self.behind {
+            behind.aside = None;
+        }
+    }
+
+    /// Whether LINE draws its window while it is read, so that pictures of it are true.
+    pub(super) fn is_drawn(&self) -> bool {
+        self.behind.as_ref().is_none_or(|behind| behind.is_aside)
+    }
+
+    /// LINE's window lies on the display of its own, unless the user turns to LINE: then it is
+    /// where they know it, until they have left LINE for a while.
+    fn keep_aside(&mut self) -> Result<()> {
+        let used = flag(self.app.0, "AXFrontmost");
+        let Some(behind) = self.behind.as_mut().filter(|b| b.aside.is_some()) else {
+            return Ok(());
+        };
+        if used {
+            behind.left_alone = None;
+            return self.move_aside(false);
+        }
+        let first = behind.was.is_none();
+        let since = *behind.left_alone.get_or_insert_with(Instant::now);
+        if first || since.elapsed() >= LEFT_ALONE {
+            return self.move_aside(true);
+        }
+        Ok(())
+    }
+
+    fn move_aside(&mut self, aside: bool) -> Result<()> {
+        let Some(behind) = self.behind.as_ref().filter(|b| b.is_aside != aside) else {
+            return Ok(());
+        };
+        let window = self.main_window()?;
+        let to = match (aside, &behind.aside, behind.was) {
+            (true, Some(display), _) => {
+                let place = display.place();
+                Pair {
+                    a: place.x + MARGIN,
+                    b: place.y + MARGIN,
+                }
+            }
+            (false, _, Some(was)) => was,
+            _ => return Ok(()),
+        };
+        let now = pair_attribute(window.0, "AXPosition", AX_VALUE_POINT);
+        put_at(window.0, to);
+        std::thread::sleep(Duration::from_millis(300));
+        let there = pair_attribute(window.0, "AXPosition", AX_VALUE_POINT);
+        let moved = (there.a - to.a).abs() + (there.b - to.b).abs() < 60.0;
+        if std::env::var_os("GLB_READER_TRACE").is_some() {
+            eprintln!("LINE's window put aside {aside}: to {to:?}, is at {there:?}");
+        }
+        if let Some(behind) = &mut self.behind {
+            if aside {
+                behind.was = Some(now);
+                behind.is_aside = moved;
+                if !moved {
+                    // It does not let itself be moved there: read as it lies.
+                    put_at(window.0, now);
+                    behind.aside = None;
+                }
+            } else {
+                behind.is_aside = false;
+            }
+        }
         Ok(())
     }
 
@@ -145,6 +240,7 @@ impl MacLine {
         let window = self.main_window()?;
         let (small, hidden) = (flag(window.0, "AXMinimized"), flag(self.app.0, "AXHidden"));
         if !small && !hidden {
+            self.keep_aside()?;
             return Ok(true);
         }
         let front = app_in_front(self.pid);
@@ -283,6 +379,10 @@ impl MacLine {
             // What was known of the chat before says nothing of this one.
             *behind = Behind {
                 window: behind.window.take(),
+                aside: behind.aside.take(),
+                was: behind.was,
+                is_aside: behind.is_aside,
+                left_alone: behind.left_alone,
                 title: title.to_string(),
                 ..Behind::default()
             };
@@ -417,6 +517,16 @@ impl MacLine {
             }
         }
         Ok(true)
+    }
+}
+
+/// Move a window.
+fn put_at(window: CfRef, to: Pair) -> bool {
+    let name = Cf::string("AXPosition");
+    // SAFETY: the point is read while the value is made; all objects are live.
+    unsafe {
+        Cf::new(AXValueCreate(AX_VALUE_POINT, (&raw const to).cast()))
+            .is_some_and(|at| AXUIElementSetAttributeValue(window, name.0, at.0) == 0)
     }
 }
 

@@ -788,6 +788,7 @@ impl<'a> Chats<'a> {
     /// Read every wanted chat and hand each to `sink` as soon as it is read.
     pub fn read_all(&mut self, mut sink: impl FnMut(Chat) -> Result<()>) -> Result<usize> {
         self.screen.attach(Arc::clone(&self.control));
+        self.control.begin();
         self.screen.begin()?;
         self.today = self.screen.today();
         self.begun = match self.screen.utc_offset_minutes() {

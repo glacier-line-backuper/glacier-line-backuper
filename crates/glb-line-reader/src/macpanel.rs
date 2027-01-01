@@ -23,11 +23,11 @@ type Sel = *const c_void;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Default)]
-struct Rect {
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
+pub(crate) struct Rect {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) width: f64,
+    pub(crate) height: f64,
 }
 
 /// A point or a size: two lengths.

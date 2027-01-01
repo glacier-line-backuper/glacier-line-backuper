@@ -775,15 +775,9 @@ impl Ways {
 
 /// The ways to read where LINE for Mac stays behind other windows: what is left to the program
 /// is the screen then, and what cannot be had there is said before anything is begun.
-fn ways_behind(method: Vec<Method>, behind: bool, screens: bool) -> Result<Vec<Method>> {
+fn ways_behind(method: Vec<Method>, behind: bool) -> Result<Vec<Method>> {
     if !behind {
         return Ok(method);
-    }
-    if screens {
-        anyhow::bail!(
-            "--keep-screens does not work with --in-background on a Mac: LINE does not draw its \
-             window while others cover it"
-        );
     }
     if method
         .iter()
@@ -848,7 +842,7 @@ fn sync(args: SyncArgs, control: std::sync::Arc<glb_line_reader::control::Contro
     let known = state.as_ref().is_some_and(|state| state.exists());
     let android = matches!(DEVICE.get(), Some(glb_line_reader::Device::Android(_)));
     let behind = in_background && !android && cfg!(target_os = "macos");
-    let method = ways_behind(method, behind, keep_screens)?;
+    let method = ways_behind(method, behind)?;
     std::fs::create_dir_all(&out)?;
     let out = out.canonicalize()?;
     let kept = match media_dir {
