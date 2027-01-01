@@ -160,9 +160,9 @@ struct SyncArgs {
     /// since the last run is left out
     #[arg(long)]
     state: Option<std::path::PathBuf>,
-    /// On a Mac: leave LINE behind the other windows while its chats are read, with `--method
-    /// screen`. What needs LINE in front is left out: its export, photos and files, pictures of
-    /// the screen. (LINE for Windows is read behind other windows anyway)
+    /// On a Mac: leave LINE behind the other windows while its chats are read. It lies on a
+    /// display of its own meanwhile, which nobody sees; where the system offers none, no pictures
+    /// of the screen are kept. (LINE for Windows is read behind other windows anyway)
     #[arg(long)]
     in_background: bool,
     /// Do not put a cover over LINE's window while its chats are read
@@ -773,21 +773,6 @@ impl Ways {
     }
 }
 
-/// The ways to read where LINE for Mac stays behind other windows: what is left to the program
-/// is the screen then, and what cannot be had there is said before anything is begun.
-fn ways_behind(method: Vec<Method>, behind: bool) -> Result<Vec<Method>> {
-    if !behind {
-        return Ok(method);
-    }
-    if method
-        .iter()
-        .any(|way| !matches!(way, Method::Auto | Method::Screen))
-    {
-        anyhow::bail!("--in-background works with `--method screen` only");
-    }
-    Ok(vec![Method::Screen])
-}
-
 /// Read the chats, on a Mac under a cover that tells how far it is and lets the user pause. It is
 /// drawn by the first thread, as the system wants it, and the chats are read by another.
 fn sync_covered(args: SyncArgs) -> Result<()> {
@@ -842,7 +827,6 @@ fn sync(args: SyncArgs, control: std::sync::Arc<glb_line_reader::control::Contro
     let known = state.as_ref().is_some_and(|state| state.exists());
     let android = matches!(DEVICE.get(), Some(glb_line_reader::Device::Android(_)));
     let behind = in_background && !android && cfg!(target_os = "macos");
-    let method = ways_behind(method, behind)?;
     std::fs::create_dir_all(&out)?;
     let out = out.canonicalize()?;
     let kept = match media_dir {
@@ -874,8 +858,7 @@ fn sync(args: SyncArgs, control: std::sync::Arc<glb_line_reader::control::Contro
         screens: keep_screens,
         ways: ways.mark,
         known: state,
-        // (LINE shows the menu for saving only in front.)
-        photos: !no_media && !behind,
+        photos: !no_media,
     };
     if no_cover {
         control.without_cover();

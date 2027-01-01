@@ -339,14 +339,12 @@ fn not_set_up(config: &CollectorConfig) -> Option<&'static str> {
     if config.includes_no_chat() {
         return Some(NOTHING_CHOSEN);
     }
-    (!(cfg!(target_os = "macos") && goes_behind(config))
-        && ways_to_read(config).contains(&LineAppMethod::Picture)
-        && recognizer_address(config).is_none())
-    .then_some(
-        "Reading chats from pictures of the screen needs a recognition service, and none is \
+    (ways_to_read(config).contains(&LineAppMethod::Picture) && recognizer_address(config).is_none())
+        .then_some(
+            "Reading chats from pictures of the screen needs a recognition service, and none is \
              set. Enter its address in the settings of the LINE app, or choose another way of \
              reading",
-    )
+        )
 }
 
 /// The arguments the reader is started with for this configuration.
@@ -379,13 +377,10 @@ fn reader_arguments(
     if let Some(days) = days {
         arguments.extend(["--days".to_string(), days.to_string()]);
     }
-    let behind = cfg!(target_os = "macos") && goes_behind(config);
-    let ways = if behind {
+    if cfg!(target_os = "macos") && goes_behind(config) {
         arguments.push("--in-background".to_string());
-        vec![LineAppMethod::Screen]
-    } else {
-        ways_to_read(config)
-    };
+    }
+    let ways = ways_to_read(config);
     if ways != [LineAppMethod::Auto] {
         let names: Vec<&str> = ways.iter().map(|way| way.as_argument()).collect();
         arguments.extend(["--method".to_string(), names.join(",")]);
@@ -395,8 +390,7 @@ fn reader_arguments(
     {
         arguments.extend(["--ocr".to_string(), address.to_string()]);
     }
-    // (LINE for Mac does not draw a window that others cover.)
-    if config.line_app_keep_screens && !behind {
+    if config.line_app_keep_screens {
         arguments.push("--keep-screens".to_string());
     }
     if let Some(minutes) = config.line_app_chat_minutes.filter(|minutes| *minutes > 0) {
@@ -1134,7 +1128,7 @@ mod tests {
     #[test]
     fn line_for_mac_stays_behind_other_windows_where_that_is_wanted() {
         let mut config = CollectorConfig {
-            line_app_methods: vec![LineAppMethod::Export, LineAppMethod::Picture],
+            line_app_methods: vec![LineAppMethod::Export, LineAppMethod::Screen],
             line_app_keep_screens: true,
             line_app_background: true,
             preserve_unread_badge: true,
@@ -1146,7 +1140,7 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert_eq!(
                 told(&config),
-                "sync --out /x --in-background --method screen"
+                "sync --out /x --in-background --method export,screen --keep-screens"
             );
             assert!(not_set_up(&config).is_none());
         } else {

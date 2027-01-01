@@ -451,8 +451,7 @@ pub struct CollectorConfig {
     /// Keep the pictures of the screen beside the messages that were read from it.
     #[serde(default)]
     pub line_app_keep_screens: bool,
-    /// Leave LINE for Mac behind the other windows while it is read: only what its screen says
-    /// is read then, without photos and files.
+    /// Leave LINE for Mac behind the other windows while it is read.
     #[serde(default)]
     pub line_app_background: bool,
     /// How long one chat may be read, in minutes.

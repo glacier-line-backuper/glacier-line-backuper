@@ -161,13 +161,30 @@ impl Window<'_> {
                     && n.frame.x < messages.frame.x + messages.frame.width
             })
             .collect();
-        let lowest = above
-            .iter()
-            .map(|n| n.frame.bottom())
-            .max_by(f64::total_cmp)?;
-        above
+        // The header has several small buttons in a row; an announcement between it and the
+        // messages has one, which unfolds it.
+        let beside = |one: &Node| {
+            above
+                .iter()
+                .filter(|n| {
+                    (n.frame.y - one.frame.y).abs() <= 10.0
+                        && n.frame.width <= one.frame.width * 2.0
+                        && one.frame.width <= n.frame.width * 2.0
+                })
+                .count()
+        };
+        let in_a_row: Vec<&Node> = (above.iter().copied())
+            .filter(|n| n.frame.width <= n.frame.height * 2.0 && beside(n) >= 2)
+            // Never the buttons of the window itself, which stand in a row at its upper edge.
+            .filter(|n| n.frame.y >= root.frame.y + n.frame.height * 1.5)
+            .collect();
+        let of_header = if in_a_row.is_empty() { above } else { in_a_row };
+        let lowest = (of_header.iter())
+            .map(|n| n.frame.y)
+            .fold(f64::NEG_INFINITY, f64::max);
+        of_header
             .into_iter()
-            .filter(|n| n.frame.bottom() > lowest - 24.0)
+            .filter(|n| n.frame.y >= lowest - 10.0)
             .max_by(|a, b| a.frame.x.total_cmp(&b.frame.x))
             .map(|n| n.handle)
     }

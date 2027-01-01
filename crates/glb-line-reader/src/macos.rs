@@ -860,6 +860,9 @@ impl MacLine {
             (MOUSE_LEFT_DOWN, MOUSE_LEFT_UP, 0)
         };
         let at = Pair { a: x, b: y };
+        if self.behind.is_some() {
+            return self.click_behind(at, twice, right);
+        }
         let times = if twice { 2 } else { 1 };
         // (A cover over LINE's window lets all of it through.)
         crate::macpanel::past_the_cover((x, y), |mark| {
@@ -945,6 +948,10 @@ impl MacLine {
     /// Press a key in LINE, with the Command (`0x10_0000`) or Shift (`0x2_0000`) key held if
     /// `flags` says so. The key goes straight to LINE, whichever app is in front.
     pub fn key(&self, code: u16, flags: u64, to_front: bool) -> Result<()> {
+        // Behind other windows nothing may go to the app in front: that is the user's.
+        if self.behind.is_some() {
+            return self.key_behind(code, flags);
+        }
         for down in [true, false] {
             // SAFETY: creates an owned event, or null; posting copies it.
             let event =
@@ -1113,14 +1120,27 @@ impl MacLine {
         None
     }
 
+    /// A button by the name the system's own panels give it, whatever the language.
+    fn button_named(sheet: &Cf, name: &str) -> Option<Cf> {
+        let mut all = Vec::new();
+        below(sheet, 0, &mut all);
+        all.into_iter().find(|element| {
+            text_attribute(element.0, "AXRole") == "AXButton"
+                && text_attribute(element.0, "AXIdentifier") == name
+        })
+    }
+
     /// The button a sheet is confirmed with.
     fn confirm_button(sheet: &Cf) -> Option<Cf> {
-        attribute(sheet.0, "AXDefaultButton").or_else(|| {
-            let mut all = Vec::new();
-            below(sheet, 0, &mut all);
-            all.into_iter()
-                .rfind(|element| text_attribute(element.0, "AXRole") == "AXButton")
-        })
+        let named = Self::button_named(sheet, "OKButton");
+        named
+            .or_else(|| attribute(sheet.0, "AXDefaultButton"))
+            .or_else(|| {
+                let mut all = Vec::new();
+                below(sheet, 0, &mut all);
+                all.into_iter()
+                    .rfind(|element| text_attribute(element.0, "AXRole") == "AXButton")
+            })
     }
 
     fn first_field(sheet: &Cf, filled: bool) -> Option<Cf> {
@@ -1145,13 +1165,29 @@ impl MacLine {
         unsafe { AXUIElementPerformAction(element.0, action.0) == 0 }
     }
 
+    /// Press a button: behind other windows by a click, since LINE comes to the front where it is
+    /// asked to press one.
+    fn press_button(&self, button: &Cf) -> bool {
+        if self.behind.is_none() {
+            return Self::do_press(button);
+        }
+        let at = pair_attribute(button.0, "AXPosition", AX_VALUE_POINT);
+        let size = pair_attribute(button.0, "AXSize", AX_VALUE_SIZE);
+        let middle = Pair {
+            a: at.a + size.a / 2.0,
+            b: at.b + size.b / 2.0,
+        };
+        size.a > 1.0 && self.click_behind(middle, false, false).is_ok()
+    }
+
     /// Close whatever sheet is open, so that LINE is left as it was found.
     fn dismiss_sheets(&self) {
         for _ in 0..3 {
             let Some(sheet) = self.sheet() else { return };
-            match attribute(sheet.0, "AXCancelButton") {
+            let named = Self::button_named(&sheet, "CancelButton");
+            match named.or_else(|| attribute(sheet.0, "AXCancelButton")) {
                 Some(cancel) => {
-                    Self::do_press(&cancel);
+                    self.press_button(&cancel);
                 }
                 None => {
                     let _ = self.key(KEY_ESCAPE, 0, true);
@@ -1208,6 +1244,9 @@ impl MacLine {
     /// Answer the panel that asks where to save, which LINE has just been asked to bring up:
     /// into `folder`, under `name`. LINE adds the ending itself; the file written is returned.
     fn save_through_panel(&mut self, folder: &Path, name: &str) -> Result<PathBuf> {
+        if self.behind.is_some() {
+            return self.save_through_panel_behind(folder, name);
+        }
         let panel = self
             .wait_for_sheet(None, None)
             .context("LINE did not ask where to save")?;
@@ -1238,7 +1277,7 @@ impl MacLine {
         let mut confirmed = false;
         for _ in 0..4 {
             let Some(panel) = self.sheet() else { break };
-            if Self::confirm_button(&panel).is_some_and(|save| Self::do_press(&save)) {
+            if Self::confirm_button(&panel).is_some_and(|save| self.press_button(&save)) {
                 confirmed = true;
                 break;
             }
@@ -1310,6 +1349,12 @@ impl MacLine {
         let Some((y, places)) = self.place_in_row(handle, own)? else {
             return Ok(None);
         };
+        if let Some(answer) = self.save_by_link(handle, folder, name)? {
+            return Ok(answer);
+        }
+        // The window of the photo takes the key for saving only in front: LINE is there for
+        // that long, and the app that was there gets its place back.
+        let _front = self.front_lent()?;
         let mut viewer = None;
         'places: for x in places {
             for twice in [false, true] {
@@ -1345,7 +1390,7 @@ impl MacLine {
             }
         }
         match attribute(viewer.0, "AXCloseButton") {
-            Some(close) if Self::do_press(&close) => {}
+            Some(close) if self.press_button(&close) => {}
             _ => self.key(KEY_W, COMMAND, true)?,
         }
         for _ in 0..20 {
@@ -1355,6 +1400,86 @@ impl MacLine {
             pause(150);
         }
         saved
+    }
+
+    /// Behind other windows: have LINE save what a row stands for by the link under it. No
+    /// window comes up for it, so LINE does not come to the front with one. `None` where that is
+    /// not the way, or the row has no such link; else what came of it.
+    #[allow(clippy::type_complexity)]
+    fn save_by_link(
+        &mut self,
+        handle: usize,
+        folder: &Path,
+        name: &str,
+    ) -> Result<Option<Option<PathBuf>>> {
+        if self.behind.is_none() {
+            return Ok(None);
+        }
+        let Some(link) = self.save_link(handle)? else {
+            return Ok(None);
+        };
+        self.click(link.a, link.b, false, false)?;
+        match self.save_through_panel(folder, name) {
+            Ok(file) => Ok(Some(Some(file))),
+            Err(error) => {
+                self.dismiss_sheets();
+                if self.close_notice() {
+                    // LINE has it no more.
+                    return Ok(Some(None));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Where on the screen the "save as" LINE draws under the photo, the video or the file of a
+    /// row is. LINE tells nothing of it, so it is found in a picture of the window. `None` where
+    /// there is none, or the foot of the row is not in view.
+    fn save_link(&mut self, handle: usize) -> Result<Option<Pair>> {
+        /// How far above the end of a row the links are looked for.
+        const FOOT: f64 = 64.0;
+        if !self.is_drawn() {
+            return Ok(None);
+        }
+        let row = behind::frame_of(self.element(handle)?);
+        let list = (self.lists.iter())
+            .map(|(frame, _)| *frame)
+            .find(|list| list.x <= row.x + 1.0 && row.x < list.x + list.width);
+        let (top, end) = list.map_or((row.y, f64::MAX), |list| (list.y, list.bottom()));
+        if row.bottom() > end + 1.0 || row.bottom() - 24.0 < top {
+            return Ok(None);
+        }
+        let top = (row.bottom() - FOOT).max(row.y).max(top);
+        let part = Frame {
+            y: top,
+            height: row.bottom() - top,
+            ..row
+        };
+        let seen = picture_in_window(self.pid, part)?;
+        let picture = crate::vlm::Picture::decode(&seen.png)?;
+        let points: Vec<u8> = (picture.pixels.as_chunks::<3>().0.iter())
+            .flat_map(|point| [point[2], point[1], point[0], 0])
+            .collect();
+        let width = picture.width as usize;
+        let whole = crate::links::Band {
+            left: 0,
+            right: width,
+            top: 0,
+            bottom: picture.height as usize,
+        };
+        if std::env::var_os("GLB_READER_TRACE").is_some() {
+            eprintln!(
+                "under the row: {}",
+                crate::links::told(&points, width, whole)
+            );
+        }
+        Ok(match crate::links::links(&points, width, whole) {
+            Some(crate::links::Links::SaveAs(x, y)) => Some(Pair {
+                a: seen.left + x as f64 / seen.scale,
+                b: seen.top + y as f64 / seen.scale,
+            }),
+            _ => None,
+        })
     }
 
     /// Where in a row what it shows can be clicked: how far down the screen, and two places
@@ -1401,6 +1526,9 @@ impl MacLine {
         name: &str,
     ) -> Result<Option<PathBuf>> {
         let trace = std::env::var_os("GLB_READER_TRACE").is_some();
+        if let Some(answer) = self.save_by_link(handle, folder, name)? {
+            return Ok(answer);
+        }
         let Some((y, places)) = self.place_in_row(handle, own)? else {
             return Ok(None);
         };
@@ -1498,7 +1626,10 @@ impl MacLine {
             });
         match button {
             Some(button) => {
-                let pressed = self.perform(button, "AXPress").is_ok();
+                let pressed = match self.behind {
+                    Some(_) => self.press(button).is_ok(),
+                    None => self.perform(button, "AXPress").is_ok(),
+                };
                 pause(400);
                 pressed
             }

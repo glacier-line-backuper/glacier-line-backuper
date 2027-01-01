@@ -14,16 +14,40 @@
 
 use super::aside::Aside;
 use super::{
-    AX_VALUE_POINT, AX_VALUE_SIZE, AXUIElementSetAttributeValue, AXValueCreate, CFBooleanGetValue,
-    CGEventCreateMouseEvent, CGEventPostToPid, CGEventSetIntegerValueField, CGEventSetLocation, Cf,
-    CfRef, FIELD_WINDOW_THAT_CAN_HANDLE, FIELD_WINDOW_UNDER_POINTER, MacLine, OnScreen, Pair,
-    all_windows, app_in_front, attribute, pair_attribute, set_flag, strokes, text_attribute,
+    AX_VALUE_POINT, AX_VALUE_SIZE, AXUIElementCreateApplication, AXUIElementGetPid,
+    AXUIElementSetAttributeValue, AXValueCreate, CFBooleanGetValue, CFGetTypeID,
+    CGEventCreateKeyboardEvent, CGEventCreateMouseEvent, CGEventPostToPid, CGEventSetFlags,
+    CGEventSetIntegerValueField, CGEventSetLocation, Cf, CfRef, FIELD_WINDOW_THAT_CAN_HANDLE,
+    FIELD_WINDOW_UNDER_POINTER, MacLine, OnScreen, Pair, all_windows, app_in_front, attribute,
+    below, elements, pair_attribute, set_flag, strokes, text_attribute, windows_on_screen,
 };
 use crate::line::{Window, strip_member_count};
 use crate::ui::{Frame, Node, Role, Screen};
 use anyhow::{Context, Result, bail};
+use std::ffi::OsStr;
 use std::ffi::{c_char, c_void};
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFURLGetTypeID() -> usize;
+    fn CFURLCreateFilePathURL(kind: CfRef, address: CfRef, error: *mut CfRef) -> CfRef;
+    fn CFURLGetFileSystemRepresentation(
+        address: CfRef,
+        resolve: u8,
+        path: *mut u8,
+        most: isize,
+    ) -> u8;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
+}
 
 unsafe extern "C" {
     fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
@@ -35,10 +59,19 @@ const FIELD_WINDOW: u32 = 51;
 const FIELD_CLICKS: u32 = 1;
 const LEFT_DOWN: u32 = 1;
 const LEFT_UP: u32 = 2;
+const RIGHT_DOWN: u32 = 3;
+const RIGHT_UP: u32 = 4;
 /// How much room there is around LINE's window on a display of its own.
 const MARGIN: f64 = 40.0;
 /// So long after the user left LINE its window is put aside again.
 const LEFT_ALONE: Duration = Duration::from_secs(5);
+/// So long LINE has to be in front for the user to have turned to it.
+const TURNED_TO: Duration = Duration::from_millis(700);
+/// So long no key was pressed before LINE may come to the front, and so long that is waited for.
+const HANDS_OFF: f64 = 1.2;
+const WAITS_FOR_HANDS: Duration = Duration::from_secs(120);
+/// So long after a file is there LINE may still come to the front to tell it.
+const AFTER_SAVING: Duration = Duration::from_millis(1500);
 /// Less than so much of something in view is not clicked.
 const LEAST_TO_CLICK: f64 = 16.0;
 /// A row of which at least so much is in view is clicked where it stands.
@@ -70,6 +103,8 @@ pub(super) struct Behind {
     /// Whether the window lies there now, and since when the user has left LINE.
     is_aside: bool,
     left_alone: Option<Instant>,
+    /// Since when LINE is in front.
+    turned_to: Option<Instant>,
 }
 
 type SetWindowLocation = unsafe extern "C" fn(CfRef, Pair);
@@ -89,6 +124,10 @@ fn set_window_location() -> Option<SetWindowLocation> {
 
 fn same_size(a: Frame, b: Frame) -> bool {
     (a.width - b.width).abs() < 1.0 && (a.height - b.height).abs() < 1.0
+}
+
+fn same_place(a: Frame, b: Frame) -> bool {
+    same_size(a, b) && (a.x - b.x).abs() < 1.0 && (a.y - b.y).abs() < 1.0
 }
 
 /// How far a frame lies from another: right, and down.
@@ -148,7 +187,8 @@ impl MacLine {
             behind.window = Some(window);
         }
         self.bring_back()?;
-        if std::env::var_os("GLB_READER_NO_DISPLAY").is_none() {
+        let made = (self.behind.as_ref()).is_some_and(|behind| behind.aside.is_some());
+        if !made && std::env::var_os("GLB_READER_NO_DISPLAY").is_none() {
             let size = frame_of(self.main_window()?.0);
             let aside = Aside::new(size.width + 2.0 * MARGIN, size.height + 2.0 * MARGIN);
             if aside.is_none() {
@@ -184,8 +224,13 @@ impl MacLine {
         };
         if used {
             behind.left_alone = None;
+            let since = *behind.turned_to.get_or_insert_with(Instant::now);
+            if behind.was.is_some() && since.elapsed() < TURNED_TO {
+                return Ok(());
+            }
             return self.move_aside(false);
         }
+        behind.turned_to = None;
         let first = behind.was.is_none();
         let since = *behind.left_alone.get_or_insert_with(Instant::now);
         if first || since.elapsed() >= LEFT_ALONE {
@@ -263,6 +308,19 @@ impl MacLine {
     /// accessibility interface, LINE opens it and comes to the front by itself.)
     pub(super) fn press_behind(&mut self, handle: usize) -> Result<()> {
         self.bring_back()?;
+        // An item of a menu, or a button of another window of LINE's that lies over this one:
+        // where it is.
+        let own = frame_of(self.main_window()?.0);
+        let place = frame_of(self.element(handle)?);
+        let middle = Pair {
+            a: place.x + place.width / 2.0,
+            b: place.y + place.height / 2.0,
+        };
+        if let Some(window) = self.uppermost(middle)
+            && !same_place(window.frame, own)
+        {
+            return self.post_click(&window, middle, 1, false);
+        }
         let mut part = self.part_in_view(handle)?;
         for _ in 0..TURNS_INTO_VIEW {
             let place = frame_of(self.element(handle)?);
@@ -296,37 +354,11 @@ impl MacLine {
         let window = self
             .window_around(part)
             .context("LINE's window was not found")?;
-        let set_window_location = set_window_location().context("the system lost a function")?;
         let middle = Pair {
             a: part.x + part.width / 2.0,
             b: part.y + part.height / 2.0,
         };
-        for kind in [LEFT_DOWN, LEFT_UP] {
-            // SAFETY: the event is made here and live until the end of the turn; posting
-            // copies it.
-            unsafe {
-                let event = Cf::new(CGEventCreateMouseEvent(std::ptr::null(), kind, middle, 0))
-                    .context("a click could not be made")?;
-                CGEventSetIntegerValueField(event.0, FIELD_CLICKS, 1);
-                for field in [
-                    FIELD_WINDOW,
-                    FIELD_WINDOW_UNDER_POINTER,
-                    FIELD_WINDOW_THAT_CAN_HANDLE,
-                ] {
-                    CGEventSetIntegerValueField(event.0, field, window.number);
-                }
-                set_window_location(
-                    event.0,
-                    Pair {
-                        a: middle.a - window.frame.x,
-                        b: middle.b - window.frame.y,
-                    },
-                );
-                CGEventPostToPid(self.pid, event.0);
-            }
-            std::thread::sleep(Duration::from_millis(40));
-        }
-        Ok(())
+        self.post_click(&window, middle, 1, false)
     }
 
     /// Wait until an element stands still. Whether it moved meanwhile.
@@ -348,6 +380,177 @@ impl MacLine {
             }
         }
         Ok((last - first).abs() >= 0.5)
+    }
+
+    /// Click a place in whichever of LINE's windows lies uppermost there, in events for LINE
+    /// alone.
+    pub(super) fn click_behind(&self, at: Pair, twice: bool, right: bool) -> Result<()> {
+        let window = self
+            .uppermost(at)
+            .context("LINE has no window at the place to be clicked")?;
+        self.post_click(&window, at, if twice { 2 } else { 1 }, right)
+    }
+
+    /// Which of LINE's windows on the screen lies over the others at a place.
+    fn uppermost(&self, at: Pair) -> Option<OnScreen> {
+        let spot = Frame {
+            x: at.a,
+            y: at.b,
+            width: 0.0,
+            height: 0.0,
+        };
+        windows_on_screen()
+            .into_iter()
+            .find(|window| window.process == self.pid && window.holds(spot))
+    }
+
+    fn post_click(&self, window: &OnScreen, at: Pair, times: i64, right: bool) -> Result<()> {
+        let set_window_location = set_window_location().context("the system lost a function")?;
+        let (down, up) = if right {
+            (RIGHT_DOWN, RIGHT_UP)
+        } else {
+            (LEFT_DOWN, LEFT_UP)
+        };
+        for (count, kind) in (1..=times).flat_map(|n| [(n, down), (n, up)]) {
+            // SAFETY: the event is made here and live until the end of the turn; posting
+            // copies it.
+            unsafe {
+                let button = u32::from(right);
+                let event = Cf::new(CGEventCreateMouseEvent(std::ptr::null(), kind, at, button))
+                    .context("a click could not be made")?;
+                CGEventSetIntegerValueField(event.0, FIELD_CLICKS, count);
+                for field in [
+                    FIELD_WINDOW,
+                    FIELD_WINDOW_UNDER_POINTER,
+                    FIELD_WINDOW_THAT_CAN_HANDLE,
+                ] {
+                    CGEventSetIntegerValueField(event.0, field, window.number);
+                }
+                set_window_location(
+                    event.0,
+                    Pair {
+                        a: at.a - window.frame.x,
+                        b: at.b - window.frame.y,
+                    },
+                );
+                CGEventPostToPid(self.pid, event.0);
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        Ok(())
+    }
+
+    /// As [`MacLine::save_through_panel`], without the keyboard, which is the user's: LINE
+    /// saves into the folder the panel stands in, under a name nothing else has, and the file
+    /// is taken from there at once.
+    pub(super) fn save_through_panel_behind(&self, folder: &Path, name: &str) -> Result<PathBuf> {
+        let panel = self
+            .wait_for_sheet(None, None)
+            .context("LINE did not ask where to save")?;
+        // Its parts come one after the other.
+        let mut field = None;
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(150));
+            field = Self::first_field(&panel, true);
+            if field.is_some() {
+                break;
+            }
+        }
+        let field = field.context("no field for the file name")?;
+        let places = places_of_panel(&panel);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let alone = format!("{name}-{}-{now}", std::process::id());
+        if !Self::put(&field, &alone) || text_attribute(field.0, "AXValue") != alone {
+            bail!("the save panel did not take the file name");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        // LINE tells that it is done in a small window, and comes to the front with it.
+        let _front = self.others_stay_in_front()?;
+        for _ in 0..6 {
+            let Some(panel) = self.sheet() else { break };
+            // (The panel belongs to the system: clicks for LINE do not get into it.)
+            if Self::confirm_button(&panel).is_some_and(|save| Self::do_press(&save)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let size = |path: &Path| std::fs::metadata(path).map_or(0, |file| file.len());
+        for look in 0..120 {
+            std::thread::sleep(Duration::from_millis(250));
+            let saved = places.iter().find_map(|place| named_in(place, &alone));
+            let saved = saved.or_else(|| (look > 8 && look % 8 == 0).then(|| found(&alone))?);
+            let Some(saved) = saved else { continue };
+            let before = size(&saved);
+            std::thread::sleep(Duration::from_millis(400));
+            if before == 0 || size(&saved) != before || self.sheet().is_some() {
+                continue;
+            }
+            let mut target = folder.join(name);
+            if let Some(ending) = saved.extension() {
+                target.set_extension(ending);
+            }
+            if std::fs::rename(&saved, &target).is_err() {
+                // Another disk.
+                std::fs::copy(&saved, &target)
+                    .context("the file LINE saved could not be taken over")?;
+                std::fs::remove_file(&saved)?;
+            }
+            std::thread::sleep(AFTER_SAVING);
+            return Ok(target);
+        }
+        bail!("LINE saved no file, or into a folder that is not open to this program")
+    }
+
+    /// Until the answer is dropped, the app in front gets the front back at once where LINE takes
+    /// it, and the windows LINE opens lie where its own is put. Nothing where LINE is read in
+    /// front.
+    pub(super) fn others_stay_in_front(&self) -> Result<Option<KeptFront>> {
+        let Some(behind) = self.behind.as_ref() else {
+            return Ok(None);
+        };
+        if flag(self.app.0, "AXFrontmost") {
+            return Ok(None);
+        }
+        until_nobody_types()?;
+        let aside = (behind.aside.as_ref())
+            .filter(|_| behind.is_aside)
+            .map(|aside| aside.place());
+        Ok(Some(KeptFront::of_others(self.pid, aside)))
+    }
+
+    /// LINE may come to the front, and the app that is there now gets the front back when the
+    /// answer is dropped. Nothing where LINE is read in front.
+    pub(super) fn front_lent(&self) -> Result<Option<FrontLent>> {
+        if self.behind.is_none() {
+            return Ok(None);
+        }
+        let Some(front) = front_process().filter(|front| *front != self.pid) else {
+            return Ok(None);
+        };
+        until_nobody_types()?;
+        Ok(Some(FrontLent(front)))
+    }
+
+    /// Press a key in LINE, or in the panel it has up, and nowhere else.
+    pub(super) fn key_behind(&self, code: u16, flags: u64) -> Result<()> {
+        let mut to = self.pid;
+        if let Some(sheet) = self.sheet() {
+            // SAFETY: the sheet is live, and the number is written here.
+            unsafe { AXUIElementGetPid(sheet.0, &mut to) };
+        }
+        for down in [true, false] {
+            // SAFETY: creates an owned event, or null; posting copies it.
+            unsafe {
+                let event = Cf::new(CGEventCreateKeyboardEvent(std::ptr::null(), code, down))
+                    .context("could not create a key event")?;
+                CGEventSetFlags(event.0, flags);
+                CGEventPostToPid(to, event.0);
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        Ok(())
     }
 
     /// The list an element is a row of.
@@ -383,6 +586,7 @@ impl MacLine {
                 was: behind.was,
                 is_aside: behind.is_aside,
                 left_alone: behind.left_alone,
+                turned_to: behind.turned_to,
                 title: title.to_string(),
                 ..Behind::default()
             };
@@ -520,6 +724,192 @@ impl MacLine {
     }
 }
 
+/// Wait until the user makes a pause in typing: while LINE is in front it gets the keys.
+fn until_nobody_types() -> Result<()> {
+    /// The keyboard itself, not what programs make up; a key that goes down.
+    const HARDWARE: i32 = 1;
+    const KEY_DOWN: u32 = 10;
+    let began = Instant::now();
+    // SAFETY: takes two numbers and gives one.
+    while unsafe { CGEventSourceSecondsSinceLastEventType(HARDWARE, KEY_DOWN) } < HANDS_OFF {
+        if began.elapsed() > WAITS_FOR_HANDS {
+            bail!("somebody was typing all the time, so nothing was saved by LINE");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+/// As long as this is there, the app that was in front gets the front back whenever LINE takes
+/// it.
+pub(super) struct KeptFront {
+    over: Arc<AtomicBool>,
+    watch: Option<std::thread::JoinHandle<()>>,
+}
+
+impl KeptFront {
+    /// Windows LINE opens meanwhile are moved to the display `aside`.
+    fn of_others(line: i32, aside: Option<Frame>) -> Self {
+        let over = Arc::new(AtomicBool::new(false));
+        let front = front_process().filter(|front| *front != line);
+        let watch = front.map(|front| {
+            let over = Arc::clone(&over);
+            std::thread::spawn(move || {
+                // SAFETY: each makes a reference of its own, for this thread.
+                let apps = unsafe {
+                    (
+                        Cf::new(AXUIElementCreateApplication(line)),
+                        Cf::new(AXUIElementCreateApplication(front)),
+                    )
+                };
+                let (Some(line), Some(front)) = apps else {
+                    return;
+                };
+                while !over.load(Ordering::SeqCst) {
+                    if flag(line.0, "AXFrontmost") {
+                        set_flag(front.0, "AXFrontmost", true);
+                        if let Some(aside) = aside {
+                            put_windows(&line, aside);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            })
+        });
+        Self { over, watch }
+    }
+}
+
+/// Move to a display whatever windows of LINE's are not on it. (Those of a few points, unseen,
+/// stay.)
+fn put_windows(line: &Cf, display: Frame) {
+    let windows = attribute(line.0, "AXWindows").map(|all| elements(&all));
+    for window in windows.unwrap_or_default() {
+        let place = frame_of(window.0);
+        let on_it = place.x >= display.x
+            && place.x < display.x + display.width
+            && place.y >= display.y
+            && place.y < display.bottom();
+        if place.width > 50.0 && !on_it {
+            let to = Pair {
+                a: display.x + MARGIN,
+                b: display.y + MARGIN,
+            };
+            put_at(window.0, to);
+        }
+    }
+}
+
+/// The app, by its process, that gets the front back.
+pub(super) struct FrontLent(i32);
+
+impl Drop for FrontLent {
+    fn drop(&mut self) {
+        // SAFETY: makes a reference of its own.
+        if let Some(app) = Cf::new(unsafe { AXUIElementCreateApplication(self.0) }) {
+            set_flag(app.0, "AXFrontmost", true);
+        }
+    }
+}
+
+/// The process whose ordinary window is the front one.
+fn front_process() -> Option<i32> {
+    windows_on_screen()
+        .into_iter()
+        .find(|window| window.layer == 0)
+        .map(|window| window.process)
+}
+
+impl Drop for KeptFront {
+    fn drop(&mut self) {
+        self.over.store(true, Ordering::SeqCst);
+        if let Some(watch) = self.watch.take() {
+            let _ = watch.join();
+        }
+    }
+}
+
+/// The folders a panel for saving may save into: the one its columns show open, else those the
+/// system offers by itself.
+fn places_of_panel(panel: &Cf) -> Vec<PathBuf> {
+    let mut all = Vec::new();
+    below(panel, 0, &mut all);
+    // The columns lie in frames within frames; what they list is not asked for, it may be much.
+    let mut lists = Vec::new();
+    let mut frames: Vec<Cf> = (all.into_iter())
+        .filter(|part| text_attribute(part.0, "AXRole") == "AXBrowser")
+        .collect();
+    while let Some(frame) = frames.pop() {
+        let children = attribute(frame.0, "AXChildren").map(|all| elements(&all));
+        // (The last is taken out first.)
+        for child in children.unwrap_or_default().into_iter().rev() {
+            match text_attribute(child.0, "AXRole").as_str() {
+                "AXScrollArea" => frames.push(child),
+                "AXList" => lists.push(child),
+                _ => {}
+            }
+        }
+    }
+    let open = (lists.iter().rev())
+        .filter_map(|list| {
+            let chosen = attribute(list.0, "AXSelectedChildren")?;
+            elements(&chosen).into_iter().find_map(|one| {
+                let parts = attribute(one.0, "AXChildren")?;
+                (elements(&parts).iter()).find_map(|part| path_of(&attribute(part.0, "AXURL")?))
+            })
+        })
+        .find(|path| path.is_dir());
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let usual = home.into_iter().flat_map(|home| {
+        ["Downloads", "Documents", "Desktop", "Pictures", "Movies"].map(|name| home.join(name))
+    });
+    open.into_iter().chain(usual).collect()
+}
+
+/// Where a file lies, by the address the system has for it.
+fn path_of(address: &Cf) -> Option<PathBuf> {
+    // (It may be an address by number.)
+    // SAFETY: the address is a live object, checked to be one of a file.
+    let address = unsafe {
+        if CFGetTypeID(address.0) != CFURLGetTypeID() {
+            return None;
+        }
+        Cf::new(CFURLCreateFilePathURL(
+            std::ptr::null(),
+            address.0,
+            std::ptr::null_mut(),
+        ))?
+    };
+    let mut path = [0u8; 4096];
+    // SAFETY: the address is live; the system writes at most as much as there is room for, and
+    // ends it with a zero.
+    let told = unsafe { CFURLGetFileSystemRepresentation(address.0, 1, path.as_mut_ptr(), 4096) };
+    if told == 0 {
+        return None;
+    }
+    let end = path.iter().position(|byte| *byte == 0)?;
+    Some(PathBuf::from(OsStr::from_bytes(&path[..end])))
+}
+
+/// The file of this name, whatever its ending.
+fn named_in(folder: &Path, name: &str) -> Option<PathBuf> {
+    (std::fs::read_dir(folder).ok()?.flatten())
+        .map(|entry| entry.path())
+        .find(|path| path.is_file() && path.file_stem().is_some_and(|stem| stem == name))
+}
+
+/// The file of this name as the system's own search knows it.
+fn found(name: &str) -> Option<PathBuf> {
+    let told = std::process::Command::new("/usr/bin/mdfind")
+        .args(["-name", name])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    (String::from_utf8_lossy(&told.stdout).lines())
+        .map(PathBuf::from)
+        .find(|path| path.is_file() && path.file_stem().is_some_and(|stem| stem == name))
+}
+
 /// Move a window.
 fn put_at(window: CfRef, to: Pair) -> bool {
     let name = Cf::string("AXPosition");
@@ -531,7 +921,7 @@ fn put_at(window: CfRef, to: Pair) -> bool {
 }
 
 /// Where an element is now.
-fn frame_of(element: CfRef) -> Frame {
+pub(super) fn frame_of(element: CfRef) -> Frame {
     let at = pair_attribute(element, "AXPosition", AX_VALUE_POINT);
     let size = pair_attribute(element, "AXSize", AX_VALUE_SIZE);
     Frame {

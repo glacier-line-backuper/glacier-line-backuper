@@ -27,7 +27,7 @@ glb-line-reader --android sync --out 資料夾
 | `--chat-seconds 秒數` | 每個聊天最多讀多久，已讀到的會保留 |
 | `--with-unread` | 連可能有未讀訊息的聊天也讀 |
 | `--state 檔案` | 記住每個聊天讀到哪裡，下次跳過沒有變動的 |
-| `--in-background` | macOS：讓 LINE 留在其他視窗後面，只能配 `screen`（或 `auto`，會當成 `screen`），不能同時 `--keep-screens` |
+| `--in-background` | macOS：讓 LINE 留在其他視窗後面，備份期間它的視窗在一個看不見的虛擬螢幕上 |
 | `--keep-screens` | 保留讀取時的畫面 |
 | `--no-media` | 不帶照片、影片、語音與檔案 |
 | `--media-dir 資料夾` | LINE 另存的照片、影片與檔案要留在哪裡 |
