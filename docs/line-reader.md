@@ -31,7 +31,7 @@ glb-line-reader --android sync --out 資料夾
 | `--keep-screens` | 保留讀取時的畫面 |
 | `--no-media` | 不帶照片、影片、語音與檔案 |
 | `--media-dir 資料夾` | LINE 另存的照片、影片與檔案要留在哪裡 |
-| `--no-cover` | Windows：不在 LINE 視窗上蓋遮罩 |
+| `--no-cover` | 不在 LINE 視窗上蓋遮罩（Windows、macOS） |
 | `--serial 序號` | 接了好幾台 Android 裝置時指定一台 |
 
 | 環境變數 | 作用 |
