@@ -334,7 +334,7 @@ fn watched(beside: Result<Box<dyn Beside>>) -> Option<Box<dyn Beside>> {
 
 /// Run a reading of the chat on screen and put its kept screens in their place.
 fn finished(reader: &mut Reader, begun: bool) -> Result<Transcript> {
-    let read = if begun {
+    let mut read = if begun {
         reader.read_among_others()
     } else {
         reader.read_open_chat_among_others()
@@ -343,8 +343,8 @@ fn finished(reader: &mut Reader, begun: bool) -> Result<Transcript> {
         eprintln!("a chat broke off, and what was read of it is kept: {trouble:#}");
     }
     let mut keeper = reader.keeper();
-    match (&read, &mut keeper) {
-        (Ok(_), Some(keeper)) => keeper.finish()?,
+    match (&mut read, &mut keeper) {
+        (Ok(read), Some(keeper)) => keeper.finish(read)?,
         (Err(_), Some(keeper)) => keeper.discard(),
         _ => {}
     }
@@ -363,7 +363,7 @@ const PHOTOS_PER_CHAT: usize = 40;
 
 /// What a line of a chat LINE saved as text stands for, where that is a file: LINE writes a
 /// word in place of the photo, video, sticker or file.
-pub(super) fn stands_for(text: &str) -> Option<&'static str> {
+pub(crate) fn stands_for(text: &str) -> Option<&'static str> {
     let text = text.trim();
     let word = text
         .strip_prefix('[')

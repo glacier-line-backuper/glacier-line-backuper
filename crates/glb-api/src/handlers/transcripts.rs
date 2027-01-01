@@ -458,6 +458,7 @@ fn kind_of(media: &TranscriptMedia) -> Option<MessageType> {
         "video" => MessageType::Video,
         "audio" => MessageType::Audio,
         "file" => MessageType::File,
+        "sticker" => MessageType::Sticker,
         _ => return None,
     })
 }
@@ -928,6 +929,44 @@ mod tests {
         assert_eq!(
             media_targets(&transcript, &stored),
             [(3, "m4".to_string(), 4)]
+        );
+    }
+
+    #[test]
+    fn a_sticker_goes_to_the_sticker_of_its_minute() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        let line = |text: &str, kind: Option<&str>| TranscriptLine {
+            date: day,
+            time: Some("14:23".to_string()),
+            sender: Some("Amy".to_string()),
+            text: text.to_string(),
+            media: kind.map(|kind| TranscriptMedia {
+                file: "chat-0001-small-00001.png".to_string(),
+                kind: kind.to_string(),
+                name: None,
+                preview: true,
+            }),
+            ..Default::default()
+        };
+        let transcript = Transcript {
+            title: "Amy".to_string(),
+            lines: vec![
+                line("[照片]", None),
+                line("[貼圖]", Some("sticker")),
+                line("好", None),
+            ],
+            ..Default::default()
+        };
+        let now = Local::now().fixed_offset();
+        let clock = FixedOffset::east_opt(0);
+        let mut stored = transcript.records("c", None, clock, now, &HashMap::new());
+        for (seq, record) in stored.iter_mut().enumerate() {
+            record.seq = seq as u64 + 1;
+            record.id = format!("m{}", seq + 1);
+        }
+        assert_eq!(
+            media_targets(&transcript, &stored),
+            [(1, "m2".to_string(), 2)]
         );
     }
 

@@ -8,7 +8,7 @@
 //! pictures that show nothing the others do not show are taken out, and the rest are numbered
 //! from the oldest on.
 
-use crate::line::Transcript;
+use crate::line::{Media, Transcript, stands_for};
 use crate::ui::Frame;
 use crate::vlm::Picture;
 use anyhow::{Context, Result};
@@ -170,6 +170,17 @@ impl Shots {
         }
     }
 
+    /// A picture that shows the whole row, and where in it, from 0 at its top to 1.
+    fn whole(&self, row: (f64, f64)) -> Option<(u32, f64, f64)> {
+        self.all.iter().find_map(|shot| {
+            let high = shot.to - shot.from;
+            let seen = *shot.rows.iter().find(|known| same_row(**known, row))?;
+            let inside = seen.0 >= shot.from - SAME && seen.1 <= shot.to + SAME && high > 0.0;
+            let at = |place: f64| ((place - shot.from) / high).clamp(0.0, 1.0);
+            inside.then(|| (shot.id, at(seen.0), at(seen.1)))
+        })
+    }
+
     /// The pictures a row is seen in: those that show it whole, or, if none does, all that
     /// show a part of it.
     fn showing(&self, row: (f64, f64)) -> Vec<u32> {
@@ -189,6 +200,66 @@ impl Shots {
             .map(|shot| shot.id)
             .collect()
     }
+}
+
+/// The part of a row of a chat that is the sticker or the photo (left, top, width, height):
+/// the largest of what stands on the one colour behind it, beside which there are the face,
+/// the name and the time. All of the row where there is no such colour (a patterned
+/// wallpaper), nothing where nothing large enough is drawn.
+fn drawn(pixels: &[u8], width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+    /// Less than this is no sticker.
+    const LEAST: u32 = 24;
+    let (wide, high) = (width as usize, height as usize);
+    let dots = pixels.as_chunks::<3>().0;
+    if width < LEAST || height < LEAST || dots.len() != wide * high {
+        return None;
+    }
+    let mut counted: HashMap<[u8; 3], usize> = HashMap::new();
+    for dot in dots {
+        *counted.entry(*dot).or_default() += 1;
+    }
+    let (ground, times) = counted
+        .into_iter()
+        .max_by_key(|(dot, times)| (*times, *dot))?;
+    if times * 4 < dots.len() {
+        return Some((0, 0, width, height));
+    }
+    let on_it = |x: usize, y: usize| {
+        let dot = dots[y * wide + x];
+        (0..3).any(|colour| dot[colour].abs_diff(ground[colour]) > 12)
+    };
+    // The stretch with the most on it, where stretches are parted by `room` of nothing.
+    let largest = |full: Vec<usize>, room: usize| {
+        let (mut best, mut best_has) = (None, 0);
+        let (mut began, mut last, mut has) = (None, 0, 0);
+        for (at, times) in full.iter().copied().chain([0]).enumerate() {
+            let ends = at == full.len() || (began.is_some() && at > last + room && times > 0);
+            if ends && has > best_has {
+                best = began.map(|began| (began, last + 1));
+                best_has = has;
+            }
+            if ends {
+                (began, has) = (None, 0);
+            }
+            if times > 0 {
+                began.get_or_insert(at);
+                last = at;
+                has += times;
+            }
+        }
+        best
+    };
+    let room = (wide / 100).max(3);
+    let down = |x: usize, rows: (usize, usize)| (rows.0..rows.1).filter(|y| on_it(x, *y)).count();
+    let across = |y: usize, part: (usize, usize)| (part.0..part.1).filter(|x| on_it(*x, y)).count();
+    let part = largest((0..wide).map(|x| down(x, (0, high))).collect(), room)?;
+    let rows = largest((0..high).map(|y| across(y, part)).collect(), room)?;
+    // A name over the sticker may be wider than it.
+    let inner = (part.0..part.1).map(|x| down(x, rows)).collect();
+    let inner = largest(inner, room)?;
+    let part = (part.0 + inner.0, part.0 + inner.1);
+    let size = ((part.1 - part.0) as u32, (rows.1 - rows.0) as u32);
+    (size.0 >= LEAST && size.1 >= LEAST).then_some((part.0 as u32, rows.0 as u32, size.0, size.1))
 }
 
 /// What the writing thread wrote: how many bytes of each picture, and what went wrong first.
@@ -211,6 +282,19 @@ pub struct Keeper {
     written: Written,
     /// The numbers of the pictures that stay, the oldest first.
     order: Vec<u32>,
+    /// The stickers and photos to be cut out of them.
+    small: Vec<Small>,
+}
+
+/// A sticker or a photo as the chat shows it: which line it is, and the part of which kept
+/// picture, by its height from 0 to 1, its row is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Small {
+    line: usize,
+    kind: &'static str,
+    id: u32,
+    from: f64,
+    to: f64,
 }
 
 fn unfinished_name(id: u32) -> String {
@@ -267,6 +351,7 @@ impl Keeper {
             writer: None,
             written: Written::default(),
             order: Vec::new(),
+            small: Vec::new(),
         }
     }
 
@@ -354,11 +439,67 @@ impl Keeper {
                 .filter_map(|id| names.get(id).cloned())
                 .collect();
         }
+        self.small = (transcript.lines.iter().zip(rows).enumerate())
+            .filter(|(_, (line, _))| line.media.is_none() && line.time.is_some())
+            .filter_map(|(at, (line, row))| {
+                let kind = line.kind.or_else(|| stands_for(&line.text))?;
+                matches!(kind, "sticker" | "image").then_some(())?;
+                let (id, from, to) = shots.whole(*row)?;
+                Some(Small {
+                    line: at,
+                    kind,
+                    id,
+                    from,
+                    to,
+                })
+            })
+            .collect();
         transcript.screens = Some(folder_name(&self.name));
     }
 
-    /// Put the pictures under their last names.
-    pub fn finish(&mut self) -> Result<()> {
+    /// Cut the stickers and photos out of the kept pictures, each as a file of its line. They
+    /// are as small as the chat shows them; what LINE saves itself takes their place.
+    fn cut_small(&self, folder: &Path, transcript: &mut Transcript) -> Result<()> {
+        let mut open: Option<(u32, Picture)> = None;
+        for small in &self.small {
+            let Some(at) = self.order.iter().position(|id| *id == small.id) else {
+                continue;
+            };
+            if open.as_ref().is_none_or(|(id, _)| *id != small.id) {
+                let png = std::fs::read(folder.join(final_name(at)))?;
+                open = Some((small.id, Picture::decode(&png)?));
+            }
+            let (Some((_, picture)), Some(line)) = (&open, transcript.lines.get_mut(small.line))
+            else {
+                continue;
+            };
+            let high = f64::from(picture.height);
+            let (from, to) = ((small.from * high).ceil(), (small.to * high).floor());
+            let row = (0, from as u32, picture.width, (to - from).max(0.0) as u32);
+            let (pixels, width, height) = picture.cut(row);
+            let Some(part) = drawn(&pixels, width, height) else {
+                continue;
+            };
+            let row = Picture {
+                width,
+                height,
+                pixels,
+            };
+            let (pixels, width, height) = row.cut(part);
+            let file = format!("{}-small-{:05}.png", self.name, small.line);
+            std::fs::write(self.out.join(&file), pack(&pixels, width, height)?)?;
+            line.media = Some(Media {
+                file,
+                kind: small.kind,
+                name: None,
+                preview: true,
+            });
+        }
+        Ok(())
+    }
+
+    /// Put the pictures under their last names, and hand the small ones over with their lines.
+    pub fn finish(&mut self, transcript: &mut Transcript) -> Result<()> {
         let folder = self.out.join(folder_name(&self.name));
         std::fs::create_dir_all(&folder)
             .with_context(|| format!("the folder {} could not be made", folder.display()))?;
@@ -375,6 +516,10 @@ impl Keeper {
         }
         // Only if nothing else is in it.
         let _ = std::fs::remove_dir(&self.part);
+        // The chat is worth more than its stickers.
+        if let Err(error) = self.cut_small(&folder, transcript) {
+            eprintln!("the stickers could not be cut out: {error:#}");
+        }
         if let Some(error) = &self.written.error {
             eprintln!("{} screens could not be kept: {error}", self.written.failed);
         }
@@ -551,6 +696,74 @@ mod tests {
         all
     }
 
+    /// A row of a chat: a ground, a face, a name over the sticker, the sticker, a time.
+    fn row_with_sticker(ground: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
+        let within = |x: u32, y: u32, part: (u32, u32, u32, u32)| {
+            (part.0..part.0 + part.2).contains(&x) && (part.1..part.1 + part.3).contains(&y)
+        };
+        (0..200u32 * 600)
+            .flat_map(|at| {
+                let (x, y) = (at % 600, at / 600);
+                if within(x, y, (10, 10, 40, 40)) {
+                    [200, 40, 40]
+                } else if within(x, y, (70, 10, 180, 12)) && x % 3 > 0 {
+                    [20, 20, 20]
+                } else if within(x, y, (70, 40, 130, 150)) {
+                    [(x % 250) as u8, 180, (y % 250) as u8]
+                } else if within(x, y, (215, 176, 40, 10)) && x % 3 > 0 {
+                    [90, 90, 90]
+                } else {
+                    ground(x, y)
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_sticker_is_cut_out_of_its_row() {
+        let plain = row_with_sticker(|_, _| [140, 171, 216]);
+        assert_eq!(drawn(&plain, 600, 200), Some((70, 40, 130, 150)));
+        // Nothing tells it from a patterned wallpaper: the whole row is kept.
+        let pattern = row_with_sticker(|x, y| [(x * 7 % 251) as u8, (y * 5 % 241) as u8, 90]);
+        assert_eq!(drawn(&pattern, 600, 200), Some((0, 0, 600, 200)));
+        // A row with nothing on it, and one of a time alone.
+        assert_eq!(drawn(&[255; 600 * 200 * 3], 600, 200), None);
+        assert_eq!(drawn(&[255; 10 * 10 * 3], 10, 10), None);
+    }
+
+    #[test]
+    fn stickers_are_handed_over_with_their_lines() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut keeper = Keeper::new(folder.path(), "chat-0001");
+        keeper.open();
+        let area = Frame {
+            x: 0.0,
+            y: 100.0,
+            width: 300.0,
+            height: 100.0,
+        };
+        let picture = Picture {
+            width: 600,
+            height: 200,
+            pixels: row_with_sticker(|_, _| [140, 171, 216]),
+        };
+        let id = keeper.keep(Shown::of(Dots::Plain(picture), area, 0.0, 100.0, 2.0));
+        let mut shots = Shots::default();
+        shots.add(id, 0.0, 100.0, 0, vec![(0.0, 100.0)]);
+        let mut read = Transcript {
+            lines: vec![line("[貼圖]"), line("好")],
+            ..Transcript::default()
+        };
+        keeper.name_in(&mut read, shots, &[(0.0, 100.0), (100.0, 120.0)], false);
+        keeper.finish(&mut read).unwrap();
+        let media = read.lines[0].media.as_ref().expect("the sticker");
+        assert_eq!((media.kind, media.preview), ("sticker", true));
+        let png = std::fs::read(folder.path().join(&media.file)).unwrap();
+        let cut = Picture::decode(&png).unwrap();
+        assert_eq!((cut.width, cut.height), (130, 150));
+        assert!(read.lines[1].media.is_none());
+    }
+
     #[test]
     fn a_look_that_shows_nothing_new_is_not_kept() {
         let kept = shots(&[(50.0, 100.0)]);
@@ -665,7 +878,7 @@ mod tests {
         shots.add(old, 0.0, 10.0, 0, vec![(0.0, 10.0)]);
         let mut read = transcript(vec![line("old <b>"), line("new")]);
         keeper.name_in(&mut read, shots, &[(0.0, 10.0), (10.0, 20.0)], false);
-        keeper.finish().unwrap();
+        keeper.finish(&mut read).unwrap();
         let kept = out.join("chat-0001-tree-screens");
         assert_eq!(read.screens.as_deref(), Some("chat-0001-tree-screens"));
         assert_eq!(names(&kept), ["0001.png", "0002.png"]);
@@ -691,7 +904,7 @@ mod tests {
         }
         let mut read = transcript(vec![line("new")]);
         keeper.name_in(&mut read, shots, &[(20.0, 30.0)], true);
-        keeper.finish().unwrap();
+        keeper.finish(&mut read).unwrap();
         assert_eq!(names(&out.join("chat-screens")), ["0001.png"]);
         assert_eq!(read.lines[0].screens, ["0001.png"]);
         assert!(!keeper.part.exists());
@@ -926,7 +1139,8 @@ mod tests {
             (read, keeper, app)
         };
         let (transcript, keeper, app) = read(Some(Keeper::new(&out, "chat")));
-        keeper.unwrap().finish().unwrap();
+        let mut transcript = transcript;
+        keeper.unwrap().finish(&mut transcript).unwrap();
         let kept = out.join("chat-screens");
         let pictures = names(&kept).len();
         assert_eq!(transcript.lines.len(), 14);
