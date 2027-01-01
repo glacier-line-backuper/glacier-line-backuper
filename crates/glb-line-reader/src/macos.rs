@@ -1502,6 +1502,9 @@ impl Screen for MacLine {
     }
 
     fn press(&mut self, handle: usize) -> Result<()> {
+        if self.behind.is_some() {
+            return self.press_behind(handle);
+        }
         self.perform(handle, "AXPress")
     }
 

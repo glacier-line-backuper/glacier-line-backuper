@@ -87,6 +87,18 @@ impl ChatRow {
         }
     }
 
+    /// Whether the title is that of this chat but for spaces, or for an end left out.
+    fn may_be_titled(&self, title: &str) -> bool {
+        let plain = |text: &str| text.split_whitespace().collect::<String>();
+        let (own, other) = (plain(self.title_hint()), plain(title));
+        let begins = |cut: &str, whole: &str| {
+            cut.strip_suffix('…')
+                .or_else(|| cut.strip_suffix("..."))
+                .is_some_and(|begin| !begin.is_empty() && whole.starts_with(begin))
+        };
+        own == other || begins(&own, &other) || begins(&other, &own)
+    }
+
     /// The day of the latest message, when the row tells it.
     pub fn last_date(&self) -> Option<NaiveDate> {
         self.last
@@ -340,6 +352,11 @@ fn finished(reader: &mut Reader, begun: bool) -> Result<Transcript> {
 }
 
 /// How many photos of one chat are pictured in one run: each takes a few seconds.
+/// So many turns in a row that change nothing tell that the list of chats is at its end.
+const STILL_AT_END: usize = 3;
+/// No list of chats is longer than so many turns of three times its height.
+const MOST_TURNS_TO_FIRST: usize = 200;
+
 const PHOTOS_PER_CHAT: usize = 40;
 
 /// What a line of a chat LINE saved as text stands for, where that is a file: LINE writes a
@@ -513,6 +530,8 @@ pub struct Chats<'a> {
     fresh: bool,
     /// LINE was started again and the chat being read is no longer open.
     anew: bool,
+    /// The chat that was open when the list of chats was last looked at.
+    shown: Option<String>,
 }
 
 /// The ways a chat is read off the screen.
@@ -568,6 +587,7 @@ impl<'a> Chats<'a> {
             why_over: Over::default(),
             fresh: false,
             anew: false,
+            shown: None,
         }
     }
 
@@ -1012,6 +1032,7 @@ impl<'a> Chats<'a> {
         let mut before: Vec<String> = Vec::new();
         // How many chats there are to read, where the app tells all of them at once.
         let mut total = 0;
+        self.to_first_chat()?;
         loop {
             if self.pause_point()? {
                 self.not_reached = in_view;
@@ -1034,6 +1055,10 @@ impl<'a> Chats<'a> {
                 done += 1;
                 let readings = self.read_row(row, *twin, done)?;
                 self.hand_over(row, readings, done, total, sink)?;
+                // LINE moves the list by itself when a chat is opened, back to where it stood
+                // before perhaps: that says nothing of its end.
+                before.clear();
+                unchanged = 0;
                 if self.options.max_chats.is_some_and(|max| done >= max) {
                     self.why_over = Over::Enough;
                     self.not_reached = in_view;
@@ -1057,17 +1082,48 @@ impl<'a> Chats<'a> {
             // Nothing left among the chats in view: move the list on, until it moves no more.
             let labels: Vec<String> = rows.into_iter().map(|row| row.label).collect();
             unchanged = if labels == before { unchanged + 1 } else { 0 };
-            if unchanged >= 2 || !self.screen.scroll(list, -(list.height * 0.7))? {
+            if unchanged >= STILL_AT_END || !self.move_chats(list, -(list.height * 0.7))? {
                 self.whole_list = true;
                 self.not_reached = self.options.only.len() - named.len();
                 break;
             }
             before = labels;
-            self.settle();
         }
         // Leave the app where it was found: at its chat list.
         let _ = self.show_chat_list();
         Ok(done)
+    }
+
+    /// Go to the upper end of the list of chats. It stands where the user or the run before left
+    /// it, and what is over that place would not be read.
+    fn to_first_chat(&mut self) -> Result<()> {
+        let mut before: Option<Vec<String>> = None;
+        let mut unchanged = 0;
+        for _ in 0..MOST_TURNS_TO_FIRST {
+            let list = self.show_chat_list()?;
+            let rows = self.chat_rows(list)?;
+            let labels: Vec<String> = rows.into_iter().map(|row| row.label).collect();
+            unchanged = if before.as_ref() == Some(&labels) {
+                unchanged + 1
+            } else {
+                0
+            };
+            if unchanged >= 2 || !self.move_chats(list, list.height * 3.0)? {
+                break;
+            }
+            before = Some(labels);
+        }
+        Ok(())
+    }
+
+    /// Move the list of chats, and wait until it has come to rest. Right after a chat was open
+    /// LINE may take a moment to answer the wheel: a list that does not move is given more time.
+    fn move_chats(&mut self, list: Frame, distance: f64) -> Result<bool> {
+        let moves = self.screen.scroll(list, distance)?;
+        if moves && !self.screen.rests(SETTLE * 2) {
+            self.settle();
+        }
+        Ok(moves)
     }
 
     fn chat_rows(&mut self, list: Frame) -> Result<Vec<ChatRow>> {
@@ -1084,7 +1140,9 @@ impl<'a> Chats<'a> {
             let root = self.screen.read()?;
             let window = Window::of(&root);
             if let Some(list) = window.chat_list {
-                return Ok(list.frame);
+                let list = list.frame;
+                self.shown = window.message_list.and(window.title);
+                return Ok(list);
             }
             let (in_a_chat, tab) = (window.message_list.is_some(), window.chats_tab);
             let notice = phone::notice_button(&root);
@@ -1099,6 +1157,9 @@ impl<'a> Chats<'a> {
                 self.screen.begin()?;
             }
             sleep(SETTLE * 2);
+        }
+        if asks_to_sign_in(&self.screen.read()?) {
+            anyhow::bail!("LINE is signed out: it asks for a name and a password. Sign in to LINE")
         }
         anyhow::bail!("LINE's chat list is not on screen. Open the Chats tab of LINE")
     }
@@ -1892,11 +1953,10 @@ impl<'a> Chats<'a> {
                 return Ok(());
             }
             let labels: Vec<String> = rows.into_iter().map(|row| row.label).collect();
-            if labels == before || !self.screen.scroll(list, -(list.height * 0.7))? {
+            if labels == before || !self.move_chats(list, -(list.height * 0.7))? {
                 anyhow::bail!("a chat was not found again in the list of chats");
             }
             before = labels;
-            self.settle();
         }
     }
 
@@ -2020,6 +2080,14 @@ impl<'a> Chats<'a> {
                 last = Some((title, list));
             }
             if Instant::now() > deadline {
+                // The chat that was open before is still there: reading it would tell that the
+                // one asked for was read.
+                if let Some((title, _)) = &last
+                    && self.shown.as_ref() == Some(title)
+                    && !row.may_be_titled(title)
+                {
+                    anyhow::bail!("LINE went on showing another chat than the one asked for");
+                }
                 // A title LINE words differently in the two places: trust the click.
                 return last.context("LINE did not open the chat that was asked for");
             }
@@ -2187,6 +2255,19 @@ fn by_what_rows_say(last: &[Glimpse], now: &[Glimpse], usual: Option<f64>) -> Op
     Some((now.len() - fresh, moved))
 }
 
+/// Whether what LINE shows is where one signs in: fields for a name and a password, one over
+/// the other, and no list at all.
+fn asks_to_sign_in(root: &Node) -> bool {
+    let all = root.walk();
+    let fields: Vec<&&Node> = all.iter().filter(|node| node.role == Role::Edit).collect();
+    !all.iter()
+        .any(|node| matches!(node.role, Role::List | Role::Row))
+        && matches!(fields.as_slice(), [name, password]
+            if (name.frame.x - password.frame.x).abs() < 4.0
+                && (name.frame.width - password.frame.width).abs() < 4.0
+                && name.frame.bottom() <= password.frame.y + 4.0)
+}
+
 #[cfg(test)]
 mod walk_tests {
     use super::*;
@@ -2206,6 +2287,22 @@ mod walk_tests {
             handle: 0,
             children,
         }
+    }
+
+    #[test]
+    fn a_line_that_asks_to_sign_in_is_not_taken_for_one_without_its_list() {
+        let field = |label: &str, y: f64| node(Role::Edit, label, (245.0, y, 279.0, 42.0), vec![]);
+        let button = || node(Role::Button, "Log in", (245.0, 284.0, 280.0, 42.0), vec![]);
+        let window = |children| node(Role::Window, "LINE", (193.0, 40.0, 604.0, 421.0), children);
+        let signing_in = vec![field("Mail", 189.0), field("Password", 232.0), button()];
+        assert!(asks_to_sign_in(&window(signing_in)));
+        // The field of the search and the one messages are written in.
+        let list = node(Role::List, "", (0.0, 60.0, 300.0, 400.0), vec![]);
+        let search = || node(Role::Edit, "Search", (10.0, 20.0, 200.0, 20.0), vec![]);
+        let write = || node(Role::Edit, "", (320.0, 400.0, 400.0, 40.0), vec![]);
+        assert!(!asks_to_sign_in(&window(vec![search(), list, write()])));
+        assert!(!asks_to_sign_in(&window(vec![search(), write()])));
+        assert!(!asks_to_sign_in(&window(vec![button()])));
     }
 
     #[test]

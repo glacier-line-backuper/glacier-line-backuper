@@ -290,6 +290,9 @@ enum Command {
         /// Move the list by this much first
         #[arg(long)]
         scroll: Option<f64>,
+        /// Leave LINE behind other windows (on a Mac)
+        #[arg(long)]
+        in_background: bool,
     },
     /// Turn the wheel over the message list and say what moved (diagnosis)
     ScrollTest {
@@ -333,7 +336,10 @@ fn main() -> Result<()> {
             taken,
             ocr,
         } => replay(&folder, &out, &kind, today, taken, &ocr),
-        Command::Chats { scroll } => chats(scroll),
+        Command::Chats {
+            scroll,
+            in_background,
+        } => chats(scroll, in_background),
         Command::Windows {
             key,
             press,
@@ -459,8 +465,12 @@ fn scroll_test(steps: u32, down: bool) -> Result<()> {
     Ok(())
 }
 
-fn chats(scroll: Option<f64>) -> Result<()> {
-    let (mut screen, _) = connect_desktop()?;
+fn chats(scroll: Option<f64>, in_background: bool) -> Result<()> {
+    let (mut screen, _) = if in_background {
+        glb_line_reader::connect_behind()?
+    } else {
+        connect_desktop()?
+    };
     screen.begin()?;
     let root = screen.read()?;
     let window = glb_line_reader::line::Window::of(&root);

@@ -13,15 +13,16 @@
 //! followed, and a reading ends where another chat was opened.
 
 use super::{
-    AX_VALUE_POINT, AX_VALUE_SIZE, CFBooleanGetValue, CGEventPostToPid,
-    CGEventSetIntegerValueField, CGEventSetLocation, Cf, CfRef, MacLine, OnScreen, Pair,
-    all_windows, app_in_front, attribute, pair_attribute, set_flag, strokes, text_attribute,
+    AX_VALUE_POINT, AX_VALUE_SIZE, AXUIElementCreateApplication, CFBooleanGetValue,
+    CGEventPostToPid, CGEventSetIntegerValueField, CGEventSetLocation, Cf, CfRef, MacLine,
+    OnScreen, Pair, all_windows, app_in_front, attribute, pair_attribute, set_flag, strokes,
+    text_attribute,
 };
 use crate::line::{Window, strip_member_count};
 use crate::ui::{Frame, Node, Role, Screen};
 use anyhow::{Context, Result, bail};
 use std::ffi::{c_char, c_void};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 unsafe extern "C" {
     fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
@@ -29,6 +30,8 @@ unsafe extern "C" {
 
 /// The field of an event that holds the number of the window it is for.
 const FIELD_WINDOW: u32 = 51;
+/// How long after a press LINE may still come to the front for it.
+const COMES_FORWARD: Duration = Duration::from_millis(900);
 /// How often a look is taken again because the window moved or was drawn anew meanwhile.
 const LOOKS: usize = 5;
 
@@ -140,6 +143,35 @@ impl MacLine {
             set_flag(front.0, "AXFrontmost", true);
         }
         Ok(false)
+    }
+
+    /// Press something in LINE and leave the user's app in front. LINE comes to the front a
+    /// moment after a chat is opened in it, so it is waited for, and the app that was there is
+    /// given its place back. An app the user turns to meanwhile, LINE as well if it was in front
+    /// before, is left alone.
+    pub(super) fn press_behind(&mut self, handle: usize) -> Result<()> {
+        // By the order of the windows: not every app answers the system whether it is in front.
+        let front = front_process().filter(|process| *process != self.pid);
+        // (A click sent to LINE alone leaves the front as it is, but does not always open a chat.)
+        self.perform(handle, "AXPress")?;
+        let Some(front) = front else { return Ok(()) };
+        let began = Instant::now();
+        while began.elapsed() < COMES_FORWARD {
+            std::thread::sleep(Duration::from_millis(15));
+            if front_process() == Some(self.pid) {
+                // SAFETY: creates an owned reference to the app; a process that ended meanwhile
+                // only makes setting the flag fail.
+                let app = Cf::new(unsafe { AXUIElementCreateApplication(front) });
+                let given = app.is_some_and(|app| set_flag(app.0, "AXFrontmost", true));
+                if std::env::var_os("GLB_READER_TRACE").is_some() {
+                    eprintln!(
+                        "LINE came forward after {:?}, given back: {given}",
+                        began.elapsed()
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn reading_behind(&mut self, title: &str) {
@@ -282,6 +314,14 @@ impl MacLine {
         }
         Ok(true)
     }
+}
+
+/// The process whose ordinary window is the front one.
+fn front_process() -> Option<i32> {
+    super::windows_on_screen()
+        .into_iter()
+        .find(|window| window.layer == 0)
+        .map(|window| window.process)
 }
 
 /// The window of a process that holds a part of the screen, seen or not: the smallest, since

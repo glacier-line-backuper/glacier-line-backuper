@@ -58,6 +58,14 @@ struct App {
     restarts: Option<usize>,
     /// The list of chats does not open this one.
     broken: Option<usize>,
+    /// The list takes the press for this one, and nothing comes of it.
+    deaf: Option<usize>,
+    /// How many chats the list shows at a time, and the first of them that is in view now.
+    shows: usize,
+    first: usize,
+    /// So many turns of the wheel the list of chats does not answer after a chat was opened.
+    sleepy: usize,
+    sleeps: usize,
     /// Its search goes to a day.
     has_calendar: bool,
     /// How many rows are there when a chat is opened.
@@ -153,6 +161,11 @@ impl App {
             each_look: 0,
             restarts: None,
             broken: None,
+            deaf: None,
+            shows: usize::MAX,
+            first: 0,
+            sleepy: 0,
+            sleeps: 0,
             has_calendar: false,
             fetched_at_first: 40,
             looks: 0,
@@ -214,9 +227,11 @@ impl Screen for App {
                 .chats
                 .iter()
                 .enumerate()
+                .skip(self.first)
+                .take(self.shows)
                 .map(|(at, chat)| {
                     let place = Frame {
-                        y: list.y + at as f64 * 40.0,
+                        y: list.y + (at - self.first) as f64 * 40.0,
                         height: 40.0,
                         ..list
                     };
@@ -259,9 +274,15 @@ impl Screen for App {
     }
 
     fn press(&mut self, handle: usize) -> Result<()> {
+        if handle > 0 && self.deaf == Some(handle - 1) {
+            return Ok(());
+        }
         if handle > 0 && self.broken != Some(handle - 1) {
             self.open = Some(handle - 1);
             self.opened.push(handle - 1);
+            // LINE moves its list of chats by itself when one is opened.
+            self.first = self.first.saturating_sub(2);
+            self.sleeps = self.sleepy;
             self.back = 0.0;
             self.fetched = self.chats[handle - 1].rows.len().min(self.fetched_at_first);
         } else if handle > 0 {
@@ -271,7 +292,21 @@ impl Screen for App {
     }
 
     fn scroll(&mut self, list: Frame, distance: f64) -> Result<bool> {
-        if list.x < LIST.x || self.open.is_none() {
+        if list.x < LIST.x {
+            if self.sleeps > 0 {
+                self.sleeps -= 1;
+                return Ok(true);
+            }
+            let by = (distance.abs() / 40.0) as usize;
+            let last = self.chats.len().saturating_sub(self.shows);
+            self.first = if distance > 0.0 {
+                self.first.saturating_sub(by)
+            } else {
+                (self.first + by).min(last)
+            };
+            return Ok(true);
+        }
+        if self.open.is_none() {
             return Ok(true);
         }
         let mut goes = distance * (0.6 + self.dice.roll(41) as f64 / 100.0);
@@ -471,6 +506,40 @@ fn a_chat_that_fails_does_not_end_the_run() {
     assert!(matches!(&read[0], Chat::Read(t) if t.title == "一" && t.reached_start));
     assert!(matches!(&read[1], Chat::Failed { title, method: None, .. } if title == "二"));
     assert!(matches!(&read[2], Chat::Read(t) if t.title == "三" && t.reached_start));
+}
+
+#[test]
+fn all_chats_are_read_wherever_the_list_stood_and_however_it_moves_by_itself() {
+    let mut dice = Dice(31);
+    let chats = (0..40).map(|n| made_up_chat(&format!("聊天{n}"), 12, &mut dice));
+    let mut app = App::new(chats.collect(), Manners::default(), 9);
+    (app.shows, app.first, app.sleepy) = (15, 22, 2);
+    let (read, outcome) = run(&mut app, by_the_tree());
+    let failed: Vec<_> = (read.iter())
+        .filter(|chat| matches!(chat, Chat::Failed { .. }))
+        .collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(outcome.unwrap(), 40);
+    assert_eq!(app.opened, (0..40).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_chat_left_open_is_not_taken_for_the_one_asked_for() {
+    let folder = tempfile::tempdir().unwrap();
+    let options = || ChatsOptions {
+        known: Some(folder.path().join("known.json")),
+        ..by_the_tree()
+    };
+    let mut app = App::new(three_chats(), Manners::default(), 9);
+    app.deaf = Some(1);
+    let (read, outcome) = run(&mut app, options());
+    assert_eq!(outcome.unwrap(), 2);
+    assert!(matches!(&read[1], Chat::Failed { title, method: None, .. } if title == "二"));
+    // It was not read, so the next run asks for it again, and for it alone.
+    app.deaf = None;
+    let (read, outcome) = run(&mut app, options());
+    assert_eq!(outcome.unwrap(), 1);
+    assert!(matches!(&read[0], Chat::Read(t) if t.title == "二" && t.reached_start));
 }
 
 #[test]
