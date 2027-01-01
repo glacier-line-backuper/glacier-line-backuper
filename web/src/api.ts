@@ -268,6 +268,47 @@ export interface MediaAttachment {
   sha256: string | null;
 }
 
+/** A photo or video of an album or a note. What LINE no longer shows is kept and has `gone_since`. */
+export interface KeptItem {
+  path: string;
+  mime?: string;
+  size: number;
+  sha256: string;
+  since: string;
+  gone_since?: string;
+}
+
+export interface Album {
+  id: string;
+  name: string;
+  earlier_names?: string[];
+  items: KeptItem[];
+  /** How many items LINE said it has. */
+  told?: number;
+  whole: boolean;
+  read_at: string;
+  gone_since?: string;
+}
+
+export interface Note {
+  id: string;
+  author: string;
+  at: string;
+  text: string;
+  /** What it said before it was changed, the oldest first. */
+  earlier_texts?: string[];
+  items?: KeptItem[];
+  comments?: { author: string; at?: string; text: string }[];
+  read_at: string;
+  gone_since?: string;
+}
+
+/** What LINE keeps beside the messages of a chat. */
+export interface Keepsakes {
+  albums: Album[];
+  notes: Note[];
+}
+
 export interface MessageRecord {
   format_version: number;
   id: string;
@@ -794,6 +835,19 @@ export const api = {
           mime: file.type || undefined,
           data_base64,
         }),
+      }
+    );
+  },
+  getKeepsakes: (chatId: string) =>
+    apiFetch<Keepsakes>(`/api/chats/${encodeURIComponent(chatId)}/keepsakes`),
+  /** Add one file to the album of this name, which is made if there is none. */
+  addToAlbum: async (chatId: string, name: string, file: File) => {
+    const data_base64 = arrayBufferToBase64(await file.arrayBuffer());
+    return apiFetch<{ album_id: string; added: boolean; items: number }>(
+      `/api/chats/${encodeURIComponent(chatId)}/keepsakes/albums`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ name, filename: file.name, data_base64 }),
       }
     );
   },

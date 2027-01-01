@@ -1,26 +1,30 @@
 import { ExternalLink } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { api, ChatLinkItem, MediaItem } from '../api';
+import { api, ChatLinkItem, Keepsakes, MediaItem } from '../api';
 import { useApp } from '../AppContext';
 import { saveMedia } from '../lib/download';
 import { formatBytes, formatTimestamp } from '../lib/format';
 import { mediaFileName, toMediaRef } from '../lib/media';
+import { Albums, Notes } from './Keepsakes';
 import { MediaThumb } from './MediaThumb';
 import { handleExternalLinkClick } from './RichText';
 
-type CabinetTab = 'photos' | 'files' | 'links';
+type CabinetTab = 'photos' | 'files' | 'links' | 'albums' | 'notes';
 
 interface CabinetProps {
   chatId: string;
   refreshKey: string;
 }
 
-/** Side panel with all media, files and links of a chat. */
+/** Side panel with all media, files, links, albums and notes of a chat. */
 export function Cabinet({ chatId, refreshKey }: CabinetProps) {
   const { t, load, download, openChat, openLightbox } = useApp();
   const [tab, setTab] = useState<CabinetTab>('photos');
   const [media, setMedia] = useState<MediaItem[]>([]);
   const [links, setLinks] = useState<ChatLinkItem[]>([]);
+  const [kept, setKept] = useState<Keepsakes>({ albums: [], notes: [] });
+  // Counts the albums brought in here, to load them.
+  const [broughtIn, setBroughtIn] = useState(0);
 
   useEffect(() => {
     let stale = false;
@@ -38,11 +42,28 @@ export function Cabinet({ chatId, refreshKey }: CabinetProps) {
     };
   }, [chatId, refreshKey, load]);
 
+  useEffect(() => {
+    let stale = false;
+    void load(async () => {
+      const next = await api.getKeepsakes(chatId);
+      if (!stale) setKept(next);
+    });
+    return () => {
+      stale = true;
+    };
+  }, [chatId, refreshKey, broughtIn, load]);
+
   const entries = media.map((item) => ({ item, ref: toMediaRef(item, item.media) }));
   const isPhoto = (kind: string) => kind === 'image' || kind === 'video';
   const photos = entries.filter(({ ref }) => isPhoto(ref.kind));
   const files = entries.filter(({ ref }) => !isPhoto(ref.kind));
-  const count = { photos: photos.length, files: files.length, links: links.length }[tab];
+  const count = {
+    photos: photos.length,
+    files: files.length,
+    links: links.length,
+    albums: kept.albums.length,
+    notes: kept.notes.length,
+  }[tab];
 
   const tabButton = (id: CabinetTab, label: string) => (
     <button
@@ -60,10 +81,23 @@ export function Cabinet({ chatId, refreshKey }: CabinetProps) {
         {tabButton('photos', `${t.cabinetPhotosTab} (${photos.length})`)}
         {tabButton('files', `${t.cabinetFilesTab} (${files.length})`)}
         {tabButton('links', `${t.cabinetLinksTab} (${links.length})`)}
+        {tabButton('albums', `${t.cabinetAlbumsTab} (${kept.albums.length})`)}
+        {tabButton('notes', `${t.cabinetNotesTab} (${kept.notes.length})`)}
       </div>
 
       <div style={{ flex: 1, overflowY: 'auto', padding: 12 }}>
         {count === 0 && <div className="cabinet-empty">{t.cabinetEmpty}</div>}
+
+        {tab === 'albums' && (
+          <Albums
+            key={chatId}
+            chatId={chatId}
+            albums={kept.albums}
+            onChanged={() => setBroughtIn((n) => n + 1)}
+          />
+        )}
+
+        {tab === 'notes' && <Notes key={chatId} chatId={chatId} notes={kept.notes} />}
 
         {tab === 'photos' && (
           <div className="cabinet-photos">

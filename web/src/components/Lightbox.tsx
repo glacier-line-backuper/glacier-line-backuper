@@ -37,16 +37,18 @@ export function Lightbox({ item, onClose }: { item: MediaRef; onClose: () => voi
       )}
       <div className="lightbox-bar" onClick={(e) => e.stopPropagation()}>
         <span>{item.title}</span>
-        <button
-          type="button"
-          className="btn btn-sm"
-          onClick={() => {
-            onClose();
-            openChat(item.chatId, item.seq);
-          }}
-        >
-          {t.jumpToChat}
-        </button>
+        {item.seq !== undefined && (
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => {
+              onClose();
+              openChat(item.chatId, item.seq);
+            }}
+          >
+            {t.jumpToChat}
+          </button>
+        )}
         {item.kind !== 'image' && (
           <button
             type="button"

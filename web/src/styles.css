@@ -629,11 +629,13 @@ html, body, #root {
 
 .cabinet-tabs {
   display: flex;
+  flex-wrap: wrap;
   border-bottom: 1px solid var(--border);
 }
 
 .cabinet-tab-btn {
-  flex: 1;
+  flex: 1 1 auto;
+  white-space: nowrap;
   border: none;
   background: transparent;
   color: var(--text-muted);
@@ -1095,6 +1097,64 @@ mark.hl {
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+
+.cabinet-photo.gone {
+  position: relative;
+}
+
+.cabinet-photo.gone img,
+.cabinet-photo.gone video {
+  opacity: 0.55;
+}
+
+.cabinet-photo.gone .unsent-pill {
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  bottom: 4px;
+  background: var(--bg-panel);
+}
+
+.album-title {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-main);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.album-title svg {
+  flex-shrink: 0;
+}
+
+.note-text {
+  margin: 6px 0;
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.note-earlier {
+  padding-left: 8px;
+  border-left: 3px solid var(--border);
+  color: var(--text-muted);
+}
+
+.note-comment {
+  margin-top: 6px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: var(--bg-hover);
+  overflow-wrap: anywhere;
 }
 
 .cabinet-row {
