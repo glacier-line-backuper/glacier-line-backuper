@@ -26,6 +26,7 @@ impl BackupStore {
         let html = render_chat_html(
             &chat,
             &messages,
+            &self.keepsakes(chat_id)?,
             self_sender,
             HtmlMediaMode::InlineBase64 {
                 read_media: &reader,
@@ -49,7 +50,9 @@ impl BackupStore {
             return Ok(None);
         };
         let messages = MessageLog::load(&chat_dir, &self.cipher)?.into_visible();
-        let html = render_chat_html(&chat, &messages, self_sender, HtmlMediaMode::RelativePaths);
+        let kept = self.keepsakes(chat_id)?;
+        let mode = HtmlMediaMode::RelativePaths;
+        let html = render_chat_html(&chat, &messages, &kept, self_sender, mode);
 
         let text_opts =
             SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -82,6 +85,16 @@ impl BackupStore {
         for path in screens {
             if let Ok(Some(bytes)) = self.read_media_bytes(chat_id, path) {
                 zip.start_file(path, media_opts)?;
+                zip.write_all(&bytes)?;
+            }
+        }
+        if kept != glb_model::Keepsakes::default() {
+            zip.start_file(crate::keepsakes::KEEPSAKES_FILE, text_opts)?;
+            zip.write_all(serde_json::to_string_pretty(&kept)?.as_bytes())?;
+        }
+        for item in crate::keepsakes::files_of(&kept) {
+            if let Ok(Some(bytes)) = self.read_media_bytes(chat_id, &item.path) {
+                zip.start_file(item.path.as_str(), media_opts)?;
                 zip.write_all(&bytes)?;
             }
         }

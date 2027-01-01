@@ -10,6 +10,7 @@ const MIME_BY_EXT: &[(&str, &str)] = &[
     ("jpeg", "image/jpeg"),
     ("gif", "image/gif"),
     ("webp", "image/webp"),
+    ("heic", "image/heic"),
     ("mp4", "video/mp4"),
     ("mov", "video/quicktime"),
     ("webm", "video/webm"),
@@ -53,6 +54,9 @@ pub fn sniff_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
         let brand = &bytes[8..12];
         if brand == b"M4A " || brand == b"M4B " {
             return Some("audio/mp4");
+        }
+        if matches!(brand, b"heic" | b"heix" | b"mif1" | b"msf1") {
+            return Some("image/heic");
         }
         if &brand[0..2] == b"qt" {
             return Some("video/quicktime");
@@ -163,6 +167,11 @@ mod tests {
         assert_eq!(
             sniff_mime_from_bytes(b"\x00\x00\x00\x18ftypmp42rest"),
             Some("video/mp4")
+        );
+        // A photo of an iPhone is in the same container as a video.
+        assert_eq!(
+            sniff_mime_from_bytes(b"\x00\x00\x00\x18ftypheicrest"),
+            Some("image/heic")
         );
     }
 

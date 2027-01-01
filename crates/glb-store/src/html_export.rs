@@ -5,8 +5,8 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use glb_model::{
-    ChatInfo, MediaAttachment, MessageRecord, MessageType, Reading, ReadingMethod, ReadingPlatform,
-    guess_mime_from_filename,
+    ChatInfo, Keepsakes, KeptItem, MediaAttachment, MessageRecord, MessageType, Reading,
+    ReadingMethod, ReadingPlatform, guess_mime_from_filename,
 };
 use std::fmt::Write;
 
@@ -25,6 +25,7 @@ pub(crate) enum HtmlMediaMode<'a> {
 pub(crate) fn render_chat_html(
     chat: &ChatInfo,
     messages: &[MessageRecord],
+    kept: &Keepsakes,
     self_sender: Option<&str>,
     mode: HtmlMediaMode<'_>,
 ) -> String {
@@ -205,6 +206,12 @@ main {{
 }}
 .readings summary {{ cursor: pointer; }}
 .readings div {{ white-space: pre-wrap; word-break: break-word; margin: 4px 0; }}
+.kept {{ margin: 28px 0 12px; }}
+.kept h2 {{ font-size: 16px; }}
+.kept .bubble {{ max-width: 100%; }}
+.kept-items {{ display: flex; flex-wrap: wrap; gap: 8px; }}
+.kept-items img, .kept-items video {{ max-width: 180px; max-height: 180px; border-radius: 8px; }}
+.meta a {{ color: #0284c7; }}
 .system-msg {{
   align-items: center;
   text-align: center;
@@ -218,7 +225,7 @@ main {{
 <header>
   <div>
     <h1>{title_esc}</h1>
-    <div class="meta">共 {count} 則訊息 · 成員 {members} 人 · 由 Glacier Line Backuper 匯出</div>
+    <div class="meta">共 {count} 則訊息 · 成員 {members} 人 · 由 Glacier Line Backuper 匯出{kept_link}</div>
   </div>
   <input id="filter" type="search" placeholder="在此對話中搜尋關鍵字..." oninput="filterMsgs(this.value)" />
 </header>
@@ -226,6 +233,12 @@ main {{
 "#,
         count = messages.len(),
         members = chat.members.len(),
+        kept_link = if *kept == Keepsakes::default() {
+            String::new()
+        } else {
+            let (albums, notes) = (kept.albums.len(), kept.notes.len());
+            format!(r##" · <a href="#kept">相簿 {albums} 本、記事本 {notes} 則</a>"##)
+        },
     );
 
     let by_id: std::collections::HashMap<&str, &MessageRecord> =
@@ -349,6 +362,7 @@ main {{
         );
     }
 
+    render_keepsakes(&mut html, kept, mode);
     html.push_str(
         r#"</main>
 <script>
@@ -371,6 +385,77 @@ function filterMsgs(q) {
     );
 
     html
+}
+
+/// The albums and notes, after the messages. In a page that stands alone an album is only named:
+/// all its photos in one file would be too much for a browser.
+fn render_keepsakes(html: &mut String, kept: &Keepsakes, mode: HtmlMediaMode<'_>) {
+    if *kept == Keepsakes::default() {
+        return;
+    }
+    let gone = |gone: bool| match gone {
+        true => r#" <span class="unsent-badge">LINE 已不再顯示（已保留）</span>"#,
+        false => "",
+    };
+    let items = |html: &mut String, items: &[KeptItem]| {
+        html.push_str(r#"<div class="kept-items">"#);
+        for item in items {
+            let media = MediaAttachment {
+                path: item.path.clone(),
+                mime: item.mime.clone(),
+                size: Some(item.size),
+                sha256: None,
+            };
+            let tag = render_media_tag(mode, &media, MessageType::File).unwrap_or_default();
+            let _ = write!(html, "<div>{tag}{}</div>", gone(item.gone_since.is_some()));
+        }
+        html.push_str("</div>");
+    };
+    html.push_str(r#"<section id="kept">"#);
+    for album in &kept.albums {
+        let _ = write!(
+            html,
+            r#"<div class="kept"><h2>相簿：{}{}</h2><div class="meta">{} 個項目</div>"#,
+            escape_html(&album.name),
+            gone(album.gone_since.is_some()),
+            album.items.len()
+        );
+        match mode {
+            HtmlMediaMode::RelativePaths => items(html, &album.items),
+            HtmlMediaMode::InlineBase64 { .. } => {
+                html.push_str(r#"<div class="meta">照片和影片在 ZIP 匯出裡。</div>"#);
+            }
+        }
+        html.push_str("</div>\n");
+    }
+    for note in &kept.notes {
+        let _ = write!(
+            html,
+            r#"<div class="kept"><h2>記事本：{}{}</h2><div class="meta">{}</div><div class="bubble">{}</div>"#,
+            escape_html(&note.author),
+            gone(note.gone_since.is_some()),
+            note.at.format("%Y-%m-%d %H:%M"),
+            escape_html(&note.text)
+        );
+        if !note.earlier_texts.is_empty() {
+            html.push_str(r#"<details class="readings"><summary>修改前的內容</summary>"#);
+            for text in &note.earlier_texts {
+                let _ = write!(html, "<div>{}</div>", escape_html(text));
+            }
+            html.push_str("</details>");
+        }
+        items(html, &note.items);
+        for comment in &note.comments {
+            let _ = write!(
+                html,
+                r#"<div class="meta"><b>{}</b> {}</div>"#,
+                escape_html(&comment.author),
+                escape_html(&comment.text)
+            );
+        }
+        html.push_str("</div>\n");
+    }
+    html.push_str("</section>");
 }
 
 /// The versions of a message whose sources disagree, folded away.
