@@ -23,8 +23,10 @@ import { Wizard } from './components/Wizard';
 import { useCollector } from './hooks/useCollector';
 import { useLineApp } from './hooks/useLineApp';
 import { useSelfNames } from './hooks/useSelfNames';
+import { usePhone } from './hooks/usePhone';
 import { useStoredState } from './hooks/useStoredState';
 import { Locale, messages } from './i18n';
+import { BACK_RANK, useBack } from './lib/back';
 import { errorMessage } from './lib/format';
 import type { KeptTarget } from './lib/keepsakes';
 import { MediaRef } from './lib/media';
@@ -141,6 +143,7 @@ export function App() {
     vaultUnlocked,
     collector !== null && sourcesOf(collector.config).includes('line_app')
   );
+  const phone = usePhone(() => void load(refreshCoreData));
   const lastSyncAt = collector?.last_sync?.finished_at ?? null;
   const lineAppRunAt = lineApp.status?.run?.finished_at ?? null;
   const refreshKey = `${lastSyncAt ?? ''}:${dataRevision}`;
@@ -165,15 +168,30 @@ export function App() {
     }
   }, [vaultUnlocked, chats, onboarded]);
 
-  const openChat = useCallback((chatId: string, seq?: number) => {
-    setChatTarget({ chatId, seq, asked: true });
+  /** The page a chat was opened from, and is left for again. */
+  const [cameFrom, setCameFrom] = useState<Tab | null>(null);
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
+  const showChat = useCallback((target: ChatTarget) => {
+    if (tabRef.current !== 'chats') setCameFrom(tabRef.current);
+    setChatTarget(target);
     setTab('chats');
   }, []);
+  const leaveChat = useCallback(() => {
+    if (cameFrom) setTab(cameFrom);
+    setCameFrom(null);
+  }, [cameFrom]);
+  useBack(BACK_RANK.page, tab !== 'overview', () => setTab('overview'));
 
-  const openKept = useCallback((chatId: string, kept: KeptTarget) => {
-    setChatTarget({ chatId, kept, asked: true });
-    setTab('chats');
-  }, []);
+  const openChat = useCallback(
+    (chatId: string, seq?: number) => showChat({ chatId, seq, asked: true }),
+    [showChat]
+  );
+
+  const openKept = useCallback(
+    (chatId: string, kept: KeptTarget) => showChat({ chatId, kept, asked: true }),
+    [showChat]
+  );
 
   const openSourceSetting = useCallback(() => {
     setTab('auto');
@@ -206,6 +224,7 @@ export function App() {
   const selectTab = (next: Tab) => {
     // Opened from the menu, a chat shows its latest messages instead of the last search hit.
     if (next === 'chats') setChatTarget((prev) => prev && { chatId: prev.chatId });
+    setCameFrom(null);
     setTab(next);
     // What the reader has brought so far; the end of its run is noticed by itself.
     if (lineApp.status?.running) void load(refreshCoreData);
@@ -286,6 +305,7 @@ export function App() {
           caps={caps}
           collector={collector}
           lineApp={lineApp.status}
+          phone={phone}
           accounts={accounts}
           onSwitchAccount={(id) => handleAccountChange(() => api.switchAccount(id))}
           onCreateAccount={(label) => handleAccountChange(() => api.createAccount(label))}
@@ -301,6 +321,7 @@ export function App() {
               encryption={encryption}
               collectorCtl={collectorCtl}
               lineApp={lineApp}
+              phone={phone}
               onOpenAutoBackup={() => setTab('auto')}
               chats={chatList}
             >
@@ -311,6 +332,7 @@ export function App() {
             <AutoBackupPage
               collectorCtl={collectorCtl}
               lineApp={lineApp}
+              phone={phone}
               onRetryGap={handleRetryHistoryGap}
               onDismissGap={handleDismissHistoryGap}
               onOpenImport={() => setTab('import')}
@@ -320,6 +342,8 @@ export function App() {
             <ChatsPage
               chats={chatList}
               target={chatTarget}
+              cameFrom={cameFrom}
+              onLeaveChat={leaveChat}
               avatarIds={status?.avatar_ids ?? []}
               gaps={gapsToShow(collector)}
               historyGaps={collector?.history_gaps ?? []}
@@ -386,6 +410,7 @@ export function App() {
             status={status}
             collectorCtl={collectorCtl}
             lineApp={lineApp.status}
+            phone={phone}
             onBackupDirChanged={handleBackupDirChanged}
             onFinish={(nextTab) => {
               setOnboarded('1');

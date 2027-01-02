@@ -17,6 +17,7 @@ import {
 import { CollectorController } from '../hooks/useCollector';
 import { SelfNames } from '../hooks/useSelfNames';
 import { Locale } from '../i18n';
+import { phoneBridge } from '../lib/phone';
 
 export type ThemeMode = 'system' | 'light' | 'dark';
 
@@ -57,6 +58,8 @@ export function SettingsPage({
   const [pwConfirm, setPwConfirm] = useState('');
   const [busy, setBusy] = useState(false);
 
+  /** The app on the phone has its own place for the backup, and no computer's ways. */
+  const onPhone = phoneBridge() !== null;
   const isEncrypted = Boolean(encryption?.encrypted);
 
   const handleEnableEncryption = async (e: FormEvent) => {
@@ -194,9 +197,9 @@ export function SettingsPage({
 
       <ReadingsCard collectorCtl={collectorCtl} />
 
-      <McpCard backupDir={status?.backup_dir} />
+      {!onPhone && <McpCard backupDir={status?.backup_dir} />}
 
-      <AutostartCard />
+      {!onPhone && <AutostartCard />}
 
       <div
         className="card"
@@ -235,22 +238,24 @@ export function SettingsPage({
         </div>
       </div>
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div className="stat-label" style={{ marginBottom: 6 }}>
-          {t.settingsBackupDir}
+      {!onPhone && (
+        <div className="card" style={{ marginBottom: 16 }}>
+          <div className="stat-label" style={{ marginBottom: 6 }}>
+            {t.settingsBackupDir}
+          </div>
+          <BackupDirEditor
+            status={status}
+            canBrowse={caps?.edition === 'desktop'}
+            onChanged={onBackupDirChanged}
+          />
+          <div className="stat-label">{t.settingsLinePcDetected}</div>
+          <div style={{ fontSize: 14 }}>
+            {status?.line_pc_installed ? t.linePcYes : t.linePcNo}
+          </div>
         </div>
-        <BackupDirEditor
-          status={status}
-          canBrowse={caps?.edition === 'desktop'}
-          onChanged={onBackupDirChanged}
-        />
-        <div className="stat-label">{t.settingsLinePcDetected}</div>
-        <div style={{ fontSize: 14 }}>
-          {status?.line_pc_installed ? t.linePcYes : t.linePcNo}
-        </div>
-      </div>
+      )}
 
-      {caps?.edition === 'desktop' && <UpdaterCard />}
+      {!onPhone && caps?.edition === 'desktop' && <UpdaterCard />}
 
       <div className="card" style={{ marginBottom: 16 }}>
         <h3 style={{ marginTop: 0, marginBottom: 6 }}>{t.privacyTitle}</h3>

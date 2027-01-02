@@ -1,5 +1,6 @@
 import { ReactNode } from 'react';
 import { useApp } from '../AppContext';
+import { BACK_RANK, useBack } from '../lib/back';
 
 interface ConfirmDialogProps {
   title: string;
@@ -18,6 +19,7 @@ export function ConfirmDialog({
   children,
 }: ConfirmDialogProps) {
   const { t } = useApp();
+  useBack(BACK_RANK.menu, true, onCancel);
   return (
     <div className="lightbox-backdrop" onClick={onCancel}>
       <div

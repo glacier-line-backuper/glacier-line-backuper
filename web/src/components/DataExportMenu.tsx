@@ -2,6 +2,7 @@ import { FileSpreadsheet } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { api, DataExportFormat } from '../api';
 import { useApp } from '../AppContext';
+import { BACK_RANK, useBack } from '../lib/back';
 import { saveText } from '../lib/download';
 
 const MIME: Record<DataExportFormat, string> = {
@@ -37,6 +38,8 @@ export function DataExportMenu({ chatId }: { chatId: string }) {
       document.removeEventListener('keydown', onKeyDown);
     };
   }, [open]);
+
+  useBack(BACK_RANK.menu, open, () => setOpen(false));
 
   // The panel hangs below the button, flush with whichever edge keeps it inside the chat header
   // (the toolbar wraps, so the button can sit at either end of a row).

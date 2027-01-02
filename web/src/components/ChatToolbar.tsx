@@ -26,6 +26,7 @@ interface ChatToolbarProps {
   onAttach: () => void;
   onJumpToSeq: (seq: number) => void;
   onMobileBack?: () => void;
+  backLabel?: string;
   /** Move the chat to the trash; `stopBackup` also takes it out of the automatic backup. */
   onDelete: (stopBackup: boolean) => void;
   /** Messages are being picked for deletion. */
@@ -47,6 +48,7 @@ export function ChatToolbar({
   onAttach,
   onJumpToSeq,
   onMobileBack,
+  backLabel,
   onDelete,
   selecting,
   onToggleSelecting,
@@ -84,7 +86,7 @@ export function ChatToolbar({
             className="btn btn-sm mobile-only-back"
             onClick={onMobileBack}
           >
-            {t.mobileBackToList}
+            {backLabel ?? t.mobileBackToList}
           </button>
         )}
         <div>
