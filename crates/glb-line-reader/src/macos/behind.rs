@@ -967,11 +967,57 @@ fn until_nobody_types() -> Result<()> {
 fn just_chose() -> bool {
     const HARDWARE: i32 = 1;
     const CLICK: u32 = 1;
+    const CLICK_ENDED: u32 = 2;
     const KEY_HELD: u32 = 12;
-    [CLICK, KEY_HELD].into_iter().any(|kind| {
+    [CLICK, CLICK_ENDED, KEY_HELD].into_iter().any(|kind| {
         // SAFETY: takes two numbers and gives one.
-        (unsafe { CGEventSourceSecondsSinceLastEventType(HARDWARE, kind) }) < 0.7
+        (unsafe { CGEventSourceSecondsSinceLastEventType(HARDWARE, kind) }) < 1.5
     })
+}
+
+/// When LINE was last made to save something.
+static SAVED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+fn last_saved() -> Option<Instant> {
+    SAVED.lock().ok().and_then(|at| *at)
+}
+
+/// The times LINE was sent back to behind the other windows.
+#[derive(Default)]
+struct SentBack {
+    times: Vec<Instant>,
+    /// Whether it is still the same time it came.
+    is_here: bool,
+}
+
+impl SentBack {
+    /// So long after it saved something LINE may come by itself.
+    const BY_ITSELF: Duration = Duration::from_secs(10);
+    /// It does so twice in a row. Whoever brings it a third time wants it.
+    const MOST: usize = 2;
+    const IN_A_ROW: Duration = Duration::from_secs(5);
+
+    /// Whether LINE, which is in front `now`, is to be sent back once more.
+    fn once_more(&mut self, now: Instant, saved: Option<Instant>) -> bool {
+        if self.is_here {
+            return true;
+        }
+        if saved.is_none_or(|at| now.duration_since(at) > Self::BY_ITSELF) {
+            return false;
+        }
+        self.times
+            .retain(|at| now.duration_since(*at) < Self::IN_A_ROW);
+        if self.times.len() >= Self::MOST {
+            return false;
+        }
+        self.times.push(now);
+        self.is_here = true;
+        true
+    }
+
+    fn is_away(&mut self) {
+        self.is_here = false;
+    }
 }
 
 /// As long as this is there, the app that was in front gets the front back whenever LINE takes
@@ -979,12 +1025,14 @@ fn just_chose() -> bool {
 pub(super) struct KeptFront {
     over: Arc<AtomicBool>,
     watch: Option<std::thread::JoinHandle<()>>,
+    /// Whether it is there while LINE saves something.
+    saves: bool,
 }
 
 impl KeptFront {
-    /// As long as LINE is read behind other windows: where it comes to the front and nobody has
-    /// just clicked or gone through the apps by keys, it was LINE itself (it does so some time
-    /// after it has saved something, too). A user who turns to LINE is let.
+    /// As long as LINE is read behind other windows: LINE comes to the front by itself some time
+    /// after it has saved something, and is sent back then. At every other time, and where the
+    /// user has just clicked or does not give up, it is the user who wants LINE, and has it.
     fn of_user(line: i32) -> Option<Self> {
         let server = Server::of_system()?;
         let own = server.serial(line)?;
@@ -993,16 +1041,20 @@ impl KeptFront {
         let watch = std::thread::spawn(move || {
             let mut last = None;
             let mut chosen = server.in_front() == Some(own);
+            let mut sent_back = SentBack::default();
             while !ends.load(Ordering::SeqCst) {
                 match server.in_front() {
                     Some(now) if now == own => {
-                        chosen = chosen || just_chose();
+                        chosen = chosen
+                            || just_chose()
+                            || !sent_back.once_more(Instant::now(), last_saved());
                         if let Some((other, window)) = last.filter(|_| !chosen) {
                             server.put_in_front(other, window);
                         }
                     }
                     Some(now) => {
                         chosen = false;
+                        sent_back.is_away();
                         if last.is_none_or(|(other, _)| other != now) {
                             last = Some((now, front_window(line)));
                         }
@@ -1015,6 +1067,7 @@ impl KeptFront {
         Some(Self {
             over,
             watch: Some(watch),
+            saves: false,
         })
     }
 
@@ -1070,7 +1123,11 @@ impl KeptFront {
                 }
             })
         });
-        Self { over, watch }
+        Self {
+            over,
+            watch,
+            saves: true,
+        }
     }
 }
 
@@ -1116,6 +1173,11 @@ impl Drop for KeptFront {
         self.over.store(true, Ordering::SeqCst);
         if let Some(watch) = self.watch.take() {
             let _ = watch.join();
+        }
+        if self.saves
+            && let Ok(mut at) = SAVED.lock()
+        {
+            *at = Some(Instant::now());
         }
     }
 }
@@ -1394,6 +1456,23 @@ fn window_of(windows: Vec<OnScreen>, part: Frame, own: Option<Frame>) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_user_who_wants_line_has_it() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        // Nothing was saved, or long ago: it is not LINE itself.
+        assert!(!SentBack::default().once_more(at(0), None));
+        assert!(!SentBack::default().once_more(at(11_000), Some(start)));
+        // It comes twice after it has saved something, and is sent back each time.
+        let mut sent = SentBack::default();
+        assert!(sent.once_more(at(100), Some(start)));
+        assert!(sent.once_more(at(110), Some(start)));
+        sent.is_away();
+        assert!(sent.once_more(at(400), Some(start)));
+        sent.is_away();
+        assert!(!sent.once_more(at(900), Some(start)));
+    }
 
     #[test]
     fn the_system_can_tell_an_event_where_in_its_window_it_is() {
