@@ -1192,6 +1192,23 @@ public final class SelfTest {
         check("not understood", new Known("[1").unchanged(club), false);
     }
 
+    /** A chat written in while a run goes on is the same chat; two of one title are two. */
+    private static void done() {
+        ChatList list = new ChatList();
+        Done done = new Done();
+        ChatList.Row club = row("Book club", "a", 20);
+        list.rows.add(club);
+        check("a chat", done.isNew(list, club) + " " + done.isNew(list, club), "true false");
+        list.rows.set(0, row("Book club", "b", 21));
+        check("written in meanwhile", done.isNew(list, list.rows.get(0)), false);
+        list.rows.set(0, row("Book club", "c", 3));
+        check("an older one of that title", done.isNew(list, list.rows.get(0)), true);
+        Done both = new Done();
+        list.rows.set(0, club);
+        list.rows.add(row("Book club", "d", 20));
+        check("two at a time", both.isNew(list, club) + " " + both.isNew(list, list.rows.get(1)) + " " + both.count(), "true true 2");
+    }
+
     /** What LINE lays over its list is told from what only holds it. */
     private static void covered() {
         Node screen = part("FrameLayout", "", 0, 0, 1080, 2400);
@@ -1268,6 +1285,7 @@ public final class SelfTest {
         pictures();
         viewer();
         covered();
+        done();
         strips();
         sliver();
         cutOff();

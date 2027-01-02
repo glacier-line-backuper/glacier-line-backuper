@@ -19,10 +19,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.LocalDate;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
@@ -157,8 +155,11 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
                     good = true;
                 } catch (Ended ended) {
                     words = ended.getMessage();
+                    // (To be stopped by the user is no failure.)
+                    good = stop;
                 } catch (InterruptedException ended) {
                     words = Words.of("已停止。", "Stopped.");
+                    good = stop;
                 } catch (Throwable error) {
                     words = Words.of("出錯了：", "Something went wrong: ") + error;
                     // Where it was, and nothing of what was read.
@@ -201,7 +202,7 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
         notOpened = 0;
         held = held();
         int most = mostLines();
-        Set<String> done = new HashSet<String>();
+        Done done = new Done();
         ChatList list = list();
         middle = list.middle();
         cover(middle);
@@ -210,10 +211,10 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
         while (still < 2 && !stop) {
             ChatList.Row next = null;
             for (ChatList.Row row : list.rows) {
-                if (!list.inReach(row) || !done.add(row.key())) {
+                if (!list.inReach(row) || !done.isNew(list, row)) {
                     continue;
                 }
-                State.seen(done.size());
+                State.seen(done.count());
                 if (row.unread) {
                     unread += 1;
                 } else if (row.unsure) {
@@ -427,6 +428,9 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
         State.lines(linesBefore);
         boolean whole = reader.failed == null && transcript.gaps == 0
                 && (transcript.ended == Transcript.Ended.BEGINNING || transcript.ended == Transcript.Ended.SINCE);
+        // (Counts and reasons only.)
+        android.util.Log.i("GlacierReader", "a chat: " + lines + " lines, ended by " + transcript.ended + ", gaps " + transcript.gaps
+                + (reader.failed == null ? "" : ", failed: " + reader.failed.getClass().getName()));
         // Another reading would end at the same place: what is new in the chat is read from now
         // on, and that the older part is missing is told.
         // (Not where only what was left over from other chats could be read.)
@@ -441,6 +445,7 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
         }
         for (Transcript.Line line : transcript.lines) {
             pictures += line.picture == null ? 0 : 1;
+            photosLarge += line.picture != null && line.picture.startsWith(LARGE) ? 1 : 0;
         }
         State.phase("saving");
         String name = "chat.json";
@@ -790,15 +795,18 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
             if (empty(part)) {
                 return null;
             }
-            return keep(part);
+            return keep(part, "picture-");
         } finally {
             part.recycle();
         }
     }
 
-    private String keep(Bitmap picture) {
+    /** How the file of a photo as large as LINE shows it is called. */
+    private static final String LARGE = "photo-";
+
+    private String keep(Bitmap picture, String kind) {
         pictureNumber += 1;
-        String name = "picture-" + pictureNumber + ".jpg";
+        String name = kind + pictureNumber + ".jpg";
         try {
             FileOutputStream out = new FileOutputStream(new File(Server.inbox(this), name));
             try {
@@ -836,7 +844,6 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
             photosFailed += 1;
         } else {
             photosFailed = 0;
-            photosLarge += 1;
         }
         return file;
     }
@@ -882,7 +889,7 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
                         return null;
                     }
                     Bitmap part = Bitmap.createBitmap(now, photo[0], photo[1], photo[2], photo[3]);
-                    String file = keep(part);
+                    String file = keep(part, LARGE);
                     if (part != now) {
                         part.recycle();
                     }
