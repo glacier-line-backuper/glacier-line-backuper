@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-Hant" data-lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>備份動畫 — Glacier Line Backuper</title>
+<meta name="description" content="用虛構的聊天，看 Glacier Line Backuper 怎麼把 LINE 的訊息、照片與檔案備份下來。">
+<link rel="icon" href="../logo.png">
+<style>
+body { margin: 0; padding: 28px 16px 40px; background: #070c16; color: #e6edf7; font: 16px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif; }
+h1 { margin: 0 0 24px; text-align: center; font-size: clamp(24px, 3.4vw, 34px); line-height: 1.25; }
+p.back { margin: 20px 0 0; text-align: center; font-size: 14px; }
+a { color: #38bdf8; }
+html[data-lang="zh"] [lang="en"], html[data-lang="en"] [lang="zh-Hant"] { display: none !important; }
+</style>
+</head>
+<body>
+<h1><span lang="zh-Hant">備份的完整過程</span><span lang="en">A backup, step by step</span></h1>
+<div data-backup-animation></div>
+<p class="back"><a href="../" lang="zh-Hant">Glacier Line Backuper 官網</a><a href="../?lang=en" lang="en">Glacier Line Backuper website</a></p>
+<script>
+(function () {
+  var asked = (new URLSearchParams(location.search).get('lang') || navigator.language || 'zh').toLowerCase();
+  var root = document.documentElement;
+  root.dataset.lang = asked.indexOf('zh') === 0 ? 'zh' : 'en';
+  root.lang = root.dataset.lang === 'en' ? 'en' : 'zh-Hant';
+  if (root.dataset.lang === 'en') document.title = 'A backup, step by step — Glacier Line Backuper';
+})();
+</script>
+<script src="animation.js"></script>
+</body>
+</html>

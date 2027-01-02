@@ -107,6 +107,29 @@ html[data-lang="zh"] [lang="en"], html[data-lang="en"] [lang="zh-Hant"] { displa
 }
 .notice { max-width: 760px; margin: 22px auto 0; padding: 12px 16px; border: 1px solid rgba(245, 158, 11, .45); border-radius: 10px; background: rgba(245, 158, 11, .1); color: #fbbf24; font-size: 14px; line-height: 1.6; text-align: left; }
 .notice a { color: inherit; text-decoration: underline; }
+.intro { max-width: 760px; margin: 20px auto 0; }
+.intro svg { display: block; width: 100%; height: auto; }
+.intro .ends { display: grid; grid-template-columns: 43% 1fr; text-align: center; color: var(--muted); font-size: 15px; }
+.intro .tell { display: grid; margin: 18px 0 22px; text-align: center; font-size: 19px; font-weight: 600; }
+.intro .tell > span { grid-area: 1 / 1; animation: tell-first 12s infinite; }
+.intro .tell > span + span { animation-name: tell-then; }
+.intro button { font: inherit; font-weight: 600; cursor: pointer; }
+.intro .copy { animation: copy 12s var(--d) infinite backwards; }
+.intro .lost { animation: lost 12s infinite; }
+.intro .hole { animation: hole 12s infinite; }
+.intro .safe { transform-origin: 596px 302px; animation: safe 12s infinite; }
+.intro.paused * { animation-play-state: paused !important; }
+@keyframes copy { 0%, 5% { opacity: 0; transform: translate(var(--x), var(--y)); } 7% { opacity: 1; transform: translate(var(--x), var(--y)); } 15%, 78% { opacity: 1; transform: none; } 82%, 100% { opacity: 0; transform: none; } }
+@keyframes lost { 0%, 44% { opacity: 1; } 50%, 94% { opacity: 0; } 98%, 100% { opacity: 1; } }
+@keyframes hole { 0%, 44% { opacity: 0; } 50%, 94% { opacity: 1; } 98%, 100% { opacity: 0; } }
+@keyframes safe { 0%, 54% { opacity: 0; transform: scale(.4); } 58%, 78% { opacity: 1; transform: none; } 82%, 100% { opacity: 0; transform: none; } }
+@keyframes tell-first { 0%, 40% { opacity: 1; } 44%, 94% { opacity: 0; } 98%, 100% { opacity: 1; } }
+@keyframes tell-then { 0%, 44% { opacity: 0; } 48%, 90% { opacity: 1; } 94%, 100% { opacity: 0; } }
+/* Who asked for less motion sees how it ends. */
+@media (prefers-reduced-motion: reduce) {
+  .intro * { animation: none !important; }
+  .intro .lost, .intro .tell > span:first-child, #intro-pause { display: none; }
+}
 </style>
 </head>
 <body>
@@ -115,6 +138,7 @@ html[data-lang="zh"] [lang="en"], html[data-lang="en"] [lang="zh-Hant"] { displa
   <div class="wrap">
     <a class="brand" href="#"><img src="logo.png" alt="">Glacier Line Backuper</a>
     <nav class="links">
+      <a class="hide-sm" href="#watch"><span lang="zh-Hant">看動畫</span><span lang="en">Watch</span></a>
       <a class="hide-sm" href="#features"><span lang="zh-Hant">功能</span><span lang="en">Features</span></a>
       <a class="hide-sm" href="#faq"><span lang="zh-Hant">常見問題</span><span lang="en">FAQ</span></a>
       <a class="hide-sm" href="https://github.com/glacier-line-backuper/glacier-line-backuper">GitHub</a>
@@ -144,6 +168,26 @@ html[data-lang="zh"] [lang="en"], html[data-lang="en"] [lang="zh-Hant"] { displa
     </div>
   </div>
 </div>
+
+<section id="watch" class="alt">
+  <div class="wrap">
+    <h2 lang="zh-Hant">十秒看懂</h2><h2 lang="en">In ten seconds</h2>
+    <div class="intro" id="intro">
+      <svg viewBox="0 0 640 372" aria-hidden="true">
+        <rect x="52" y="20" width="172" height="334" rx="26" fill="#0b1220" stroke="#3a4c6b" stroke-width="3"/>
+        <rect x="62" y="56" width="152" height="276" rx="8" fill="#22324a"/><path d="M118 38h40" stroke="#3a4c6b" stroke-width="5" stroke-linecap="round"/>
+        <g class=""><g transform="translate(72 70)"><rect width="96" height="26" rx="13" fill="#f1f5fb"/><path d="M14 13h68" stroke="#101a2b" stroke-opacity=".35" stroke-width="5" stroke-linecap="round"/></g></g><g class=""><g transform="translate(112 106)"><rect width="92" height="26" rx="13" fill="#a9e0c0"/><path d="M14 13h64" stroke="#101a2b" stroke-opacity=".35" stroke-width="5" stroke-linecap="round"/></g></g><g class="lost"><g transform="translate(72 142)"><rect width="104" height="58" rx="10" fill="#7fb9e0"/><path d="M0 48 26 24l18 16 14-10 46 20v0a8 8 0 0 1-8 8H10A10 10 0 0 1 0 48z" fill="#2f5871"/><circle cx="82" cy="16" r="7" fill="#fff3cf"/></g></g><g class="lost"><g transform="translate(72 210)"><rect width="80" height="26" rx="13" fill="#f1f5fb"/><path d="M14 13h52" stroke="#101a2b" stroke-opacity=".35" stroke-width="5" stroke-linecap="round"/></g></g><g class=""><g transform="translate(100 246)"><rect width="104" height="34" rx="10" fill="#f1f5fb"/><path d="M12 8h9l5 5v13H12z" fill="#e2574c"/><path d="M34 17h54" stroke="#8a9bb4" stroke-width="5" stroke-linecap="round"/></g></g><g class=""><g transform="translate(72 290)"><rect width="112" height="26" rx="13" fill="#f1f5fb"/><path d="M14 13h84" stroke="#101a2b" stroke-opacity=".35" stroke-width="5" stroke-linecap="round"/></g></g>
+        <g class="hole" fill="none" stroke="#5b6f8e" stroke-width="2" stroke-dasharray="5 5"><rect x="73" y="143" width="102" height="56" rx="10"/><rect x="73" y="211" width="78" height="24" rx="12"/></g>
+        <path d="M352 96a12 12 0 0 1 12-12h74l18 20h136a12 12 0 0 1 12 12v178a12 12 0 0 1-12 12H364a12 12 0 0 1-12-12z" fill="#14507a"/><path d="M352 122h252v172a12 12 0 0 1-12 12H364a12 12 0 0 1-12-12z" fill="#1b6a9f"/>
+        <g class="copy" style="--x:-304px;--y:-58px;--d:0.00s"><g transform="translate(376 128)"><rect width="96" height="26" rx="13" fill="#f1f5fb"/><path d="M14 13h68" stroke="#101a2b" stroke-opacity=".35" stroke-width="5" stroke-linecap="round"/></g></g><g class="copy" style="--x:-374px;--y:-22px;--d:0.42s"><g transform="translate(486 128)"><rect width="92" height="26" rx="13" fill="#a9e0c0"/><path d="M14 13h64" stroke="#101a2b" stroke-opacity=".35" stroke-width="5" stroke-linecap="round"/></g></g><g class="copy" style="--x:-304px;--y:-22px;--d:0.84s"><g transform="translate(376 164)"><rect width="104" height="58" rx="10" fill="#7fb9e0"/><path d="M0 48 26 24l18 16 14-10 46 20v0a8 8 0 0 1-8 8H10A10 10 0 0 1 0 48z" fill="#2f5871"/><circle cx="82" cy="16" r="7" fill="#fff3cf"/></g></g><g class="copy" style="--x:-422px;--y:46px;--d:1.26s"><g transform="translate(494 164)"><rect width="80" height="26" rx="13" fill="#f1f5fb"/><path d="M14 13h52" stroke="#101a2b" stroke-opacity=".35" stroke-width="5" stroke-linecap="round"/></g></g><g class="copy" style="--x:-394px;--y:42px;--d:1.68s"><g transform="translate(494 204)"><rect width="104" height="34" rx="10" fill="#f1f5fb"/><path d="M12 8h9l5 5v13H12z" fill="#e2574c"/><path d="M34 17h54" stroke="#8a9bb4" stroke-width="5" stroke-linecap="round"/></g></g><g class="copy" style="--x:-304px;--y:56px;--d:2.10s"><g transform="translate(376 234)"><rect width="112" height="26" rx="13" fill="#f1f5fb"/><path d="M14 13h84" stroke="#101a2b" stroke-opacity=".35" stroke-width="5" stroke-linecap="round"/></g></g>
+        <g class="safe"><circle cx="596" cy="302" r="24" fill="#38bdf8"/><path d="m585 302 8 8 15-16" fill="none" stroke="#04121c" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></g>
+      </svg>
+      <div class="ends"><span lang="zh-Hant">你的 LINE</span><span lang="en">Your LINE</span><span lang="zh-Hant">你電腦裡的資料夾</span><span lang="en">A folder on your computer</span></div>
+      <p class="tell"><span><span lang="zh-Hant">訊息、照片和檔案，一件一件存進你的電腦</span><span lang="en">Messages, photos and files are saved to your computer, one by one</span></span><span><span lang="zh-Hant">之後在 LINE 裡過期或被收回，備份都還在</span><span lang="en">When they expire or are unsent in LINE, the backup still has them</span></span></p>
+      <div class="cta"><button class="btn" type="button" id="intro-pause" aria-pressed="false"><span lang="zh-Hant">暫停</span><span lang="en">Pause</span></button><a class="btn" id="animation-link" href="animation/"><span lang="zh-Hant">看詳細的備份過程</span><span lang="en">See a backup step by step</span></a></div>
+    </div>
+  </div>
+</section>
 
 <section id="features">
   <div class="wrap">
@@ -312,6 +356,7 @@ html[data-lang="zh"] [lang="en"], html[data-lang="en"] [lang="zh-Hant"] { displa
     root.lang = lang === 'en' ? 'en' : 'zh-Hant';
     toggle.textContent = lang === 'en' ? '中文' : 'English';
     demo.href = lang === 'en' ? 'demo/?lang=en' : 'demo/';
+    document.getElementById('animation-link').href = lang === 'en' ? 'animation/?lang=en' : 'animation/';
     document.title = lang === 'en'
       ? 'Glacier Line Backuper — back up your LINE chats on your own computer'
       : 'Glacier Line Backuper — 把 LINE 聊天記錄備份到自己的電腦';
@@ -320,6 +365,11 @@ html[data-lang="zh"] [lang="en"], html[data-lang="en"] [lang="zh-Hant"] { displa
   var lang = asked ? (asked.toLowerCase().indexOf('zh') === 0 ? 'zh' : 'en')
     : ((navigator.language || 'zh').toLowerCase().indexOf('zh') === 0 ? 'zh' : 'en');
   apply(lang);
+  var pause = document.getElementById('intro-pause');
+  pause.addEventListener('click', function () {
+    var on = document.getElementById('intro').classList.toggle('paused');
+    pause.setAttribute('aria-pressed', on);
+  });
   toggle.addEventListener('click', function () { apply(root.dataset.lang === 'en' ? 'zh' : 'en'); });
 })();
 </script>
