@@ -119,9 +119,13 @@ fn written(points: &[u8], width: usize, band: Band) -> Vec<Written> {
 /// What LINE has drawn under a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Links {
-    /// The line that offers saving, with the place in the picture of the middle of its second
-    /// word, "Save as".
-    SaveAs(usize, usize),
+    /// The line that offers saving: in the picture, the middles of its first two words, "Save"
+    /// and "Save as", and of the line.
+    Offered {
+        save: usize,
+        save_as: usize,
+        y: usize,
+    },
     /// The line LINE draws instead once it has saved the file: one word fewer, since the two
     /// for saving have become one that opens the folder. LINE does not save such a file
     /// again.
@@ -153,11 +157,12 @@ pub fn links(points: &[u8], width: usize, band: Band) -> Option<Links> {
         }
         match line.parts.len().div_ceil(2) {
             WORDS => {
-                let second = line.parts[2];
-                Some(Links::SaveAs(
-                    left + (second.0 + second.1) / 2,
-                    line.top + line.high / 2,
-                ))
+                let middle = |part: (usize, usize)| left + (part.0 + part.1) / 2;
+                Some(Links::Offered {
+                    save: middle(line.parts[0]),
+                    save_as: middle(line.parts[2]),
+                    y: line.top + line.high / 2,
+                })
             }
             words if words + 1 == WORDS => Some(Links::Saved),
             _ => None,
@@ -245,7 +250,14 @@ mod tests {
             &[(60, 84), (98, 146), (158, 182), (195, 281)],
             &[90, 151, 188],
         );
-        assert_eq!(links(&points, WIDTH, ALL), Some(Links::SaveAs(121, 56)));
+        assert_eq!(
+            links(&points, WIDTH, ALL),
+            Some(Links::Offered {
+                save: 71,
+                save_as: 121,
+                y: 56
+            })
+        );
     }
 
     /// As LINE for Mac draws them on a screen of two points for one: 29 high, the strokes only
@@ -271,7 +283,14 @@ mod tests {
             top: 0,
             bottom: 128,
         };
-        assert_eq!(links(&points, WIDE, all), Some(Links::SaveAs(242, 64)));
+        assert_eq!(
+            links(&points, WIDE, all),
+            Some(Links::Offered {
+                save: 144,
+                save_as: 242,
+                y: 64
+            })
+        );
     }
 
     #[test]
@@ -287,7 +306,14 @@ mod tests {
                 points[at * 4..at * 4 + 4].copy_from_slice(point);
             }
         }
-        assert_eq!(links(&points, WIDTH, ALL), Some(Links::SaveAs(121, 56)));
+        assert_eq!(
+            links(&points, WIDTH, ALL),
+            Some(Links::Offered {
+                save: 71,
+                save_as: 121,
+                y: 56
+            })
+        );
     }
 
     #[test]

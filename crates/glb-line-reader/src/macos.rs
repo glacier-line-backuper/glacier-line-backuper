@@ -1088,8 +1088,8 @@ const FOOT: f64 = 64.0;
 
 /// What LINE offers under a photo, a video or a file.
 enum Foot {
-    /// Where "save as" is on the screen.
-    SaveAs(Pair),
+    /// Where "save" and "save as" are on the screen.
+    Offered { save: Pair, save_as: Pair },
     /// LINE has saved it before.
     Saved,
 }
@@ -1518,7 +1518,12 @@ impl MacLine {
         name: &str,
     ) -> Result<Option<Option<PathBuf>>> {
         let link = match self.save_link(handle)? {
-            Some(Foot::SaveAs(link)) => link,
+            Some(Foot::Offered { save, save_as }) => {
+                match self.save_straight(save, folder, name)? {
+                    Some(file) => return Ok(Some(file)),
+                    None => save_as,
+                }
+            }
             // LINE offers it no second time, in the menu of the row neither: mostly a run
             // before this one has it. Its window would save it, but takes the front.
             Some(Foot::Saved) => {
@@ -1643,10 +1648,16 @@ impl MacLine {
             );
         }
         Ok(match crate::links::links(&points, width, whole) {
-            Some(crate::links::Links::SaveAs(x, y)) => Some(Foot::SaveAs(Pair {
-                a: seen.left + x as f64 / seen.scale,
-                b: seen.top + y as f64 / seen.scale,
-            })),
+            Some(crate::links::Links::Offered { save, save_as, y }) => {
+                let at = |x: usize| Pair {
+                    a: seen.left + x as f64 / seen.scale,
+                    b: seen.top + y as f64 / seen.scale,
+                };
+                Some(Foot::Offered {
+                    save: at(save),
+                    save_as: at(save_as),
+                })
+            }
             Some(crate::links::Links::Saved) => Some(Foot::Saved),
             None => None,
         })

@@ -1273,7 +1273,7 @@ impl WinLine {
         }
         // The place in the picture becomes the place on the screen.
         Ok(found.map(|found| match found {
-            crate::links::Links::SaveAs(x, y) => Under::SaveAs(Frame {
+            crate::links::Links::Offered { save_as: x, y, .. } => Under::SaveAs(Frame {
                 x: f64::from(left) + x as f64,
                 y: f64::from(top) + y as f64,
                 width: 0.0,

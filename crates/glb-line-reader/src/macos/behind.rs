@@ -656,25 +656,85 @@ impl MacLine {
         }
         std::thread::sleep(AFTER_SAVING);
         drop(front);
-        let mut saved = Vec::new();
-        for (at, (_, from, _)) in before.iter().rev().enumerate() {
-            let mut target = folder.join(if at == 0 {
-                name.to_string()
-            } else {
-                format!("{name}-{at}")
-            });
-            if let Some(ending) = from.extension() {
-                target.set_extension(ending);
-            }
-            take_over(from, &target)?;
-            saved.push(target);
-        }
+        let saved = taken_over(&before, folder, name)?;
         // (Only an empty folder goes.)
         let _ = std::fs::remove_dir(&own);
         if saved.is_empty() {
             bail!("LINE saved none of the photos");
         }
         Ok(saved)
+    }
+
+    /// Have LINE save what a row stands for by "save", which asks for no place: no panel comes up,
+    /// and LINE mostly stays where it is. It puts the file among the downloads, and from there it
+    /// is taken over. macOS notes with a file which app has saved it: only what came after the
+    /// click and is LINE's is touched. `None` where the downloads are not open to this program:
+    /// nothing was clicked then.
+    pub(super) fn save_straight(
+        &mut self,
+        save: Pair,
+        folder: &Path,
+        name: &str,
+    ) -> Result<Option<Option<PathBuf>>> {
+        /// So long LINE may take until the file is begun, and until nothing more comes.
+        const TO_BEGIN: Duration = Duration::from_secs(40);
+        const TO_END: Duration = Duration::from_secs(180);
+        let Some(mut place) = downloads() else {
+            return Ok(None);
+        };
+        let Ok(before) = names_in(&place) else {
+            return Ok(None);
+        };
+        let _front = self.others_stay_in_front()?;
+        let clicked = std::time::SystemTime::now();
+        self.click(save.a, save.b, false, false)?;
+        let begun = Instant::now();
+        let (mut last, mut still, mut looked) = (Vec::new(), 0, false);
+        loop {
+            std::thread::sleep(Duration::from_millis(250));
+            let now: Vec<(Vec<u64>, PathBuf, u64)> = (files_in(&place).into_iter())
+                .filter(|(_, path, _)| {
+                    path.file_name().is_some_and(|name| !before.contains(name))
+                        && is_since(path, clicked)
+                        && is_of_line(path)
+                })
+                .collect();
+            let past = begun.elapsed();
+            if now.is_empty() {
+                if self.close_notice() {
+                    // LINE has it no more.
+                    return Ok(Some(None));
+                }
+                if past > Duration::from_secs(8) && !looked {
+                    // LINE may be set to another folder.
+                    looked = true;
+                    if let Some(other) = saved_elsewhere(clicked) {
+                        place = other;
+                    }
+                }
+                if past > TO_BEGIN {
+                    bail!("LINE saved nothing among the downloads");
+                }
+                continue;
+            }
+            still = if now == last && now.iter().all(|file| file.2 > 0) {
+                still + 1
+            } else {
+                0
+            };
+            last = now;
+            // (Of several photos one comes after the other.)
+            if still >= 5 {
+                break;
+            }
+            if past > TO_END {
+                bail!("LINE did not get done with saving");
+            }
+        }
+        let mut saved = taken_over(&last, folder, name)?.into_iter();
+        let first = saved.next();
+        self.further = saved.collect();
+        Ok(Some(first))
     }
 
     /// Until the answer is dropped, the app in front gets the front back at once where LINE takes
@@ -1187,6 +1247,73 @@ fn take_over(from: &Path, to: &Path) -> Result<()> {
         std::fs::remove_file(from)?;
     }
     Ok(())
+}
+
+/// Move the files LINE saved of one row to where they are wanted, the newest first.
+fn taken_over(
+    files: &[(Vec<u64>, PathBuf, u64)],
+    folder: &Path,
+    name: &str,
+) -> Result<Vec<PathBuf>> {
+    let mut saved = Vec::new();
+    for (at, (_, from, _)) in files.iter().rev().enumerate() {
+        let mut target = folder.join(if at == 0 {
+            name.to_string()
+        } else {
+            format!("{name}-{at}")
+        });
+        if let Some(ending) = from.extension() {
+            target.set_extension(ending);
+        }
+        take_over(from, &target)?;
+        saved.push(target);
+    }
+    Ok(saved)
+}
+
+/// The folder of the downloads, where LINE saves what it asks no place for.
+fn downloads() -> Option<PathBuf> {
+    let place = PathBuf::from(std::env::var_os("HOME")?).join("Downloads");
+    place.is_dir().then_some(place)
+}
+
+fn names_in(folder: &Path) -> std::io::Result<std::collections::HashSet<std::ffi::OsString>> {
+    std::fs::read_dir(folder)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect()
+}
+
+fn is_since(path: &Path, then: std::time::SystemTime) -> bool {
+    std::fs::metadata(path)
+        .and_then(|about| about.created())
+        .is_ok_and(|born| born >= then)
+}
+
+/// Whether macOS has noted that LINE saved this file.
+fn is_of_line(path: &Path) -> bool {
+    let told = std::process::Command::new("/usr/bin/xattr")
+        .args(["-p", "com.apple.quarantine"])
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    told.is_ok_and(|told| told.stdout.split(|byte| *byte == b';').nth(2) == Some(b"LINE"))
+}
+
+/// The folder a file of LINE's came into since `then`, as the search of macOS knows it.
+fn saved_elsewhere(then: std::time::SystemTime) -> Option<PathBuf> {
+    let past = then.elapsed().ok()?.as_secs() + 1;
+    let told = std::process::Command::new("/usr/bin/mdfind")
+        .arg(format!("kMDItemFSCreationDate >= $time.now(-{past})"))
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    (String::from_utf8_lossy(&told.stdout).lines())
+        .map(PathBuf::from)
+        .find(|path| path.is_file() && is_since(path, then) && is_of_line(path))?
+        .parent()
+        .map(Path::to_path_buf)
 }
 
 /// The files of a folder in the order of the numbers LINE gives them ("892220_0.jpg"), each
