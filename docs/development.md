@@ -76,7 +76,7 @@ R8_JAR=<r8.jar> KEY=<私鑰> CERT=<憑證> ./build.sh arm64-v8a=<上一步印出
 
 - 需要 JDK 17 以上、Python 3 與 `cryptography`、Android 命令列工具裡的 `r8.jar`、Android NDK，以及 Rust 的目標 `aarch64-linux-android`。
 - 沒有 NDK 時，`./server.sh x86_64 linux` 可以在 Linux 上用 GCC 建出只供模擬器使用的版本。它查不到網路上的主機名稱，所以更新檢查等連網功能不能用。
-- 專案裡沒有簽署用的金鑰。`TEST=1` 建出來的版本可以用 `run-as` 查看內部資料，不可以散布。
+- 專案裡沒有簽署用的金鑰。`TEST=1` 建出來的版本可以用 `run-as` 查看內部資料，不可以散布。試用時不想讀完整個聊天，可以在它的 `files/days.txt` 寫一個數字，第一次就只讀最近幾天。
 
 伺服器版的環境變數（`GLB_BIND`、`GLB_BACKUP_DIR`、`GLB_INDEX_PATH`、`GLB_COLLECTOR_DIR`、`GLB_WEB_DIR` 等）見 `crates/glb-server/src/main.rs` 與 [伺服器版說明](../apps/server/README.md)。
 

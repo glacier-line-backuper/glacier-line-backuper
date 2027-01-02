@@ -274,8 +274,8 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
     }
 
     private static String full() {
-        return Words.of("LINE 一次打開後能安全讀取的量已經用完。請把 LINE 從最近使用的 App 中滑掉，再按一次「開始」，會從停下的地方接著讀。",
-                "As much was read as is safe before LINE is restarted. Swipe LINE away from the recent apps and press Start again: it goes on from where it stopped.");
+        return Words.of("LINE 一次打開後能安全讀取的量已經用完。請把 LINE 從最近使用的 App 中滑掉，再按一次「立即備份」。讀完的聊天不用重讀，沒讀完的那個會從最新的訊息再讀一次。",
+                "As much was read as is safe before LINE is restarted. Swipe LINE away from the recent apps and back up again. Chats read to the end are not read again; the one that was cut off is, from its newest message.");
     }
 
     /** The list of chats, gone back to where a chat or something else lies over it. */
@@ -379,17 +379,29 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
         photosFailed = 0;
         State.chat(row.title);
         try {
-            Map<?, ?> taken = part(known, row, inbox, known.since(row));
+            Map<?, ?> taken = part(known, row, inbox, known.since(row) == null ? onlyFrom() : known.since(row));
             if (taken != null && Boolean.TRUE.equals(taken.get("not_met")) && !stop) {
                 // Nothing of it is in the backup any more: all of it, then.
                 known.forget(row);
-                part(known, row, inbox, null);
+                part(known, row, inbox, onlyFrom());
             }
             read += 1;
         } finally {
             chat = "";
             back = null;
             State.chat("");
+        }
+    }
+
+    /**
+     * For trying the app out without reading chats to their beginning: the file `days.txt` in its
+     * folder says how many days back a chat is read at first. Null where there is none.
+     */
+    private LocalDate onlyFrom() {
+        try {
+            return LocalDate.now().minusDays(Integer.parseInt(text(new File(getFilesDir(), "days.txt")).trim()));
+        } catch (Exception none) {
+            return null;
         }
     }
 
