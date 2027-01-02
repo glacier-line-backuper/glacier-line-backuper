@@ -4,7 +4,7 @@
 //! pictured there. What LINE saves itself takes the place of either.
 
 use super::chats::stands_for;
-use super::thumbs::{self, Looks, Pictured, Wanted};
+use super::thumbs::{self, Looks, Pictured, Shelf, Wanted};
 use super::{Entry, Line, Media, Seen};
 use crate::keep::Shown;
 use crate::ui::{Frame, InView, Opened, Screen};
@@ -49,6 +49,10 @@ pub(super) struct Pictures {
     files: usize,
     /// How many photos may still be opened in the viewer.
     left: usize,
+    /// Whether one was, and the files LINE has, which are looked at from the second photo on:
+    /// that takes about as long as to open one.
+    opened: bool,
+    shelf: Shelf,
     failed: usize,
     /// How far the list may be moved at most so that what is in view only in part now will be
     /// there as a whole.
@@ -116,6 +120,8 @@ impl Pictures {
             had: Vec::new(),
             files: 0,
             left: opened,
+            opened: false,
+            shelf: Shelf::default(),
             failed: 0,
             most: None,
             took: Duration::ZERO,
@@ -131,6 +137,21 @@ impl Pictures {
         std::fs::write(&file, png)
             .with_context(|| format!("{} could not be written", file.display()))?;
         Ok(file)
+    }
+
+    /// The photo or video itself takes the place of the picture that was had of it.
+    fn take_itself(&mut self, at: usize, (bytes, ending): (Vec<u8>, &str)) -> bool {
+        self.files += 1;
+        let file = format!("{}-picture-{:05}.{ending}", self.name, self.files);
+        let file = self.folder.join(file);
+        let written = std::fs::write(&file, bytes).is_ok();
+        if written {
+            let had = &mut self.had[at];
+            let _ = std::fs::remove_file(&had.file);
+            (had.file, had.whole) = (file, true);
+            (had.clear, had.asked) = (true, true);
+        }
+        written
     }
 
     /// Take what the latest look at the list shows and was not had yet. `rows` are the rows of
@@ -267,6 +288,20 @@ impl Pictures {
                 continue;
             }
             self.had[at].asked = true;
+            if std::mem::replace(&mut self.opened, true)
+                && let Some((looks, ratio)) = self.had[at].looks.clone()
+            {
+                let video = false;
+                let wanted = Wanted {
+                    looks,
+                    ratio,
+                    video,
+                };
+                if let Some(itself) = self.shelf.itself(screen, &wanted) {
+                    self.take_itself(at, itself);
+                    continue;
+                }
+            }
             let opened = screen.photo_opened(frame).inspect_err(|_| self.left = 0)?;
             match opened {
                 Opened::Photo(large) => {
@@ -313,6 +348,7 @@ impl Pictures {
             .had
             .iter()
             .enumerate()
+            .filter(|(_, had)| !had.whole)
             .filter_map(|(at, had)| {
                 let (looks, ratio) = had.looks.clone()?;
                 let video = had.kind == "video";
@@ -331,17 +367,12 @@ impl Pictures {
         for ((at, wanted), found) in at.iter().zip(&wanted).zip(found) {
             let Some(found) = found else { continue };
             known += 1;
-            if let Some((bytes, ending)) = found.itself {
-                self.files += 1;
-                let file = format!("{}-picture-{:05}.{ending}", self.name, self.files);
-                let file = self.folder.join(file);
-                if std::fs::write(&file, bytes).is_ok() {
-                    let _ = std::fs::remove_file(&self.had[*at].file);
-                    self.had[*at].file = file;
-                    self.had[*at].whole = true;
-                    itself += 1;
-                    continue;
-                }
+            if found
+                .itself
+                .is_some_and(|itself| self.take_itself(*at, itself))
+            {
+                itself += 1;
+                continue;
             }
             let whole = (found.ratio / wanted.ratio - 1.0).abs() > 0.05;
             if self.had[*at].large || !(wanted.video || whole) {
