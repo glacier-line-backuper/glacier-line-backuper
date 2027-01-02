@@ -12,6 +12,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 mod aside;
+mod awake;
 mod behind;
 mod plain;
 
@@ -240,6 +241,7 @@ const MAX_DEPTH: usize = 40;
 /// LINE for Mac.
 pub struct MacLine {
     app: Cf,
+    _awake: Option<awake::Awake>,
     pid: i32,
     /// The elements of the latest reading, by handle.
     handles: Vec<Cf>,
@@ -502,6 +504,7 @@ impl MacLine {
         unsafe { AXUIElementSetMessagingTimeout(app.0, 10.0) };
         Ok(Self {
             app,
+            _awake: awake::Awake::begin(),
             pid,
             handles: Vec::new(),
             lists: Vec::new(),
@@ -2446,6 +2449,7 @@ fn place_on_screen(window: Frame, scale: f64, left: usize, x: f64, y: f64) -> (f
 /// the permission to read other apps' windows is not needed to read; the one to record the
 /// screen is, and the one to control the computer for turning the wheel.
 pub struct MacGlass {
+    _awake: Option<awake::Awake>,
     pid: i32,
     window: i64,
     /// Where the window was on the screen when its picture was last taken, how many points
@@ -2492,6 +2496,7 @@ impl MacGlass {
              (not in the Dock, not on another desktop)",
         )?;
         Ok(Self {
+            _awake: awake::Awake::begin(),
             pid,
             window,
             place,

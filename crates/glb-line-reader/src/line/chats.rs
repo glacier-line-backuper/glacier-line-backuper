@@ -134,6 +134,11 @@ impl ChatRow {
 impl Window<'_> {
     /// The field that searches the chats: the one right above the chat list.
     pub fn search_field(&self, root: &Node) -> Option<usize> {
+        self.searched(root).map(|(field, _)| field)
+    }
+
+    /// The same field, and what is written in it.
+    fn searched(&self, root: &Node) -> Option<(usize, String)> {
         let chats = self.chat_list?;
         root.walk()
             .into_iter()
@@ -144,7 +149,7 @@ impl Window<'_> {
                     && n.frame.x < chats.frame.x + chats.frame.width
             })
             .max_by(|a, b| a.frame.y.total_cmp(&b.frame.y))
-            .map(|n| n.handle)
+            .map(|n| (n.handle, n.value.trim().to_string()))
     }
 
     /// The button that opens the menu of the open chat: the last one in the row of buttons
@@ -988,6 +993,22 @@ impl<'a> Chats<'a> {
         Ok(true)
     }
 
+    /// Empty the field that searches the chats. With something in it, left by a run that was
+    /// ended or by the user, the list holds what was found alone, and every other chat would be
+    /// missing from the backup without a word.
+    fn show_all_chats(&mut self) -> Result<()> {
+        for _ in 0..3 {
+            let root = self.screen.read()?;
+            let searched = Window::of(&root).searched(&root);
+            if searched.is_none_or(|(_, text)| text.is_empty()) {
+                return Ok(());
+            }
+            eprintln!("LINE's list of chats was searched: all chats are shown again");
+            self.search("")?;
+        }
+        Ok(())
+    }
+
     /// Read the chats that were asked for by title, finding each through LINE's search: the
     /// chat list cannot be moved from outside, so a chat further down is out of reach otherwise.
     fn read_named_chats(
@@ -1068,6 +1089,7 @@ impl<'a> Chats<'a> {
         let mut before: Vec<String> = Vec::new();
         // How many chats there are to read, where the app tells all of them at once.
         let mut total = 0;
+        self.show_all_chats()?;
         self.begin_at_first_chat()?;
         loop {
             if self.pause_point()? {
