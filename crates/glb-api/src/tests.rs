@@ -1478,6 +1478,20 @@ async fn a_chat_read_on_the_phone_goes_into_the_backup() {
         (&taken["messages"], &taken["files"]),
         (&json!(2), &json!(1))
     );
+    // The pages of the app are at an address of their own. (What was taken in is gone.)
+    std::fs::write(inbox.join("c1.json"), transcript.to_string()).unwrap();
+    std::fs::write(inbox.join("p1.png"), b"\x89PNG\r\n\x1a\nrest").unwrap();
+    let from = |origin: &'static str| [("x-glb-token", TOKEN), ("origin", origin)];
+    let pages = from("http://phone.localhost");
+    let answer = app.send("POST", "/api/phone/take", &pages, body()).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(
+        answer.headers()["access-control-allow-origin"],
+        "http://phone.localhost"
+    );
+    let other = from("http://phone.localhost.example.com");
+    let answer = app.send("POST", "/api/phone/take", &other, body()).await;
+    assert_eq!(answer.status(), StatusCode::FORBIDDEN);
     // Nothing outside the folder is taken.
     let outside = Some(json!({"file": "../index.db"}));
     let answer = app.send("POST", "/api/phone/take", &token, outside).await;
