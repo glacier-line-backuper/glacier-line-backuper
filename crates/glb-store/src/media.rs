@@ -180,6 +180,7 @@ fn attach_one(
 
     let target = &mut messages[idx];
     target.media = Some(MediaAttachment {
+        more: Default::default(),
         path,
         mime: Some(mime),
         size: Some(upload.bytes.len() as u64),

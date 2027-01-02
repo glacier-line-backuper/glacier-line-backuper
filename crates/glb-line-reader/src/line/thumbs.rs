@@ -481,6 +481,51 @@ pub(super) fn collect(
     Ok(collected)
 }
 
+/// The files LINE has, for one photo after another of the same chat.
+#[derive(Default)]
+pub(super) struct Shelf {
+    looked: bool,
+    folders: Vec<Vec<Thumbnail>>,
+    /// The newest few of each folder, until one of them tells the folder of the chat.
+    newest: Vec<File>,
+    of_chat: Vec<File>,
+}
+
+impl Shelf {
+    /// The photo itself and the ending for it, where it is certain which file it is.
+    pub(super) fn itself(
+        &mut self,
+        screen: &mut dyn Screen,
+        wanted: &Wanted,
+    ) -> Option<(Vec<u8>, &'static str)> {
+        if !self.looked {
+            self.looked = true;
+            self.folders = folders_of(screen);
+            self.folders.truncate(FOLDERS);
+            let any = |one: &Thumbnail| one.whole != Default::default();
+            if !self.folders.iter().flatten().any(any) {
+                self.folders.clear();
+            }
+            let newest = (self.folders.iter())
+                .flat_map(|folder| folder.iter().take(TO_KNOW_A_FOLDER).cloned());
+            self.newest = fetch(screen, newest.collect());
+        }
+        let found = |files: &[File]| {
+            let all: Vec<&File> = files.iter().collect();
+            lay(std::slice::from_ref(wanted), &all)[0]
+        };
+        if self.of_chat.is_empty() {
+            let name = self.newest[found(&self.newest)?].thumbnail.folder.clone();
+            let folder = self.folders.iter().find(|all| all[0].folder == name)?;
+            self.of_chat = fetch(screen, folder.iter().take(FILES).cloned().collect());
+            self.newest.clear();
+        }
+        let bytes = screen.whole_file(&self.of_chat[found(&self.of_chat)?].thumbnail)?;
+        let ending = crate::files::ending_of(&bytes)?;
+        Some((bytes, ending))
+    }
+}
+
 /// The files of these pictures of one chat, each where it is certain which it is.
 pub(super) fn find(screen: &mut dyn Screen, wanted: &[Wanted]) -> Vec<Option<Found>> {
     let none = || wanted.iter().map(|_| None).collect::<Vec<_>>();
@@ -533,6 +578,7 @@ pub(super) fn find(screen: &mut dyn Screen, wanted: &[Wanted]) -> Vec<Option<Fou
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::Whole;
 
     /// A made-up file: patches of light whose place its number tells.
     fn file(number: u64, width: usize, height: usize) -> File {
@@ -721,7 +767,10 @@ mod tests {
                 folder: folder.to_string(),
                 number: *number,
                 size: made_up(*picture).len() as u64,
-                whole: Default::default(),
+                whole: Whole {
+                    shown: matches!(number, 4 | 5 | 30).then_some(32),
+                    sent: None,
+                },
             };
             self.held.iter().map(told).collect()
         }
@@ -765,6 +814,25 @@ mod tests {
             title: "讀書會".to_string(),
             pictures: pictures.collect(),
         }
+    }
+
+    #[test]
+    fn a_photo_the_app_has_as_a_file_need_not_be_opened() {
+        let mut device = Device {
+            held: vec![
+                ("mine", 30, 3),
+                ("mine", 4, 4),
+                ("mine", 5, 5),
+                ("whose", 41, 7),
+            ],
+        };
+        let of = chat("", &[(3, 1), (4, 1), (5, 1), (7, 1), (6, 1)]);
+        let mut shelf = Shelf::default();
+        let mut itself = |at: usize| shelf.itself(&mut device, &of.pictures[at].wanted);
+        assert!(itself(0).is_some_and(|(_, ending)| ending == "png"));
+        assert!(itself(1).is_some());
+        // One that only LINE can read, one of another chat, and one there is no file of.
+        assert!((2..5).all(|at| itself(at).is_none()));
     }
 
     #[test]

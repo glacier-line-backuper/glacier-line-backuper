@@ -185,6 +185,7 @@ pub(crate) fn build_records_with_meta(
 
     RoomRecords {
         chat: ChatInfo {
+            more: Default::default(),
             chat_id: chat_id.to_string(),
             title: title.to_string(),
             is_group: members.len() > 2,
@@ -274,6 +275,7 @@ fn system_record(cursor: &mut Cursor, item: ExtractedItem, seq: u64) -> MessageR
     }
     let timestamp = cursor.timestamp();
     MessageRecord {
+        more: Default::default(),
         id: format!("msg_dom_{}_{seq}_system", timestamp.timestamp()),
         timestamp,
         sender: Sender {
@@ -335,6 +337,7 @@ fn message_record(
     };
 
     MessageRecord {
+        more: Default::default(),
         id: match non_blank(item.server_id) {
             Some(id) => format!("line_{id}"),
             None => format!("msg_dom_{}_{seq}_{}", timestamp.timestamp(), sender.id),
@@ -353,6 +356,7 @@ fn message_record(
 
 fn blank_record(seq: u64, timestamp: DateTime<FixedOffset>) -> MessageRecord {
     MessageRecord {
+        more: Default::default(),
         format_version: FORMAT_VERSION,
         id: String::new(),
         chat_id: String::new(),

@@ -25,6 +25,10 @@ pub struct BackupManifest {
     pub edition: Edition,
     pub account_name: Option<String>,
     pub exported_at: DateTime<FixedOffset>,
+    /// Whatever else stands there, as a newer version or another program wrote it: it is kept
+    /// when this is written again.
+    #[serde(flatten)]
+    pub more: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +51,10 @@ pub struct ChatInfo {
     /// Historical chat titles recorded before a group or contact rename.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub previous_titles: Vec<String>,
+    /// Whatever else stands there, as a newer version or another program wrote it: it is kept
+    /// when this is written again.
+    #[serde(flatten)]
+    pub more: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +174,10 @@ pub struct MediaAttachment {
     pub mime: Option<String>,
     pub size: Option<u64>,
     pub sha256: Option<String>,
+    /// Whatever else stands there, as a newer version or another program wrote it: it is kept
+    /// when this is written again.
+    #[serde(flatten)]
+    pub more: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,6 +209,10 @@ pub struct MessageRecord {
     /// and that needs no more said than `source` says, as in backups of before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub readings: Vec<Reading>,
+    /// Whatever else stands there, as a newer version or another program wrote it: it is kept
+    /// when this is written again.
+    #[serde(flatten)]
+    pub more: serde_json::Map<String, Value>,
 }
 
 /// Capabilities reported by `/api/capabilities` so the shared React frontend automatically

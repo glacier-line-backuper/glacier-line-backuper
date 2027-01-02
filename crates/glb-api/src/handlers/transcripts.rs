@@ -277,6 +277,7 @@ impl Transcript {
                 n => format!("msg_seen_{hash}_{n}"),
             };
             records.push(MessageRecord {
+                more: Default::default(),
                 format_version: FORMAT_VERSION,
                 id,
                 chat_id: chat_id.to_string(),
@@ -426,6 +427,7 @@ pub(super) fn store_transcript(
         .as_deref()
         .or(transcript.kind.as_deref());
     let chat = ChatInfo {
+        more: Default::default(),
         chat_id: chat_id.clone(),
         title,
         is_group: matches!(kind, Some("group" | "community")) || members.len() > 2,
@@ -1142,6 +1144,7 @@ mod tests {
         // What the backup holds stays, except a small picture when the photo itself comes.
         let held = |name: &str| {
             Some(glb_model::MediaAttachment {
+                more: Default::default(),
                 path: format!("media/{name}"),
                 mime: None,
                 size: None,

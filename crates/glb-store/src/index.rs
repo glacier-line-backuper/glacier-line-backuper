@@ -300,6 +300,7 @@ pub(crate) fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Messa
     let readings_raw: Option<String> = row.get(15)?;
 
     Ok(MessageRecord {
+        more: Default::default(),
         format_version: FORMAT_VERSION,
         id: row.get(0)?,
         chat_id: row.get(1)?,

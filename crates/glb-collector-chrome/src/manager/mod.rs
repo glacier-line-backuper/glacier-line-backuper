@@ -883,6 +883,7 @@ mod tests {
         use glb_model::{FORMAT_VERSION, MessageSource, MessageType, Sender, TimestampPrecision};
 
         let mk = |seq: u64, ts: &str, text: &str, source: MessageSource| MessageRecord {
+            more: Default::default(),
             format_version: FORMAT_VERSION,
             id: format!("msg_t_{seq}"),
             chat_id: "txt_family_123".into(),
