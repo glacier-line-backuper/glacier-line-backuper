@@ -33,6 +33,9 @@ final class Reader {
          * file, null where there is none to be had.
          */
         List<String> pictures(List<Node> places, List<String> kinds) throws InterruptedException;
+
+        /** A photo as large as LINE shows it once it is touched at this height; null where that is not to be had. */
+        String large(Node place, double y) throws InterruptedException;
     }
 
     /** LINE shows its days or times in words that are not understood. */
@@ -140,6 +143,11 @@ final class Reader {
         return now;
     }
 
+    /** What lay over the list at the last look. */
+    private List<Node> over = new ArrayList<Node>();
+    /** A picture of which more is hidden waits until it is seen better. */
+    private static final double MOST_HIDDEN = 0.25;
+
     private List<Strip.Seen> rowsAtOnce(boolean top, boolean bottom) throws InterruptedException {
         Node root = screen.look();
         long began = System.nanoTime();
@@ -149,6 +157,7 @@ final class Reader {
             if (list == null) {
                 return null;
             }
+            over = Phone.over(root, list);
             strange = null;
             for (Node row : list.children) {
                 if (strange == null) {
@@ -167,7 +176,7 @@ final class Reader {
         double from = listY + listHeight / 2.0 - distance / 2.0;
         // LINE lays an announcement, and in some chats an advertisement, over the top of the
         // list: a finger put down on those moves nothing. So it is put down under them.
-        double highest = listY + listHeight * 0.27;
+        double highest = listY + listHeight * Phone.NOT_TOUCHED;
         if (distance > 0.0 && from < highest) {
             from = highest;
             distance = Math.min(distance, listY + listHeight * 0.97 - from);
@@ -199,7 +208,8 @@ final class Reader {
         List<String> kinds = new ArrayList<String>();
         List<Item> items = new ArrayList<Item>();
         for (Strip.Seen row : now) {
-            if (row.picture != null && row.place != null && row.place.row == row && row.item.picture == null) {
+            if (row.picture != null && row.place != null && row.place.row == row && row.item.picture == null
+                    && Phone.hidden(row.picture, over) <= MOST_HIDDEN) {
                 places.add(row.picture);
                 kinds.add(row.item.pictureKind);
                 items.add(row.item);
@@ -211,19 +221,36 @@ final class Reader {
         List<String> taken = screen.pictures(places, kinds);
         // What is seen after them has to stand where it did: else they may be of something else.
         List<Strip.Seen> after = rowsAtOnce(false, false);
-        if (after == null) {
-            return;
-        }
         for (int at = 0; at < items.size(); at++) {
-            for (Strip.Seen row : after) {
-                Node there = row.picture;
-                if (there != null && there.x == places.get(at).x && there.y == places.get(at).y
-                        && there.width == places.get(at).width && there.height == places.get(at).height
-                        && row.item.key().equals(items.get(at).key())) {
-                    items.get(at).picture = taken.get(at);
-                }
+            if (stands(after, items.get(at), places.get(at))) {
+                items.get(at).picture = taken.get(at);
             }
         }
+        // The newest first, which stand lowest: only so many of a chat are opened.
+        for (int at = items.size() - 1; at >= 0 && !screen.stopping(); at--) {
+            if (items.get(at).picture == null || !Phone.opens(places.get(at))
+                    || !stands(rowsAtOnce(false, false), items.get(at), places.get(at))
+                    || Phone.hidden(places.get(at), over) > 0.0) {
+                continue;
+            }
+            double y = Phone.touchable(places.get(at), listY, listHeight);
+            String large = Double.isNaN(y) ? null : screen.large(places.get(at), y);
+            if (large != null) {
+                items.get(at).picture = large;
+            }
+        }
+    }
+
+    /** Whether this message's picture is at this place. */
+    private static boolean stands(List<Strip.Seen> rows, Item item, Node place) {
+        for (Strip.Seen row : rows == null ? new ArrayList<Strip.Seen>() : rows) {
+            Node there = row.picture;
+            if (there != null && there.x == place.x && there.y == place.y && there.width == place.width
+                    && there.height == place.height && row.item.key().equals(item.key())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Put what the looks gave into the transcript. */

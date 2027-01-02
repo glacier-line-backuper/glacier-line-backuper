@@ -20,4 +20,5 @@ public class View {
     public void setElevation(float elevation) { throw new RuntimeException("outline"); }
     public void setStateListAnimator(android.animation.StateListAnimator animator) { throw new RuntimeException("outline"); }
     public void setImportantForAccessibility(int mode) { throw new RuntimeException("outline"); }
+    public final int getHeight() { throw new RuntimeException("outline"); }
 }

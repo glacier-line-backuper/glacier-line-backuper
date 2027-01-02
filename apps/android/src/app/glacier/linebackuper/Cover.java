@@ -64,7 +64,7 @@ final class Cover {
     private View picture;
     private LinearLayout left;
     private LinearLayout right;
-    private View bar;
+    private volatile View bar;
     private TextView count;
     private TextView where;
     private TextView time;
@@ -75,6 +75,7 @@ final class Cover {
     private Button stopBar;
     private Button hide;
     private boolean gone;
+    private boolean coverable;
     /** When a finger came down on one of the windows; 0 while there is none. */
     private volatile long touched;
 
@@ -116,7 +117,12 @@ final class Cover {
         look = new Look(context);
     }
 
+    /**
+     * `covered`: whether LINE may be covered at all. Else there is only the bar, as what lies over
+     * LINE would be on the pictures.
+     */
     void show(boolean covered) {
+        coverable = covered;
         // First the hands off LINE, then what is seen; a window added later lies higher.
         picture = picture();
         windows.addView(picture, place(0, Look.MATCH, Look.MATCH, NOT_TOUCHABLE | awake));
@@ -213,7 +219,9 @@ final class Cover {
         });
         place = new LinearLayout.LayoutParams(Look.WRAP, Look.WRAP);
         place.leftMargin = look.dp(8);
-        row.addView(show, place);
+        if (coverable) {
+            row.addView(show, place);
+        }
         all.addView(row, look.under(6));
         return all;
     }
@@ -296,6 +304,12 @@ final class Cover {
         all.addView(row, look.under(10));
         windows.addView(all, place(0, Look.MATCH, Look.WRAP, 0));
         bar = all;
+    }
+
+    /** How far down the bar reaches; 0 while LINE is covered as a whole. */
+    int barHeight() {
+        View now = bar;
+        return now == null || coverable ? 0 : now.getHeight();
     }
 
     void remove() {

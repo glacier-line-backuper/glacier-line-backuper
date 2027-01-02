@@ -855,6 +855,11 @@ public final class SelfTest {
         int breaksAt;
 
         @Override
+        public String large(Node place, double y) {
+            return "large " + place.label;
+        }
+
+        @Override
         public List<String> pictures(List<Node> places, List<String> kinds) {
             List<String> taken = new ArrayList<String>();
             for (Node place : places) {
@@ -1158,7 +1163,51 @@ public final class SelfTest {
         check("both known", known.unchanged(later) + " " + known.unchanged(other) + " " + known.since(row("Book club", "n", 22)), "true true null");
         known.forget(other);
         check("forgotten", known.unchanged(other), false);
+        check("no words kept", known.json().contains("Book club") || known.json().contains("new"), false);
         check("not understood", new Known("[1").unchanged(club), false);
+    }
+
+    /** What LINE lays over its list is told from what only holds it. */
+    private static void covered() {
+        Node screen = part("FrameLayout", "", 0, 0, 1080, 2400);
+        Node list = part("RecyclerView", "", 0, 276, 1080, 2206);
+        Node photo = part("ImageView", "", 120, 500, 620, 900);
+        list.children.add(photo);
+        Node layer = part("FrameLayout", "", 0, 276, 1080, 2206);
+        layer.children.add(part("ImageView", "", 0, 276, 1080, 528));
+        layer.children.add(part("ImageView", "", 960, 2088, 1068, 2200));
+        screen.children.addAll(Arrays.asList(part("TextView", "", 0, 132, 1080, 276), list, layer,
+                part("EditText", "", 0, 2206, 1080, 2400)));
+        List<Node> over = Phone.over(screen, list);
+        check("what lies over the list", over.size(), 2);
+        check("a little of the photo", Phone.hidden(photo, over), 0.07);
+        check("nothing of a lower one", Phone.hidden(part("ImageView", "", 120, 900, 620, 1200), over), 0.0);
+        check("touched in its middle", Phone.touchable(part("ImageView", "", 120, 900, 620, 1200), 276, 1930), 1050.0);
+        check("under the advertisement", Phone.touchable(part("ImageView", "", 120, 276, 620, 1000), 276, 1930) > 796.0, true);
+        check("too near the top", Double.isNaN(Phone.touchable(part("ImageView", "", 120, 300, 620, 800), 276, 1930)), true);
+        check("all of a higher one", Phone.hidden(part("ImageView", "", 120, 300, 620, 500), over), 1.0);
+    }
+
+    /** LINE's screen with a photo on it, by the places its parts were seen at. */
+    private static void viewer() {
+        Node screen = part("FrameLayout", "", 0, 0, 1080, 2400);
+        Node photo = part("ImageView", "", 3, 128, 1077, 2400);
+        photo.id = "zoom_image_view";
+        Node header = part("ViewGroup", "", 0, 128, 1080, 254);
+        Node shade = part("View", "", 0, 1838, 1080, 2203);
+        shade.id = "chat_gallery_reaction_dim_background_view";
+        Node bar = part("ViewGroup", "", 0, 2203, 1080, 2400);
+        screen.children.addAll(Arrays.asList(photo, header, shade, part("ImageView", "", 964, 2095, 1056, 2187), bar));
+        Viewer room = Viewer.of(screen, 0.0);
+        check("the room for a photo", room.y + " " + (room.y + room.height) + " " + room.waits, "254.0 2095.0 false");
+        check("3 by 4 fits, 9 by 16 does not", room.high > 4.0 / 3.0 && room.high < 16.0 / 9.0, true);
+        check("under this app's bar", Viewer.of(screen, 400.0).y, 400.0);
+        check("no photo", Viewer.of(header, 0.0), null);
+        int[] dots = new int[6 * 5];
+        dots[6 * 1 + 2] = 0xff808080;
+        dots[6 * 3 + 4] = 0xff000010;
+        check("what is not black", Arrays.toString(Viewer.onBlack(dots, 6)), "[2, 1, 3, 3]");
+        check("all black", Viewer.onBlack(new int[30], 6), null);
     }
 
     /** A picture taken of a message stays with it, however the list is laid anew. */
@@ -1192,6 +1241,8 @@ public final class SelfTest {
         chatList();
         known();
         pictures();
+        viewer();
+        covered();
         strips();
         sliver();
         cutOff();

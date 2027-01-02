@@ -10,4 +10,6 @@ public final class Bitmap {
     public int getWidth() { throw new RuntimeException("outline"); }
     public int getHeight() { throw new RuntimeException("outline"); }
     public void recycle() { throw new RuntimeException("outline"); }
+    public boolean sameAs(Bitmap other) { throw new RuntimeException("outline"); }
+    public void getPixels(int[] pixels, int offset, int stride, int x, int y, int width, int height) { throw new RuntimeException("outline"); }
 }

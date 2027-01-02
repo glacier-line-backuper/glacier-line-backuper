@@ -78,6 +78,8 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
     private Node title;
     /** Lines read before this chat in this run, and in all since LINE was started. */
     private int linesBefore;
+    /** Where the finger goes down, from left to right. */
+    private double middle;
     private int held;
     private int pictures;
 
@@ -138,6 +140,8 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
         stop = false;
         linesBefore = 0;
         pictures = 0;
+        photosLarge = 0;
+        ledAway = false;
         chat = "";
         back = null;
         since = SystemClock.uptimeMillis();
@@ -162,6 +166,10 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
                         android.util.Log.w("GlacierReader", at.toString());
                     }
                 }
+                // (What the server took is gone already; of a chat cut off there may be pictures.)
+                Copy.clear(Server.inbox(ReadService.this));
+                // (Counts only.)
+                android.util.Log.i("GlacierReader", "ended: " + words.replace('\n', ' '));
                 State.end(good, words);
                 reading = false;
                 showEnd(good, words);
@@ -193,7 +201,8 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
         int most = mostLines();
         Set<String> done = new HashSet<String>();
         ChatList list = list();
-        cover(list.middle());
+        middle = list.middle();
+        cover(middle);
         list = toFirst(list);
         int still = 0;
         while (still < 2 && !stop) {
@@ -240,8 +249,8 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
 
     private String sum() {
         StringBuilder all = new StringBuilder();
-        all.append(Words.of("這次讀了 " + read + " 個聊天，共 " + linesBefore + " 則訊息、" + pictures + " 張畫面上的圖片。",
-                "Chats read this time: " + read + ", with " + linesBefore + " messages and " + pictures + " pictures in view."));
+        all.append(Words.of("這次讀了 " + read + " 個聊天，共 " + linesBefore + " 則訊息、" + pictures + " 張圖片（其中 " + photosLarge + " 張照片是點開後的大圖）。",
+                "Chats read this time: " + read + ", with " + linesBefore + " messages and " + pictures + " pictures, of which " + photosLarge + " are photos as large as LINE shows them."));
         if (unread > 0) {
             all.append(Words.of("\n" + unread + " 個聊天有未讀訊息，沒有打開。", "\nChats with unread messages, which were not opened: " + unread + "."));
         }
@@ -359,6 +368,8 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
 
     private void chat(Known known, ChatList.Row row, File inbox) throws Exception {
         chat = row.title;
+        photosLeft = PHOTOS_OPENED;
+        photosFailed = 0;
         State.chat(row.title);
         try {
             Map<?, ?> taken = part(known, row, inbox, known.since(row));
@@ -713,6 +724,19 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
 
     // ---- Pictures ----
 
+    /** So many photos of a chat are opened, and no more after so many in a row that did not come. */
+    private static final int PHOTOS_OPENED = 20;
+    private static final int NOT_HAD = 3;
+    /** How long LINE is left alone after a photo before its list is moved: else it jumps to its end. */
+    private static final long AFTER_PHOTO = 2200;
+
+    /** Whether a touch once brought something else than LINE to the front: no photo is opened then. */
+    private boolean ledAway;
+    private int photosLeft;
+    private int photosFailed;
+    /** How many times as high as wide a photo may be that no button of LINE lies over; 0: not known. */
+    private double photoHigh;
+    private int photosLarge;
     private int pictureNumber;
     /** Where the window that was taken begins. */
     private int shownLeft;
@@ -736,6 +760,9 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
         int y = (int) (place.y - shownTop);
         int width = (int) place.width;
         int height = (int) place.height;
+        if (place.y < barHeight()) {
+            return null;
+        }
         if (x < 0 || y < 0 || width < 24 || height < 24 || x + width > shown.getWidth() || y + height > shown.getHeight()) {
             return null;
         }
@@ -744,18 +771,136 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
             if (empty(part)) {
                 return null;
             }
-            pictureNumber += 1;
-            String name = "picture-" + pictureNumber + ".jpg";
+            return keep(part);
+        } finally {
+            part.recycle();
+        }
+    }
+
+    private String keep(Bitmap picture) {
+        pictureNumber += 1;
+        String name = "picture-" + pictureNumber + ".jpg";
+        try {
             FileOutputStream out = new FileOutputStream(new File(Server.inbox(this), name));
             try {
-                return part.compress(Bitmap.CompressFormat.JPEG, 90, out) ? name : null;
+                return picture.compress(Bitmap.CompressFormat.JPEG, 90, out) ? name : null;
             } finally {
                 out.close();
             }
         } catch (IOException full) {
             return null;
+        }
+    }
+
+    private int barHeight() {
+        Cover over = cover;
+        return over == null ? 0 : over.barHeight();
+    }
+
+    @Override
+    public String large(Node place, double y) throws InterruptedException {
+        // What is touched is a slit down the middle: everywhere else this app takes the touches.
+        double x = middle;
+        if (ledAway || photosLeft <= 0 || photosFailed >= NOT_HAD || x < place.x + 8.0 || x > place.x + place.width - 8.0
+                || photoHigh > 0.0 && place.height / place.width > photoHigh) {
+            return null;
+        }
+        photosLeft -= 1;
+        tap(x, y);
+        String file = null;
+        try {
+            file = opened(place.height / place.width);
         } finally {
-            part.recycle();
+            leavePhoto();
+        }
+        if (file == null) {
+            photosFailed += 1;
+        } else {
+            photosFailed = 0;
+            photosLarge += 1;
+        }
+        return file;
+    }
+
+    private String opened(double high) throws InterruptedException {
+        long began = SystemClock.uptimeMillis();
+        Bitmap before = null;
+        boolean came = false;
+        try {
+            while (!stop && SystemClock.uptimeMillis() - began < (came ? 12000 : 3000)) {
+                Thread.sleep(150);
+                Viewer room = Viewer.of(orEmpty(look(true)), barHeight());
+                if (room == null) {
+                    continue;
+                }
+                came = true;
+                if (high > room.high) {
+                    photoHigh = room.high;
+                    // (Not to be had for its height alone: others may be.)
+                    photosFailed -= 1;
+                    return null;
+                }
+                Bitmap shown = screen();
+                if (shown == null) {
+                    return null;
+                }
+                int left = Math.max(0, (int) room.x - shownLeft);
+                int top = Math.max(0, (int) Math.ceil(room.y) - shownTop);
+                Bitmap now = Bitmap.createBitmap(shown, left, top, Math.min((int) room.width, shown.getWidth() - left),
+                        Math.min((int) room.height, shown.getHeight() - top));
+                shown.recycle();
+                boolean rests = !room.waits && before != null && before.sameAs(now);
+                if (before != null) {
+                    before.recycle();
+                }
+                before = now;
+                if (rests) {
+                    int[] dots = new int[now.getWidth() * now.getHeight()];
+                    now.getPixels(dots, 0, now.getWidth(), 0, 0, now.getWidth(), now.getHeight());
+                    int[] photo = Viewer.onBlack(dots, now.getWidth());
+                    // One that fills the room goes on under the buttons.
+                    if (photo == null || photo[3] >= now.getHeight() || photo[2] < 24 || photo[3] < 24) {
+                        return null;
+                    }
+                    Bitmap part = Bitmap.createBitmap(now, photo[0], photo[1], photo[2], photo[3]);
+                    String file = keep(part);
+                    if (part != now) {
+                        part.recycle();
+                    }
+                    return file;
+                }
+            }
+            return null;
+        } finally {
+            if (before != null) {
+                before.recycle();
+            }
+        }
+    }
+
+    /** Back to the chat, and only as long as it is not there: once more would leave the chat too. */
+    private void leavePhoto() throws InterruptedException {
+        for (int tries = 0; tries < 4; tries++) {
+            boolean pressed = false;
+            long began = SystemClock.uptimeMillis();
+            while (SystemClock.uptimeMillis() - began < 2500) {
+                Node screen = orEmpty(look(true));
+                if (screen.named(Phone.MESSAGE_LIST) != null) {
+                    Thread.sleep(AFTER_PHOTO);
+                    return;
+                }
+                if (!pressed && screen.named("zoom_image_view") != null) {
+                    pressed = true;
+                    performGlobalAction(GLOBAL_ACTION_BACK);
+                }
+                Thread.sleep(150);
+            }
+            if (!stop && !ledAway && orEmpty(look(true)).children.isEmpty()) {
+                // Not LINE: what the touch opened is closed again, once, and none is opened after it.
+                ledAway = true;
+                android.util.Log.w("GlacierReader", "a photo led away from LINE");
+                performGlobalAction(GLOBAL_ACTION_BACK);
+            }
         }
     }
 

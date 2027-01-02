@@ -24,6 +24,55 @@ final class Phone {
         Node picture;
     }
 
+    /** Whether LINE shows the picture at this place larger once it is touched: a photo sent alone. */
+    static boolean opens(Node place) {
+        return place.id.equals("chat_ui_row_image");
+    }
+
+    /**
+     * What LINE draws over its list: an announcement, an advertisement, a button. What holds other
+     * elements shows nothing itself, and a layer as large as the list is mostly empty.
+     */
+    static List<Node> over(Node screen, Node list) {
+        List<Node> all = screen.walk();
+        List<Node> found = new ArrayList<Node>();
+        for (Node one : all.subList(all.indexOf(list) + list.walk().size(), all.size())) {
+            boolean same = one.x == list.x && one.y == list.y && one.width == list.width && one.height == list.height;
+            if (one.children.isEmpty() && !same && shared(one, list) > 0.0) {
+                found.add(one);
+            }
+        }
+        return found;
+    }
+
+    private static double shared(Node one, Node other) {
+        double wide = Math.min(one.x + one.width, other.x + other.width) - Math.max(one.x, other.x);
+        double high = Math.min(one.bottom(), other.bottom()) - Math.max(one.y, other.y);
+        return Math.max(0.0, wide) * Math.max(0.0, high);
+    }
+
+    /** The part of the list's height from its top in which nothing is ever touched. */
+    static final double NOT_TOUCHED = 0.27;
+
+    /**
+     * Where a photo may be touched to open it: in its middle, or lower where that is near the top
+     * of the list. There LINE shows advertisements, which may come back at any moment, also
+     * between a look and the touch. NaN where there is no such place.
+     */
+    static double touchable(Node place, double listY, double listHeight) {
+        double y = Math.max(place.y + place.height / 2.0, listY + listHeight * NOT_TOUCHED);
+        return y <= Math.min(place.bottom() - 16.0, listY + listHeight * 0.93) ? y : Double.NaN;
+    }
+
+    /** How much of a picture lies under those, from 0 to 1. */
+    static double hidden(Node place, List<Node> over) {
+        double under = 0.0;
+        for (Node one : over) {
+            under += shared(one, place);
+        }
+        return Math.min(1.0, under / Math.max(1.0, place.width * place.height));
+    }
+
     /** What a part of a row is a picture of; null for every other part. */
     private static String pictureKind(String id) {
         return id.equals("chat_ui_row_sticker_view") ? "sticker"

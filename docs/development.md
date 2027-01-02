@@ -18,6 +18,7 @@ glacier-line-backuper/
 │   └── glb-poc/               早期技術驗證用 CLI
 ├── apps/
 │   ├── desktop/               桌面版（Tauri v2）
+│   ├── android/               不需要電腦的 Android App（Java，內含伺服器版與介面）
 │   └── server/                伺服器版 Dockerfile、docker-compose 與 NAS 範本
 ├── deploy/android/            在 Docker 裡執行 Android 的映像檔（供讀取程式使用）
 ├── deploy/ocr/                文字辨識服務的映像檔（供讀取程式使用，實驗）
@@ -61,6 +62,21 @@ cargo build --release -p glb-line-reader
 安裝檔與伺服器映像檔都內含這支程式：發布流程用 `scripts/build-reader.sh` 把它建到 `apps/desktop/binaries/`，再以 `--config tauri.reader.conf.json` 讓 Tauri 把它放進安裝檔（平常的開發建置不需要它，所以這段設定獨立成一個檔）；`scripts/bundle-macos-app.sh` 與伺服器版的 Dockerfile 也會一併建置。自己建置時，把 `target/release/glb-line-reader` 放在桌面版或伺服器版執行檔旁邊，或以 `GLB_LINE_READER` 指定路徑。它也能單獨執行：`glb-line-reader sync --out <資料夾>` 會把讀到的聊天寫進資料夾，並在標準輸出逐行回報 JSON 事件；加上 `--android` 讀取以 `adb` 連接的裝置，`--method` 選擇讀取方式。`probe`、`chats` 等子指令用來診斷，輸出的文字預設會遮蔽。指令列的用法見[讀取程式](line-reader.md)，各平台的狀態見[從 LINE 應用程式備份](line-app.md#測試到什麼程度)。
 
 Windows 版可以在 Linux 上交叉編譯（`x86_64-pc-windows-gnu`，需要 MinGW-w64）。
+
+### Android App
+
+[在手機上備份](phone-app.md)的 App 在 `apps/android/`，不需要 Android SDK 或 Gradle。它由三個部分組成：讀取畫面的 Java 程式、`web/dist`，以及替手機建置的 `glb-server`（放在 `lib/<abi>/libglbserver.so`，由 App 啟動）。
+
+```bash
+cd web && npm run build && cd ../apps/android
+ANDROID_NDK=<NDK 資料夾> ./server.sh arm64-v8a      # 手機；模擬器用 x86_64
+R8_JAR=<r8.jar> KEY=<私鑰> CERT=<憑證> ./build.sh arm64-v8a=<上一步印出的路徑>
+./test.sh                                          # 讀取程式的測試，不需要裝置
+```
+
+- 需要 JDK 17 以上、Python 3 與 `cryptography`、Android 命令列工具裡的 `r8.jar`、Android NDK，以及 Rust 的目標 `aarch64-linux-android`。
+- 沒有 NDK 時，`./server.sh x86_64 linux` 可以在 Linux 上用 GCC 建出只供模擬器使用的版本。它查不到網路上的主機名稱，所以更新檢查等連網功能不能用。
+- 專案裡沒有簽署用的金鑰。`TEST=1` 建出來的版本可以用 `run-as` 查看內部資料，不可以散布。
 
 伺服器版的環境變數（`GLB_BIND`、`GLB_BACKUP_DIR`、`GLB_INDEX_PATH`、`GLB_COLLECTOR_DIR`、`GLB_WEB_DIR` 等）見 `crates/glb-server/src/main.rs` 與 [伺服器版說明](../apps/server/README.md)。
 
