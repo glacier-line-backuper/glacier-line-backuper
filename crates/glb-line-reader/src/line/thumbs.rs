@@ -481,6 +481,24 @@ pub(super) fn collect(
     Ok(collected)
 }
 
+/// The folder most of these pictures of one chat are of, where that is clear.
+fn folder_of(wanted: &[Wanted], files: &[File]) -> Option<String> {
+    let mut times: BTreeMap<&str, usize> = BTreeMap::new();
+    for at in lay(wanted, &files.iter().collect::<Vec<_>>())
+        .into_iter()
+        .flatten()
+    {
+        *times.entry(&files[at].thumbnail.folder).or_default() += 1;
+    }
+    let most = times.values().copied().max().unwrap_or(0);
+    // (A photo may have been sent to several chats.)
+    let mut best = times.iter().filter(|(_, times)| **times * 2 > most);
+    match (best.next(), best.next()) {
+        (Some((folder, _)), None) => Some(folder.to_string()),
+        _ => None,
+    }
+}
+
 /// The files LINE has, for one photo after another of the same chat.
 #[derive(Default)]
 pub(super) struct Shelf {
@@ -492,11 +510,13 @@ pub(super) struct Shelf {
 }
 
 impl Shelf {
-    /// The photo itself and the ending for it, where it is certain which file it is.
+    /// The photo itself and the ending for it, where it is certain which file it is. `seen` are
+    /// the pictures of the chat so far, which tell its folder together.
     pub(super) fn itself(
         &mut self,
         screen: &mut dyn Screen,
         wanted: &Wanted,
+        seen: &[Wanted],
     ) -> Option<(Vec<u8>, &'static str)> {
         if !self.looked {
             self.looked = true;
@@ -515,7 +535,7 @@ impl Shelf {
             lay(std::slice::from_ref(wanted), &all)[0]
         };
         if self.of_chat.is_empty() {
-            let name = self.newest[found(&self.newest)?].thumbnail.folder.clone();
+            let name = folder_of(seen, &self.newest)?;
             let folder = self.folders.iter().find(|all| all[0].folder == name)?;
             self.of_chat = fetch(screen, folder.iter().take(FILES).cloned().collect());
             self.newest.clear();
@@ -539,20 +559,9 @@ pub(super) fn find(screen: &mut dyn Screen, wanted: &[Wanted]) -> Vec<Option<Fou
         .flat_map(|folder| folder.iter().take(TO_KNOW_A_FOLDER).cloned())
         .collect();
     let files = fetch(screen, newest);
-    let mut times: BTreeMap<&str, usize> = BTreeMap::new();
-    for at in lay(wanted, &files.iter().collect::<Vec<_>>())
-        .into_iter()
-        .flatten()
-    {
-        *times.entry(&files[at].thumbnail.folder).or_default() += 1;
-    }
-    let most = times.values().copied().max().unwrap_or(0);
-    // (A photo may have been sent to several chats.)
-    let mut best = times.iter().filter(|(_, times)| **times * 2 > most);
-    let (Some((folder, _)), None) = (best.next(), best.next()) else {
+    let Some(folder) = folder_of(wanted, &files) else {
         return none();
     };
-    let folder = folder.to_string();
     let Some(mut all) = folders.into_iter().find(|one| one[0].folder == folder) else {
         return none();
     };
@@ -828,7 +837,8 @@ mod tests {
         };
         let of = chat("", &[(3, 1), (4, 1), (5, 1), (7, 1), (6, 1)]);
         let mut shelf = Shelf::default();
-        let mut itself = |at: usize| shelf.itself(&mut device, &of.pictures[at].wanted);
+        let seen: Vec<Wanted> = of.pictures.iter().map(|one| one.wanted.clone()).collect();
+        let mut itself = |at: usize| shelf.itself(&mut device, &seen[at], &seen);
         assert!(itself(0).is_some_and(|(_, ending)| ending == "png"));
         assert!(itself(1).is_some());
         // One that only LINE can read, one of another chat, and one there is no file of.
