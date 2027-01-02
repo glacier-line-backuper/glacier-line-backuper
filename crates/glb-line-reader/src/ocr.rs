@@ -1165,6 +1165,10 @@ impl Screen for HybridPhone {
         Ok(rows)
     }
 
+    fn draws_unread(&mut self, row: usize) -> Option<bool> {
+        self.phone.draws_unread(row)
+    }
+
     fn press(&mut self, handle: usize) -> Result<()> {
         self.phone.press(handle)
     }

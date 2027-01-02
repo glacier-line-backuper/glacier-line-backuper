@@ -187,6 +187,13 @@ pub trait Screen {
     /// is inside it.
     fn rows_in_view(&mut self, list: Frame) -> Result<Vec<Node>>;
 
+    /// Whether a row of the list of chats is drawn with a mark of unread messages, told from a
+    /// picture of it and not from what the app says of its elements: the two check each other.
+    /// `None` where no picture can be had. The handle is as for [`Screen::press`].
+    fn draws_unread(&mut self, _row: usize) -> Option<bool> {
+        None
+    }
+
     /// Activate an element the way a click would. The handle is of the latest call of
     /// [`Screen::read`] or [`Screen::rows_in_view`], whichever came last.
     fn press(&mut self, handle: usize) -> Result<()>;

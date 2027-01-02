@@ -60,6 +60,8 @@ struct App {
     broken: Option<usize>,
     /// The list takes the press for this one, and nothing comes of it.
     deaf: Option<usize>,
+    /// The row that is drawn with a mark of unread messages, whatever its elements tell.
+    marked: Option<usize>,
     /// How many chats the list shows at a time, and the first of them that is in view now.
     shows: usize,
     first: usize,
@@ -169,6 +171,7 @@ impl App {
             restarts: None,
             broken: None,
             deaf: None,
+            marked: None,
             shows: usize::MAX,
             first: 0,
             sleepy: 0,
@@ -306,6 +309,10 @@ impl Screen for App {
         self.first = self.open.map_or(self.first, |open| open + 1).min(last);
         self.open = None;
         Ok(Some(file))
+    }
+
+    fn draws_unread(&mut self, row: usize) -> Option<bool> {
+        Some(self.marked == Some(row))
     }
 
     fn press(&mut self, handle: usize) -> Result<()> {
@@ -1206,6 +1213,37 @@ fn a_chat_not_read_to_its_beginning_is_not_taken_for_read_back_to_there() {
     let read = run(&mut app, options(None, None)).0;
     let Chat::Read(new) = &read[0] else { panic!() };
     assert!(new.ended == Ended::Since && !new.reached_start && new.lines.len() == 4);
+}
+
+/// LINE names its parts anew, and the reader takes a chat for read: the picture tells better.
+#[test]
+fn a_mark_only_the_picture_shows_keeps_a_chat_closed() {
+    for skip_unread in [true, false] {
+        let mut app = App::new(three_chats(), Manners::default(), 9);
+        app.marked = Some(2);
+        let options = ChatsOptions {
+            skip_unread,
+            ..by_the_tree()
+        };
+        let mut reader = Chats::new(&mut app, "line-test", options, Arc::default());
+        let (mut read, mut left) = (0, Vec::new());
+        reader
+            .read_all(|chat| {
+                match chat {
+                    Chat::Failed { why, .. } => left.push(why),
+                    _ => read += 1,
+                }
+                Ok(())
+            })
+            .unwrap();
+        drop(reader);
+        assert_eq!(app.opened.contains(&1), !skip_unread);
+        assert_eq!(
+            (read, left.len()),
+            if skip_unread { (2, 1) } else { (3, 0) }
+        );
+        assert!(left.iter().all(|why| why.contains("picture of this chat")));
+    }
 }
 
 #[test]

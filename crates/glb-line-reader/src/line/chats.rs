@@ -1896,6 +1896,15 @@ impl<'a> Chats<'a> {
         if self.options.skip_unread && row.may_have_unread() {
             return Err(Refused("this chat has unread messages by now".to_string()).into());
         }
+        // LINE may name its parts anew and the mark then be overlooked.
+        if self.options.skip_unread && self.screen.draws_unread(row.handle) == Some(true) {
+            return Err(Refused(
+                "the picture of this chat's row shows a mark of unread messages that LINE's \
+                 elements do not tell of"
+                    .to_string(),
+            )
+            .into());
+        }
         self.screen.press(row.handle)
     }
 
