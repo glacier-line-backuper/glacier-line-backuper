@@ -3,6 +3,7 @@
 //! [`super`].
 
 use super::parse;
+use super::shelf::{Found, Reading, Seen};
 use super::{Beside, Ended, FORMAT, Line, Media, Reader, SETTLE, Transcript, Window, phone};
 use crate::control::Control;
 use crate::keep::Keeper;
@@ -265,6 +266,8 @@ pub enum Chat {
     },
     /// It was read off the screen.
     Read(Transcript),
+    /// An album or notes of the chat that was handed over just before.
+    Kept { title: String, found: Found },
     /// It could not be read this time; the run goes on with the next one.
     Failed {
         title: String,
@@ -311,6 +314,9 @@ pub struct ChatsOptions {
     /// Whether to take pictures of the photos of a chat LINE saved as text, where the device
     /// can show them.
     pub photos: bool,
+    /// Read the albums and notes of the chats too, and save at most so many of their photos and
+    /// videos in this run.
+    pub keepsakes: Option<usize>,
 }
 
 /// A chat that is not read on purpose, and why.
@@ -340,7 +346,7 @@ fn ends_well(chat: &Chat) -> bool {
             // Not even one day was read as a whole.
             _ => transcript.read_back_to.is_some(),
         },
-        Chat::Failed { .. } => false,
+        Chat::Kept { .. } | Chat::Failed { .. } => false,
     }
 }
 
@@ -569,6 +575,11 @@ pub struct Chats<'a> {
     anew: bool,
     /// The chat that was open when the list of chats was last looked at.
     shown: Option<String>,
+    /// The albums and notes earlier runs have brought, and how many items this one may still.
+    shelf_seen: Seen,
+    shelf_left: usize,
+    /// For how many chats they were read in this run.
+    shelf_files: usize,
 }
 
 /// The ways a chat is read off the screen.
@@ -587,6 +598,13 @@ pub type PicturesMaker<'a> = Box<dyn FnMut() -> Result<Box<dyn Screen>> + 'a>;
 /// a chat, and the run ends.
 const FAILED_CHATS_IN_A_ROW: usize = 3;
 
+/// What was taken in of earlier runs, as whoever stores it wrote it down beside the state.
+fn taken_before(known: Option<&std::path::Path>) -> String {
+    known
+        .and_then(|known| std::fs::read_to_string(known.with_extension("taken")).ok())
+        .unwrap_or_default()
+}
+
 impl<'a> Chats<'a> {
     pub fn new(
         screen: &'a mut dyn Screen,
@@ -598,6 +616,9 @@ impl<'a> Chats<'a> {
             screen,
             source: source.to_string(),
             known: Known::load(options.known.clone(), &options.ways),
+            shelf_seen: Seen::read(&taken_before(options.known.as_deref())),
+            shelf_left: options.keepsakes.unwrap_or_default(),
+            shelf_files: 0,
             options,
             control,
             today: chrono::Local::now().date_naive(),
@@ -679,10 +700,9 @@ impl<'a> Chats<'a> {
     /// `chats`, put into the folder of the transcripts.
     pub fn thumbnails_kept(&mut self, chats: &[super::ChatPictures]) -> Result<super::Collected> {
         // (Written by whoever stores them, as only that one knows which were.)
-        let taken = (self.options.known.as_ref())
-            .and_then(|known| std::fs::read_to_string(known.with_extension("taken")).ok())
-            .map(|marks| marks.lines().map(str::to_string).collect())
-            .unwrap_or_default();
+        let taken = (taken_before(self.options.known.as_deref()).lines())
+            .map(str::to_string)
+            .collect();
         super::thumbs::collect(self.screen, chats, &taken, &self.options.folder)
     }
 
@@ -806,7 +826,7 @@ impl<'a> Chats<'a> {
         if self.options.except.iter().any(titled) {
             return false;
         }
-        if self.known.unchanged(row, self.today, alike) {
+        if self.known.unchanged(row, self.today, alike) && !self.shelf_is_new(row) {
             return false;
         }
         if let (Some(since), Some(last)) = (self.options.since, row.last_date())
@@ -829,6 +849,60 @@ impl<'a> Chats<'a> {
             return false;
         }
         true
+    }
+
+    /// Whether the albums and notes of a chat are still to be read for the first time. After
+    /// that they are looked at where something was written: LINE writes a line into the chat for
+    /// each that is added.
+    fn shelf_is_new(&self, row: &ChatRow) -> bool {
+        self.shelf_left > 0 && !self.shelf_seen.has(row.title_hint())
+    }
+
+    /// The albums and notes of the chat that was just read, which is still open. Whatever fails
+    /// here takes nothing from the chat.
+    fn keepsakes(&mut self, row: &ChatRow, sink: &mut dyn FnMut(Chat) -> Result<()>) -> Result<()> {
+        // Of two chats with one title nothing tells whose the window is.
+        if self.shelf_left == 0
+            || self.control.stopping()
+            || self.shared.contains(row.title_hint())
+            || self.screen.shelf().is_none()
+        {
+            return Ok(());
+        }
+        let (title, _) = (self.chat_is_there(row))
+            .and_then(|()| self.look())
+            .map(|(_, list, title)| (title.unwrap_or_default(), list))?;
+        if !row.is_titled(&title) {
+            anyhow::bail!("another chat is open by now");
+        }
+        let control = Arc::clone(&self.control);
+        let zone = match self.screen.utc_offset_minutes() {
+            Some(minutes) => chrono::FixedOffset::east_opt(minutes * 60),
+            None => Some(*chrono::Local::now().offset()),
+        };
+        self.shelf_files += 1;
+        let Some(shelf) = self.screen.shelf() else {
+            return Ok(());
+        };
+        let mut reading = Reading {
+            shelf,
+            title,
+            key: row.title_hint().to_string(),
+            folder: self.options.folder.clone(),
+            prefix: format!("shelf-{:04}", self.shelf_files),
+            seen: &self.shelf_seen,
+            left: &mut self.shelf_left,
+            zone: zone.unwrap_or_else(|| chrono::FixedOffset::east_opt(0).expect("no offset")),
+            stop: &|| control.stopping(),
+            saved: 0,
+        };
+        let title = row.title_hint().to_string();
+        reading.read(&mut |found| {
+            sink(Chat::Kept {
+                title: title.clone(),
+                found,
+            })
+        })
     }
 
     /// Read every wanted chat and hand each to `sink` as soon as it is read.
@@ -955,6 +1029,10 @@ impl<'a> Chats<'a> {
             *noted += 1;
             let places = std::mem::take(&mut self.places);
             self.known.note(row, self.today, *noted, places)?;
+        }
+        if read && let Err(error) = self.keepsakes(row, sink) {
+            eprintln!("the albums and notes of a chat were not read: {error:#}");
+            self.screen.begin()?;
         }
         self.control.set_progress(done, total.max(done));
         Ok(())

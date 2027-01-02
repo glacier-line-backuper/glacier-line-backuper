@@ -171,6 +171,11 @@ struct SyncArgs {
     /// Leave out photos, videos, voice messages and files: only what the chats say
     #[arg(long)]
     no_media: bool,
+    /// Read the albums and the notes of each chat too (LINE for Mac), and save at most so many
+    /// of their photos and videos in this run. What is left over comes with the next one. A
+    /// small window opens for each chat; nothing is written, liked, shared or deleted in it
+    #[arg(long, value_name = "ITEMS", num_args = 0..=1, default_missing_value = "300")]
+    keepsakes: Option<usize>,
     /// A folder for the photos, videos and files LINE saves itself, where they are to
     /// stay: LINE for Windows saves each once only and shows from then on where it went.
     /// Without it they go to `--out` like everything else
@@ -803,6 +808,44 @@ fn sync_covered(args: SyncArgs) -> Result<()> {
     sync(args, control)
 }
 
+/// Write down what was read of the albums and notes of a chat, and tell of it. (Events of their
+/// own: a server that does not know them passes over them.)
+fn keep_over(
+    out: &std::path::Path,
+    number: usize,
+    title: &str,
+    transcript: Option<&str>,
+    found: &glb_line_reader::line::shelf::Found,
+) -> Result<()> {
+    use glb_line_reader::line::shelf::{FORMAT, Found};
+    let (event, list, files) = match found {
+        Found::Album(album) => (
+            "album",
+            serde_json::json!({ "format": FORMAT, "album": album }),
+            album.files.len(),
+        ),
+        Found::Notes { notes, mark } => (
+            "notes",
+            serde_json::json!({ "format": FORMAT, "notes": notes, "mark": mark }),
+            notes.iter().map(|note| note.files.len()).sum(),
+        ),
+    };
+    let name = format!("keepsakes-{number:04}.json");
+    let partial = out.join(format!("{name}.part"));
+    std::fs::write(&partial, serde_json::to_vec(&list)?)?;
+    std::fs::rename(&partial, out.join(&name))?;
+    report(
+        event,
+        serde_json::json!({
+            "file": name,
+            "title": title,
+            "transcript": transcript,
+            "files": files,
+        }),
+    );
+    Ok(())
+}
+
 fn sync(args: SyncArgs, control: std::sync::Arc<glb_line_reader::control::Control>) -> Result<()> {
     use glb_line_reader::line::{Chat, ChatPictures, Chats, ChatsOptions, Over};
     let SyncArgs {
@@ -822,6 +865,7 @@ fn sync(args: SyncArgs, control: std::sync::Arc<glb_line_reader::control::Contro
         in_background,
         no_cover,
         no_media,
+        keepsakes,
         media_dir,
     } = args;
     let known = state.as_ref().is_some_and(|state| state.exists());
@@ -859,6 +903,7 @@ fn sync(args: SyncArgs, control: std::sync::Arc<glb_line_reader::control::Contro
         ways: ways.mark,
         known: state,
         photos: !no_media,
+        keepsakes,
     };
     if no_cover {
         control.without_cover();
@@ -871,14 +916,22 @@ fn sync(args: SyncArgs, control: std::sync::Arc<glb_line_reader::control::Contro
     let clock = std::cell::Cell::new(None::<i32>);
     // What the photos of the chats look like, for the files LINE has of them.
     let shown = std::cell::RefCell::new(Vec::new());
+    // The transcript of the chat handed over last, and how many of its albums and notes were.
+    let (mut latest, mut shelves) = (None::<String>, 0usize);
     let mut take = |chat: Chat| -> Result<()> {
+        if let Chat::Kept { title, found } = chat {
+            shelves += 1;
+            return keep_over(&out, shelves, &title, latest.as_deref(), &found);
+        }
         number += 1;
         match chat {
+            Chat::Kept { .. } => {}
             Chat::Saved {
                 title,
                 file,
                 pictures,
             } => {
+                latest = (file.file_name()).map(|name| name.to_string_lossy().to_string());
                 report(
                     "chat",
                     serde_json::json!({
@@ -908,6 +961,7 @@ fn sync(args: SyncArgs, control: std::sync::Arc<glb_line_reader::control::Contro
             }
             Chat::Read(mut transcript) => {
                 let name = format!("chat-{number:04}.json");
+                latest = Some(name.clone());
                 shown.borrow_mut().push(ChatPictures {
                     transcript: name.clone(),
                     title: transcript.title.clone(),

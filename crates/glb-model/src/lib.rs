@@ -470,6 +470,9 @@ pub struct CollectorConfig {
     /// Leave LINE for Mac behind the other windows while it is read.
     #[serde(default)]
     pub line_app_background: bool,
+    /// Read the albums and the notes of the chats in LINE for Mac too.
+    #[serde(default)]
+    pub line_app_keepsakes: bool,
     /// How long one chat may be read, in minutes.
     #[serde(default)]
     pub line_app_chat_minutes: Option<u32>,
@@ -610,6 +613,7 @@ impl Default for CollectorConfig {
             line_app_recognizer: None,
             line_app_keep_screens: false,
             line_app_background: false,
+            line_app_keepsakes: false,
             line_app_chat_minutes: None,
         }
     }

@@ -6,6 +6,7 @@ pub mod parse;
 pub mod phone;
 mod pictures;
 mod runs;
+pub mod shelf;
 mod thumbs;
 
 pub use chats::*;
@@ -6452,5 +6453,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod shelf_tests;
 #[cfg(test)]
 mod whole_tests;

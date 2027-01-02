@@ -1040,6 +1040,8 @@ chat() {
 if [ -f HERE/finish ]; then
   cp HERE/t3.json "$out/t3.json"; cp HERE/t3.json "$out/t3-again.json"
   for n in 1 2 3; do [ -f HERE/thumb-$n ] && cp HERE/thumb-$n "$out/t3-thumb-$n.jpg"; done
+  for n in 1 2 3; do [ -f HERE/k$n.jpg ] && cp HERE/k$n.jpg "$out/k$n.jpg"; done
+  [ -f HERE/keepsakes.json ] && cp HERE/keepsakes.json "$out/keepsakes.json"
   printf '{"format":"glb-line-thumbnails/1","files":[{"file":"t3-thumb-1.jpg","of_message":true},{"file":"t3-thumb-2.jpg","of_message":false,"mark":"m2"},{"file":"t3-thumb-3.jpg","of_message":false}]}' > "$out/thumbnails.json"
   echo known > "$state"
   cat HERE/finish; exit 0
@@ -1278,6 +1280,69 @@ exit 1
         let marks = std::fs::read_to_string(known.with_extension("taken"));
         assert_eq!(marks.is_ok_and(|marks| marks.contains("m2\n")), items > 0);
     }
+    // Its albums and notes come after it. What went in is told to the reader, and what LINE has
+    // no more stays.
+    let photo = |n: u8| [b"\xff\xd8\xff".as_slice(), &[n; 9]].concat();
+    let album = |files: &[&str], all: bool, mark: &str| {
+        let album = json!({ "name": "Trip", "told": 2, "all": all, "files": files, "mark": mark });
+        json!({ "format": "glb-line-keepsakes/1", "album": album })
+    };
+    let note = |text: &str, mark: &str| {
+        let at = "2026-03-13T21:10:00+08:00";
+        let comments = json!([{ "author": "Bob", "at": at, "text": "nice" }]);
+        let note = json!({
+            "author": "Alice", "at": at, "text": text, "files": ["k3.jpg"],
+            "comments": comments, "mark": mark,
+        });
+        json!({ "format": "glb-line-keepsakes/1", "notes": [note], "mark": "shelf" })
+    };
+    let marks = known.with_extension("taken");
+    for (event, told, files, gone, mark) in [
+        (
+            "album",
+            album(&["k1.jpg", "k2.jpg"], true, "a1"),
+            2,
+            0,
+            "a1\n",
+        ),
+        // A file that is missing: nothing is taken for gone, and the album is read again.
+        ("album", album(&["k1.jpg", "k9.jpg"], true, "a2"), 1, 0, ""),
+        ("album", album(&["k1.jpg"], true, "a3"), 1, 1, "a3\n"),
+        ("notes", note("first", "n1"), 1, 1, "n1\nshelf\n"),
+        ("notes", note("second", ""), 1, 1, "shelf\n"),
+    ] {
+        for n in 1..=3u8 {
+            std::fs::write(folder.join(format!("k{n}.jpg")), photo(n)).unwrap();
+        }
+        std::fs::write(folder.join("keepsakes.json"), told.to_string()).unwrap();
+        let before = std::fs::read_to_string(&marks).unwrap();
+        let of_it = json!({
+            "event": event, "file": "keepsakes.json", "transcript": "t3.json", "title": "T3",
+        });
+        let said = format!("{}\n{of_it}\n{finished}\n", chat("t3"));
+        std::fs::write(folder.join("finish"), said).unwrap();
+        let run = run_with(json!({ "unchecked": true })).await;
+        assert_eq!(
+            (&run["error"], &run["files_added"]),
+            (&Value::Null, &json!(files))
+        );
+        let after = std::fs::read_to_string(&marks).unwrap();
+        assert_eq!(after.strip_prefix(&before), Some(mark));
+        let kept: Value = parse(app.get(&format!("/api/chats/{id}/keepsakes")).await).await;
+        let albums = kept["albums"].as_array().unwrap();
+        let trip = albums.iter().find(|album| album["name"] == "Trip").unwrap();
+        let items = trip["items"].as_array().unwrap();
+        let no_more = items.iter().filter(|item| !item["gone_since"].is_null());
+        assert_eq!((items.len(), no_more.count()), (2, gone), "{trip}");
+    }
+    let kept: Value = parse(app.get(&format!("/api/chats/{id}/keepsakes")).await).await;
+    let notes = kept["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["text"], "second");
+    assert_eq!(notes[0]["earlier_texts"], json!(["first"]));
+    assert_eq!(notes[0]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(notes[0]["comments"][0]["author"], "Bob");
+
     let finished = format!("{}\n{}\n", chat("t3"), r#"{"event":"finished","chats":1}"#);
     std::fs::write(folder.join("finish"), finished).unwrap();
 

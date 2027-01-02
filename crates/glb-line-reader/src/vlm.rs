@@ -362,6 +362,13 @@ pub struct Picture {
 }
 
 impl Picture {
+    /// Red, green and blue of one dot, which has to be in the picture.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn dot(&self, x: u32, y: u32) -> [u8; 3] {
+        let at = (y as usize * self.width as usize + x as usize) * 3;
+        [self.pixels[at], self.pixels[at + 1], self.pixels[at + 2]]
+    }
+
     pub fn decode(png: &[u8]) -> Result<Self> {
         let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
         decoder.set_transformations(png::Transformations::normalize_to_color8());

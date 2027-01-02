@@ -22,6 +22,7 @@ fn album(name: &str, photos: &[u8], told: usize) -> AlbumRead {
         files: photos.iter().map(|n| photo(*n)).collect(),
         told: Some(told),
         all: photos.len() == told,
+        before: Vec::new(),
     }
 }
 

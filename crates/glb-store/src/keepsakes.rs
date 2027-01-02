@@ -46,6 +46,9 @@ pub struct AlbumRead {
     pub told: Option<usize>,
     /// Whether `files` is all the album has now: what is not among them is gone from LINE.
     pub all: bool,
+    /// The sums of files of it that were handed in just before: an album can be too big to be
+    /// held in memory at once.
+    pub before: Vec<String>,
 }
 
 pub struct NoteRead {
@@ -80,7 +83,10 @@ impl BackupStore {
             bail!("相簿沒有名稱");
         }
         self.change_keepsakes(chat_id, |store, dir, kept| {
-            let sums: HashSet<String> = read.files.iter().map(|f| sha256_hex(&f.bytes)).collect();
+            let sums: HashSet<String> = (read.files.iter())
+                .map(|f| sha256_hex(&f.bytes))
+                .chain(read.before)
+                .collect();
             let by_name = kept.albums.iter().position(|album| album.name == name);
             // A new name for an album whose files are mostly these. Only the whole album tells:
             // a single photo may be in two.

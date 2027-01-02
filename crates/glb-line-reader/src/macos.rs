@@ -15,6 +15,7 @@ mod aside;
 mod awake;
 mod behind;
 mod plain;
+mod side;
 
 type CfRef = *const c_void;
 const UTF8: u32 = 0x0800_0100;
@@ -270,6 +271,8 @@ pub struct MacLine {
     kept: Kept,
     /// What LINE saved of the last row beside the file that was handed over.
     further: Vec<PathBuf>,
+    /// What is known of the window with the albums and notes.
+    shelf: side::ShelfState,
     /// The folder LINE saved into last, which its panels open in again.
     last_place: std::cell::RefCell<Option<PathBuf>>,
     /// Whether LINE had saved what the row last asked for stands for before.
@@ -479,6 +482,9 @@ fn not_locked() -> Result<()> {
     Ok(())
 }
 
+/// A window of LINE's that is narrower than this is not the one with the chats.
+const NARROWEST: f64 = 400.0;
+
 impl MacLine {
     /// Find the running LINE app.
     pub fn connect() -> Result<Self> {
@@ -520,6 +526,7 @@ impl MacLine {
             further: Vec::new(),
             saved_before: false,
             last_place: std::cell::RefCell::default(),
+            shelf: side::ShelfState::default(),
         })
     }
 
@@ -530,6 +537,8 @@ impl MacLine {
         }
         if let Some(window) = attribute(self.app.0, "AXMainWindow")
             .filter(|window| text_attribute(window.0, "AXRole") == "AXWindow")
+            // (The window of a chat's albums and notes becomes the "main" one while it is used.)
+            .filter(|window| pair_attribute(window.0, "AXSize", AX_VALUE_SIZE).a >= NARROWEST)
         {
             return Ok(window);
         }
@@ -2166,6 +2175,10 @@ impl Screen for MacLine {
                 plist.to_str()?,
             ],
         )?)
+    }
+
+    fn shelf(&mut self) -> Option<&mut dyn crate::line::shelf::Shelf> {
+        Some(self)
     }
 
     fn describe(&self) -> String {

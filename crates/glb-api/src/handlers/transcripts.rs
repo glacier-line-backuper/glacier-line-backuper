@@ -12,10 +12,10 @@ use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveTime, TimeZone};
 use glb_collector_txt::{classify_txt_body, derive_txt_sender_id};
 use glb_model::{
     ChatInfo, FORMAT_VERSION, ImportResult, LineAppDevice, MessageRecord, MessageSource,
-    MessageType, Reading, ReadingGap, ReadingMethod, ReadingPlatform, ReadingRun, ReadingSource,
-    Sender, TimestampPrecision, UNKNOWN_SENDER_ID, Untold,
+    MessageType, NoteComment, Reading, ReadingGap, ReadingMethod, ReadingPlatform, ReadingRun,
+    ReadingSource, Sender, TimestampPrecision, UNKNOWN_SENDER_ID, Untold,
 };
-use glb_store::{BackupStore, ChatMatch, KeepsakeFile, LeftFile, MediaUpload};
+use glb_store::{AlbumRead, BackupStore, ChatMatch, KeepsakeFile, LeftFile, MediaUpload, NoteRead};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -927,6 +927,139 @@ pub(super) async fn take_thumbnails(
         list.flush().await?;
     }
     Ok(new)
+}
+
+/// An album, or notes, of a chat that was handed over before.
+#[derive(Deserialize)]
+struct Keepsaken {
+    #[serde(default)]
+    album: Option<AlbumTold>,
+    #[serde(default)]
+    notes: Vec<NoteTold>,
+    /// That the albums and notes of the chat were all gone through.
+    #[serde(default)]
+    mark: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AlbumTold {
+    name: String,
+    #[serde(default)]
+    told: Option<usize>,
+    #[serde(default)]
+    all: bool,
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    mark: String,
+}
+
+#[derive(Deserialize)]
+struct NoteTold {
+    author: String,
+    at: DateTime<FixedOffset>,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    comments: Vec<NoteComment>,
+    #[serde(default)]
+    mark: String,
+}
+
+/// Returns how many photos and videos came with them. Once they are in the backup, `taken` says
+/// so, by which the reader passes over them from then on.
+pub(super) async fn take_keepsakes(
+    state: &AppState,
+    out: &Path,
+    event: &Event,
+    chat_id: &str,
+    taken: &Path,
+) -> Result<usize> {
+    let name = plain_name(event.file.as_deref().context("the reader named no file")?)?;
+    let told: Keepsaken = serde_json::from_slice(&tokio::fs::read(out.join(name)).await?)?;
+    let mut marks: Vec<String> = Vec::new();
+    let mut came = 0;
+    if let Some(album) = told.album {
+        // A file that is not there makes the album one of which not all is known.
+        let mut all = album.all;
+        let mut lost = false;
+        let mut before: Vec<String> = Vec::new();
+        let mut rest = album.files.into_iter().peekable();
+        loop {
+            let (mut files, mut held) = (Vec::new(), 0);
+            while held < AT_ONCE {
+                let Some(filename) = rest.next() else { break };
+                match read_and_remove(&out.join(plain_name(&filename)?)).await {
+                    Some(bytes) if !bytes.is_empty() => {
+                        held += bytes.len();
+                        files.push(KeepsakeFile { filename, bytes });
+                    }
+                    _ => (all, lost) = (false, true),
+                }
+            }
+            let last = rest.peek().is_none();
+            came += files.len();
+            let sums: Vec<String> = (files.iter())
+                .map(|file| format!("{:x}", Sha256::digest(&file.bytes)))
+                .collect();
+            let read = AlbumRead {
+                name: album.name.clone(),
+                files,
+                told: album.told,
+                all: all && last,
+                before: before.clone(),
+            };
+            before.extend(sums);
+            let (id, now) = (chat_id.to_string(), Local::now().fixed_offset());
+            state
+                .with_store(move |store| store.keep_album(&id, read, now).map(|_| ()))
+                .await
+                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            if last {
+                break;
+            }
+        }
+        if !lost {
+            marks.push(album.mark);
+        }
+    }
+    for note in told.notes {
+        let (mut files, mut lost) = (Vec::new(), false);
+        for filename in note.files {
+            match read_and_remove(&out.join(plain_name(&filename)?)).await {
+                Some(bytes) if !bytes.is_empty() => files.push(KeepsakeFile { filename, bytes }),
+                _ => lost = true,
+            }
+        }
+        came += files.len();
+        let read = NoteRead {
+            author: note.author,
+            at: note.at,
+            text: note.text,
+            files,
+            comments: note.comments,
+        };
+        let (id, now) = (chat_id.to_string(), Local::now().fixed_offset());
+        state
+            .with_store(move |store| store.keep_notes(&id, vec![read], now).map(|_| ()))
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        if !lost {
+            marks.push(note.mark);
+        }
+    }
+    marks.extend(told.mark);
+    let marks: String = (marks.iter().filter(|mark| !mark.is_empty()))
+        .map(|mark| format!("{mark}\n"))
+        .collect();
+    let mut list = (tokio::fs::OpenOptions::new().create(true).append(true))
+        .open(taken)
+        .await?;
+    list.write_all(marks.as_bytes()).await?;
+    list.flush().await?;
+    Ok(came)
 }
 
 async fn read_and_remove(path: &Path) -> Option<Vec<u8>> {

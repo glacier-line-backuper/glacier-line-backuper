@@ -474,7 +474,7 @@ impl MacLine {
     }
 
     /// Which of LINE's windows on the screen lies over the others at a place.
-    fn uppermost(&self, at: Pair) -> Option<OnScreen> {
+    pub(super) fn uppermost(&self, at: Pair) -> Option<OnScreen> {
         let spot = Frame {
             x: at.a,
             y: at.b,
@@ -486,7 +486,13 @@ impl MacLine {
             .find(|window| window.process == self.pid && window.holds(spot))
     }
 
-    fn post_click(&self, window: &OnScreen, at: Pair, times: i64, right: bool) -> Result<()> {
+    pub(super) fn post_click(
+        &self,
+        window: &OnScreen,
+        at: Pair,
+        times: i64,
+        right: bool,
+    ) -> Result<()> {
         let set_window_location = set_window_location().context("the system lost a function")?;
         let (down, up) = if right {
             (RIGHT_DOWN, RIGHT_UP)
@@ -754,6 +760,16 @@ impl MacLine {
         Ok(Some(KeptFront::of_others(self.pid, aside)))
     }
 
+    /// Where windows LINE opens go while its own lies on a display nobody sees.
+    pub(super) fn place_aside(&self) -> Option<Pair> {
+        let behind = self.behind.as_ref().filter(|behind| behind.is_aside)?;
+        let place = behind.aside.as_ref()?.place();
+        Some(Pair {
+            a: place.x + MARGIN,
+            b: place.y + MARGIN,
+        })
+    }
+
     /// Press a key in LINE, or in the panel it has up, and nowhere else.
     pub(super) fn key_behind(&self, code: u16, flags: u64) -> Result<()> {
         let mut to = self.pid;
@@ -922,11 +938,17 @@ impl MacLine {
         let Some(window) = self.window_around(list) else {
             return Ok(false);
         };
-        let set_window_location = set_window_location().context("the system lost a function")?;
         let middle = Pair {
             a: list.x + list.width / 2.0,
             b: list.y + list.height / 2.0,
         };
+        self.turn_in(&window, middle, pixels)?;
+        Ok(true)
+    }
+
+    /// The same over a place of one of LINE's windows.
+    pub(super) fn turn_in(&self, window: &OnScreen, middle: Pair, pixels: i32) -> Result<()> {
+        let set_window_location = set_window_location().context("the system lost a function")?;
         for event in strokes(pixels, self.rouse || pixels < 0)? {
             // SAFETY: `event` is live; posting copies it.
             unsafe {
@@ -942,7 +964,7 @@ impl MacLine {
                 CGEventPostToPid(self.pid, event.0);
             }
         }
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -1400,7 +1422,7 @@ fn files_in(folder: &Path) -> Vec<(Vec<u64>, PathBuf, u64)> {
 }
 
 /// Move a window.
-fn put_at(window: CfRef, to: Pair) -> bool {
+pub(super) fn put_at(window: CfRef, to: Pair) -> bool {
     let name = Cf::string("AXPosition");
     // SAFETY: the point is read while the value is made; all objects are live.
     unsafe {
