@@ -291,13 +291,22 @@ impl Pictures {
             if std::mem::replace(&mut self.opened, true)
                 && let Some((looks, ratio)) = self.had[at].looks.clone()
             {
-                let video = false;
-                let wanted = Wanted {
+                let wanted = |(looks, ratio)| Wanted {
                     looks,
                     ratio,
-                    video,
+                    video: false,
                 };
-                if let Some(itself) = self.shelf.itself(screen, &wanted) {
+                let seen = self.had.iter().filter_map(|had| had.looks.clone());
+                let seen: Vec<Wanted> = seen.map(wanted).collect();
+                let itself = self.shelf.itself(screen, &wanted((looks, ratio)), &seen);
+                if trace {
+                    let found = itself.is_some();
+                    eprintln!(
+                        "pictures: of {} seen, a file for this one: {found}",
+                        seen.len()
+                    );
+                }
+                if let Some(itself) = itself {
                     self.take_itself(at, itself);
                     continue;
                 }
