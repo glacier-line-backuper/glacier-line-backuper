@@ -36,7 +36,7 @@ sha2 = "0.10"
 tokio = { version = "1.43", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
 
 glb-model = { path = "crates/glb-model" }
 glb-dedup = { path = "crates/glb-dedup" }
