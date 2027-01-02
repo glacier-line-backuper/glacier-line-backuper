@@ -13,7 +13,7 @@
 ## What it does
 
 - **Automatic backup from LINE for Chrome** (until 26 January 2027): sign in once; new messages and the original photos, videos and files are backed up in the background. Pictures of stickers can be turned on as well.
-- **Automatic backup from the LINE app** (versions after 0.2.0): reads LINE for Windows, macOS or Android where you are signed in. How many photos and files can be saved depends on the platform; see [the table](docs/line-app.md#照片影片檔案貼圖會存下什麼) (Chinese).
+- **Automatic backup from the LINE app** (from 0.3.0): reads LINE for Windows, macOS or Android where you are signed in. How many photos and files can be saved depends on the platform; see [the table](docs/line-app.md#照片影片檔案貼圖會存下什麼) (Chinese).
 - **Backup on an Android phone, without a computer** (being tried out, no download yet): an app that reads LINE on the same phone. See [the page](docs/phone-app.md) (Chinese).
 - **Import old history**: `.txt` chat exports from the LINE phone app can be imported; messages that are already there are skipped.
 - **Browse and search**: read chats the way a chat app shows them, full-text search in Chinese, English, Japanese and Thai, jump to a date, see all media and links of a chat.
@@ -47,7 +47,7 @@ Later updates are installed from inside the app (Settings → Version and update
 ## Getting started
 
 1. Open the app and pick a backup folder in the setup wizard.
-2. Choose what to back up from: the LINE app you are signed in to (Windows, macOS or Android; versions after 0.2.0), or LINE for Chrome, by scanning a QR code with LINE on your phone.
+2. Choose what to back up from: the LINE app you are signed in to (Windows, macOS or Android), or LINE for Chrome, by scanning a QR code with LINE on your phone.
 3. Tick the chats to back up on the "Auto Backup" page. From then on backups run whenever the computer is on.
 
 LINE for Chrome ends on 26 January 2027. After that, use [the LINE app](docs/line-app.md#開始使用) (Chinese).
