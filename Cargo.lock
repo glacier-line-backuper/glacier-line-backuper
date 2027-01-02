@@ -1666,7 +1666,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "glb-collector-bot",
  "glb-collector-chrome",
@@ -1694,7 +1694,7 @@ name = "glb-collector-bot"
 version = "0.3.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "glb-model",
  "glb-store",
@@ -1713,7 +1713,7 @@ name = "glb-collector-chrome"
 version = "0.3.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chromiumoxide",
  "chrono",
  "futures",
@@ -1856,7 +1856,7 @@ name = "glb-store"
 version = "0.3.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "fs2",
  "glb-dedup",
