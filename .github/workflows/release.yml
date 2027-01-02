@@ -127,7 +127,7 @@ jobs:
           done
 
       - name: Build and bundle Glacier Line Backuper (Tauri v2 + latest.json)
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Tauri v2 Ed25519 in-app updater signing key
