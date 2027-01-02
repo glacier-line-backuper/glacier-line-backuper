@@ -96,6 +96,7 @@ fn record(truth: &True, index: usize) -> MessageRecord {
     let system = truth.kind == MessageType::System;
     let name = if system { "System" } else { PEOPLE[truth.who] };
     MessageRecord {
+        more: Default::default(),
         format_version: FORMAT_VERSION,
         id: format!("msg_{index}"),
         chat_id: "chat".into(),

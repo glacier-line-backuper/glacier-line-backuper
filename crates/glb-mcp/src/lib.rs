@@ -884,6 +884,7 @@ mod tests {
         store
             .ingest_chat_messages(
                 ChatInfo {
+                    more: Default::default(),
                     chat_id: "chat_1".into(),
                     title: "產品開發群".into(),
                     is_group: true,
@@ -895,6 +896,7 @@ mod tests {
                     previous_titles: Vec::new(),
                 },
                 vec![MessageRecord {
+                    more: Default::default(),
                     format_version: FORMAT_VERSION,
                     id: "line_1001".into(),
                     chat_id: "chat_1".into(),

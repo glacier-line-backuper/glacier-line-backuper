@@ -271,6 +271,7 @@ fn convert_event(event: WebhookEvent) -> Option<(ChatInfo, IncomingMessage)> {
         display_name: format!("User {}", short_id(sender_uid)),
     };
     let chat = ChatInfo {
+        more: Default::default(),
         chat_id,
         title,
         is_group,
@@ -289,6 +290,7 @@ fn convert_event(event: WebhookEvent) -> Option<(ChatInfo, IncomingMessage)> {
         .as_ref()
         .is_none_or(|p| p.provider_type == "line");
     let record = MessageRecord {
+        more: Default::default(),
         format_version: FORMAT_VERSION,
         id: format!("line_{}", msg.id),
         chat_id: chat.chat_id.clone(),

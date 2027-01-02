@@ -4,6 +4,7 @@ use glb_model::{FORMAT_VERSION, MessageType, Sender, TimestampPrecision};
 
 fn mk_txt_msg(seq: u64, time: &str, sender: &str, text: &str) -> MessageRecord {
     MessageRecord {
+        more: Default::default(),
         format_version: FORMAT_VERSION,
         id: format!("msg_{seq}"),
         chat_id: "chat_1".into(),

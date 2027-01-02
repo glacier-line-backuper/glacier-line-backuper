@@ -23,6 +23,7 @@ fn stores_dedups_searches_cjk_and_rebuilds_index() {
         BackupStore::open(backup_dir.clone(), index_path.clone(), Edition::Desktop).unwrap();
 
     let chat = ChatInfo {
+        more: Default::default(),
         chat_id: "chat_id_docs".into(),
         title: "身分證 學生證".into(),
         is_group: true,
@@ -35,6 +36,7 @@ fn stores_dedups_searches_cjk_and_rebuilds_index() {
     };
 
     let mk = |seq: u64, ts: &str, text: &str| MessageRecord {
+        more: Default::default(),
         format_version: FORMAT_VERSION,
         id: format!("m_{seq}"),
         chat_id: "chat_id_docs".into(),
@@ -238,6 +240,7 @@ fn open_temp(dir: &Path) -> BackupStore {
 
 fn chat(id: &str) -> ChatInfo {
     ChatInfo {
+        more: Default::default(),
         chat_id: id.into(),
         title: id.into(),
         is_group: false,
@@ -249,6 +252,7 @@ fn chat(id: &str) -> ChatInfo {
 
 fn msg(chat_id: &str, minute: u32, text: &str) -> MessageRecord {
     MessageRecord {
+        more: Default::default(),
         format_version: FORMAT_VERSION,
         id: format!("msg_{minute}"),
         chat_id: chat_id.into(),
@@ -546,6 +550,7 @@ fn edge_cases_unique_synthetic_ids_inverted_dates_reply_html_and_integrity_trave
     // Integrity check rejects path-traversal media paths without reading outside chat_dir:
     let mut tampered = all;
     tampered[0].media = Some(glb_model::MediaAttachment {
+        more: Default::default(),
         path: "../../Cargo.toml".into(),
         mime: Some("text/plain".into()),
         size: Some(10),
@@ -1077,6 +1082,7 @@ fn rooms_with_the_same_title_are_never_taken_for_one_another() {
     let dir = tempdir().unwrap();
     let store = open_temp(dir.path());
     let titled = |id: &str, title: &str, mid: Option<&str>| ChatInfo {
+        more: Default::default(),
         title: title.into(),
         line_room_mid: mid.map(str::to_string),
         ..chat(id)
