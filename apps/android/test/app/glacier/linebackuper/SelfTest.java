@@ -1206,6 +1206,19 @@ public final class SelfTest {
         Done both = new Done();
         list.rows.set(0, club);
         list.rows.add(row("Book club", "d", 20));
+        ChatList end = new ChatList();
+        end.rows.add(row("Book club", "e", 21));
+        end.rows.add(row("Book club", "d", 20));
+        for (ChatList.Row one : end.rows) {
+            one.y = 18;
+            one.height = 150;
+        }
+        check("the end of the list gives way a little", end.standsAs(list), true);
+        end.rows.get(0).y = 90;
+        check("a list that moved", end.standsAs(list), false);
+        end.rows.set(1, row("Book club", "f", 19));
+        end.rows.get(0).y = 0;
+        check("other chats of one title", end.standsAs(list), false);
         check("two at a time", both.isNew(list, club) + " " + both.isNew(list, list.rows.get(1)) + " " + both.count(), "true true 2");
     }
 
