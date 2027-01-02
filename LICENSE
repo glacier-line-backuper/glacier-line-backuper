@@ -10,6 +10,9 @@ Unless you state otherwise, any contribution you intentionally submit for
 inclusion in this project is licensed under the same two licences, without any
 additional terms or conditions.
 
+Parts of crates/glb-line-reader come from aletsch, Copyright (c) 2026 the
+aletsch authors, used under the MIT License (the text is in LICENSE-MIT).
+
 Third-party components keep their own licences. Glacier Line Backuper is an
 independent project and is not affiliated with, endorsed by or sponsored by
 LY Corporation. "LINE" is a trademark of its owner.
