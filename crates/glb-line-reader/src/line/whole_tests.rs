@@ -75,8 +75,8 @@ struct App {
     fetched_at_first: usize,
     /// How often an open chat was looked at.
     looks: usize,
-    /// It saves chats as text, and the open one is closed by that.
-    saves: bool,
+    /// It saves the first so many chats as text, and the open one is closed by that.
+    saves: usize,
     /// This one does not open again after it was saved.
     lost: Option<usize>,
 }
@@ -178,7 +178,7 @@ impl App {
             has_calendar: false,
             fetched_at_first: 40,
             looks: 0,
-            saves: false,
+            saves: 0,
             lost: None,
         }
     }
@@ -293,7 +293,7 @@ impl Screen for App {
         folder: &std::path::Path,
         name: &str,
     ) -> Result<Option<std::path::PathBuf>> {
-        if !self.saves {
+        if self.open.is_none_or(|open| open >= self.saves) {
             return Ok(None);
         }
         let file = folder.join(format!("{name}.txt"));
@@ -301,6 +301,9 @@ impl Screen for App {
         if self.open.is_some() && self.open == self.lost {
             self.broken = self.lost;
         }
+        // The list of chats goes on a little by itself, past the one that is open.
+        let last = self.chats.len().saturating_sub(self.shows);
+        self.first = self.open.map_or(self.first, |open| open + 1).min(last);
         self.open = None;
         Ok(Some(file))
     }
@@ -851,20 +854,40 @@ fn a_chat_closed_by_saving_it_is_opened_again_and_what_was_saved_is_kept() {
         ..by_the_tree()
     };
     let mut app = App::new(three_chats(), Manners::default(), 9);
-    app.saves = true;
-    app.lost = Some(1);
+    app.saves = 3;
+    app.lost = Some(0);
     let (chats, outcome) = run(&mut app, options());
     assert_eq!(outcome.unwrap(), 3);
     assert_eq!(chats.len(), 6);
-    assert!(matches!(&chats[1], Chat::Read(t) if t.title == "一" && !t.lines.is_empty()));
-    assert!(matches!(&chats[2], Chat::Saved { title, .. } if title == "二"));
-    assert!(matches!(&chats[3], Chat::Failed { title, method: Some("tree"), .. } if title == "二"));
+    assert!(matches!(&chats[0], Chat::Saved { title, .. } if title == "一"));
+    assert!(matches!(&chats[1], Chat::Failed { title, method: Some("tree"), .. } if title == "一"));
+    assert!(matches!(&chats[3], Chat::Read(t) if t.title == "二" && !t.lines.is_empty()));
     assert!(matches!(&chats[5], Chat::Read(t) if t.title == "三" && !t.lines.is_empty()));
     // Its window was not read, so the next run does that.
     (app.lost, app.broken) = (None, None);
     let (chats, outcome) = run(&mut app, options());
     assert_eq!(outcome.unwrap(), 1);
-    assert!(matches!(&chats[1], Chat::Read(t) if t.title == "二" && !t.lines.is_empty()));
+    assert!(matches!(&chats[1], Chat::Read(t) if t.title == "一" && !t.lines.is_empty()));
+}
+
+#[test]
+fn a_chat_closed_by_saving_it_is_found_again_above_where_the_list_stands() {
+    let folder = tempfile::tempdir().unwrap();
+    let options = ChatsOptions {
+        saving: Saving::Beside,
+        folder: folder.path().to_path_buf(),
+        ..by_the_tree()
+    };
+    let mut dice = Dice(5);
+    let chats = (0..18).map(|n| made_up_chat(&format!("第{n}個"), 4, &mut dice));
+    let mut app = App::new(chats.collect(), Manners::default(), 9);
+    app.saves = 2;
+    // (As many as the list has room for.)
+    app.shows = 15;
+    let (chats, outcome) = run(&mut app, options);
+    assert_eq!(outcome.unwrap(), 18);
+    let read = |chat: &&Chat| matches!(chat, Chat::Read(t) if !t.lines.is_empty());
+    assert_eq!(chats.iter().filter(read).count(), 18);
 }
 
 #[test]

@@ -2082,6 +2082,7 @@ impl<'a> Chats<'a> {
 
     fn open_again(&mut self, row: &ChatRow) -> Result<()> {
         let mut before: Vec<String> = Vec::new();
+        let mut all_seen = false;
         loop {
             let list = self.show_chat_list()?;
             let rows = self.chat_rows(list)?;
@@ -2105,7 +2106,14 @@ impl<'a> Chats<'a> {
             }
             let labels: Vec<String> = rows.into_iter().map(|row| row.label).collect();
             if labels == before || !self.move_chats(list, -(list.height * 0.7))? {
-                anyhow::bail!("a chat was not found again in the list of chats");
+                if all_seen {
+                    anyhow::bail!("a chat was not found again in the list of chats");
+                }
+                // It may stand above where the search began.
+                all_seen = true;
+                before.clear();
+                self.begin_at_first_chat()?;
+                continue;
             }
             before = labels;
         }
