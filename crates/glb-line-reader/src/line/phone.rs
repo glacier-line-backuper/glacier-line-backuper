@@ -31,7 +31,8 @@ pub fn name_new_chat_list(root: &mut Node) {
     let wide = root.frame.width;
     let rows_of = |node: &Node| {
         (node.children.iter())
-            .filter(|row| parts_of_row(row, wide).is_some())
+            .filter_map(|row| parts_of_row(row, wide))
+            .filter(|parts| parts.iter().any(|(_, name)| *name == "date"))
             .count()
     };
     let most = root.walk().into_iter().map(rows_of).max().unwrap_or(0);
@@ -49,7 +50,9 @@ pub fn name_new_chat_list(root: &mut Node) {
         for row in &mut node.children {
             for (at, name) in parts_of_row(row, wide).unwrap_or_default() {
                 let part = &mut row.children[at];
-                part.native_role = format!("{}#{name}", part.native_role);
+                // (In the place of a name of its own: one element has one name.)
+                let role = part.native_role.split('#').next().unwrap_or_default();
+                part.native_role = format!("{role}#{name}");
             }
         }
         return;
@@ -59,8 +62,11 @@ pub fn name_new_chat_list(root: &mut Node) {
 /// The parts of a row of the newer list of chats, each by its place among the children of the
 /// row and with its name in the older one: on the left the title, with the number of members
 /// after it, over the latest message; on the right when that came, over the number of the unread
-/// ones. `None` for what is no such row.
+/// ones. A chat without a latest message has neither that nor a time. `None` for what is no
+/// such row.
 fn parts_of_row(row: &Node, wide: f64) -> Option<Vec<(usize, &'static str)>> {
+    /// The one part that some versions name.
+    const UNREAD_MARK: &str = "unread_count";
     static MEMBERS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\([\d,.]+\)$").unwrap());
     if wide <= 0.0 || row.frame.width < wide * 0.9 || !row.id().is_empty() {
         return None;
@@ -73,22 +79,24 @@ fn parts_of_row(row: &Node, wide: f64) -> Option<Vec<(usize, &'static str)>> {
     let at_right = |n: &Node| n.frame.x + n.frame.width > right - wide * 0.06;
     let when = (texts.iter().copied())
         .filter(|(_, n)| at_right(n))
-        .min_by(|a, b| a.1.frame.y.total_cmp(&b.1.frame.y))?;
+        .min_by(|a, b| a.1.frame.y.total_cmp(&b.1.frame.y));
     let title = (texts.iter().copied())
         .filter(|(_, n)| !at_right(n) && n.frame.x > row.frame.x + wide * 0.1)
         .min_by(|a, b| {
             let place = |n: &Node| (n.frame.x / 8.0).round();
             (place(a.1).total_cmp(&place(b.1))).then(a.1.frame.y.total_cmp(&b.1.frame.y))
         })?;
-    let mut parts = vec![(title.0, "name"), (when.0, "date")];
+    let mut parts = vec![(title.0, "name")];
+    parts.extend(when.map(|(at, _)| (at, "date")));
+    let under = when.map_or(row.frame.y, |(_, n)| n.frame.y);
     for (at, n) in row.children.iter().enumerate() {
-        if at == title.0 || at == when.0 {
+        if parts.iter().any(|(had, _)| *had == at) {
             continue;
         }
         let is_text = n.role == Role::Text && !n.value.is_empty();
         // Whatever stands under the time is taken for the sign of something unread: a chat that
         // is left alone without need is read another time, one that is opened is marked as read.
-        if at_right(n) && n.frame.y >= when.1.frame.y {
+        if n.id().ends_with(UNREAD_MARK) || at_right(n) && n.frame.y >= under {
             parts.push((at, "unread_message_count"));
         } else if is_text
             && n.frame.y < title.1.frame.bottom() - 4.0
@@ -760,9 +768,9 @@ mod tests {
                 row(
                     "Choir",
                     772,
-                    // (The number lies in the green dot, as LINE has it.)
+                    // (The number lies in the green dot, and that has a name, as LINE has it.)
                     &node(
-                        "",
+                        "square_unread_count",
                         "View",
                         "",
                         "[928,844][972,888]",
@@ -789,6 +797,24 @@ mod tests {
         assert_eq!(chats[0].fields[1], "see you (5)");
         assert_eq!(chats[0].last_date(), NaiveDate::from_ymd_opt(2026, 12, 20));
         assert!(!chats[0].may_have_unread() && chats[1].may_have_unread());
+        // The same dot without a name, and a chat that shows neither a message nor a time.
+        let bare = list.replace("square_unread_count", "");
+        let silent = [
+            node("", "View", "", "[37,949][145,1057]", ""),
+            node("", "TextView", "Quiet", "[176,974][480,1029]", ""),
+        ];
+        let silent = node("", "View", "", "[0,925][1008,1078]", &silent.concat());
+        let end = bare.rfind("</node>").unwrap();
+        let bare = format!("{}{silent}{}", &bare[..end], &bare[end..]);
+        let root = parse_dump(&xml(&[bare, tab.clone()].concat()), &mut Vec::new());
+        let list_found = window(&root).expect("LINE").chat_list.expect("the chats");
+        let chats: Vec<ChatRow> = (list_found.children.iter())
+            .filter_map(|row| chat_row(row, today))
+            .collect();
+        assert_eq!(chats.len(), 3);
+        assert!(chats[1].may_have_unread());
+        assert!(chats[2].is_titled("Quiet") && chats[2].tells_nothing());
+        assert!(!chats[0].tells_nothing() && !chats[1].tells_nothing());
         // Without the tab of the chats it is some other app or screen.
         let root = parse_dump(&xml(&list), &mut Vec::new());
         assert!(window(&root).is_none());
