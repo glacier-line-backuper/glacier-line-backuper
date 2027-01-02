@@ -14,6 +14,7 @@
 
 - **從 Chrome 版 LINE 自動備份**（到 2027 年 1 月 26 日）：登入一次，之後在背景定期備份新訊息與原始的照片、影片、檔案，貼圖圖片可另外勾選。
 - **從 LINE 應用程式自動備份**（0.2.0 之後的版本）：讀取已登入的 Windows、macOS 或 Android 版 LINE。能存下多少照片與檔案依平台而不同，見[對照表](docs/line-app.md#照片影片檔案貼圖會存下什麼)。
+- **在 Android 手機上備份，不需要電腦**（試用中，還沒有提供下載）：讀取同一支手機裡的 LINE，見[說明](docs/phone-app.md)。
 - **匯入舊記錄**：手機 LINE 匯出的 `.txt` 聊天記錄可直接匯入，重複的訊息會自動略過。
 - **瀏覽與搜尋**：像聊天軟體一樣翻看，全文搜尋中、英、日、泰文，依日期跳轉，集中檢視媒體與連結。
 - **收回的訊息也留著**：對方收回前已備份的訊息會保留並標示。
@@ -71,6 +72,7 @@ Chrome 版 LINE 到 2027 年 1 月 26 日為止。之後請用 LINE 應用程式
 |---|---|
 | [使用手冊](docs/user-guide.md) | 各項功能的操作方式 |
 | [從 LINE 應用程式備份](docs/line-app.md) | 直接讀取 Windows、macOS、Android 版 LINE：怎麼開始、能存下什麼、有哪些限制 |
+| [在 Android 手機上備份](docs/phone-app.md) | 不需要電腦的 App（試用中，還沒有提供下載） |
 | [常見問題](docs/faq.md) | 安裝、登入、備份、資料安全的常見疑問 |
 | [伺服器版（Docker）](apps/server/README.md)、[NAS 部署範本](docs/nas.md) | 在 Linux、Synology、QNAP 上 24 小時運行 |
 | [技術架構](docs/architecture.md) | 資料格式、採集方式、安全設計 |

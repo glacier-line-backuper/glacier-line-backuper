@@ -235,7 +235,7 @@ fn reader_path() -> Option<PathBuf> {
 }
 
 /// One line of what the reader reports while it runs.
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub(super) struct Event {
     pub(super) event: String,
     #[serde(default)]
@@ -288,6 +288,19 @@ pub(super) struct Event {
     /// With `finished`: what ended the run (`done`, `enough`, `stopped`, `full`).
     #[serde(default)]
     ended: Option<String>,
+}
+
+impl Event {
+    /// A chat that was read, left as `file`.
+    pub(super) fn transcript(file: String, utc_offset: Option<i32>) -> Self {
+        Self {
+            event: "chat".to_string(),
+            kind: "transcript".to_string(),
+            file: Some(file),
+            utc_offset,
+            ..Self::default()
+        }
+    }
 }
 
 /// How much one run is to read.

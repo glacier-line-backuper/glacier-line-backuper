@@ -14,6 +14,7 @@
 
 - **Automatic backup from LINE for Chrome** (until 26 January 2027): sign in once; new messages and the original photos, videos and files are backed up in the background. Pictures of stickers can be turned on as well.
 - **Automatic backup from the LINE app** (versions after 0.2.0): reads LINE for Windows, macOS or Android where you are signed in. How many photos and files can be saved depends on the platform; see [the table](docs/line-app.md#照片影片檔案貼圖會存下什麼) (Chinese).
+- **Backup on an Android phone, without a computer** (being tried out, no download yet): an app that reads LINE on the same phone. See [the page](docs/phone-app.md) (Chinese).
 - **Import old history**: `.txt` chat exports from the LINE phone app can be imported; messages that are already there are skipped.
 - **Browse and search**: read chats the way a chat app shows them, full-text search in Chinese, English, Japanese and Thai, jump to a date, see all media and links of a chat.
 - **Unsent messages stay**: a message that was backed up before it was unsent is kept and marked.

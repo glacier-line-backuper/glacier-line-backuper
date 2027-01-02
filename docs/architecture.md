@@ -78,6 +78,7 @@ LINE 擴充功能的畫面結構可能隨版本改變。讀取畫面用的選擇
 介面是一個 React 單頁應用，透過 HTTP API（axum）存取核心。
 
 - 桌面版：API 只綁定 `127.0.0.1` 的隨機連接埠，每次啟動產生新的權杖，並檢查 `Host` 與來源以防 DNS rebinding 與跨站請求。
+- Android App：介面與桌面版相同，由 App 從自己的檔案提供，來源固定為 `http://phone.localhost`；核心是 App 啟動的 `glb-server`，只綁定 `127.0.0.1` 的隨機連接埠。權杖每次啟動重新產生並以環境變數交給它，所有資料路徑（包含媒體）都需要。見[在 Android 手機上備份](phone-app.md)。
 - 伺服器版：以 `GLB_AUTH_PASSWORD` 登入；綁定非本機位址時強制要求高強度密碼。不內建 TLS，對外開放需放在 HTTPS 反向代理之後。
 - 媒體以 Range 串流提供；伺服器版另有 Prometheus `/metrics`。
 

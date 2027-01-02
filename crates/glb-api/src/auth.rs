@@ -72,12 +72,15 @@ fn is_same_secret(a: &str, b: &str) -> bool {
         == 0
 }
 
-/// Origins of the desktop webview and of a local development server.
+/// Origins of the desktop webview, of the app for phones, and of a local development server.
 pub(crate) fn is_trusted_origin(origin: &HeaderValue) -> bool {
     origin.to_str().is_ok_and(|origin| {
         matches!(
             origin,
-            "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
+            "tauri://localhost"
+                | "http://tauri.localhost"
+                | "https://tauri.localhost"
+                | "http://phone.localhost"
         ) || origin.starts_with("http://127.0.0.1:")
             || origin.starts_with("http://localhost:")
     })

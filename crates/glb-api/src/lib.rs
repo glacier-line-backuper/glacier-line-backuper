@@ -122,6 +122,8 @@ pub struct ApiConfig {
     pub static_web_dir: Option<PathBuf>,
     /// Extra token accepted only by `/metrics`, for a Prometheus scraper (`GLB_METRICS_TOKEN`).
     pub metrics_token: Option<String>,
+    /// In the app for phones: where its own reader leaves the chats it read.
+    pub phone_inbox: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -135,6 +137,7 @@ struct AppState {
     vault_throttle: Arc<std::sync::Mutex<auth::LoginThrottle>>,
     loopback_host_guard: bool,
     line_app: Arc<handlers::line_app::LineApp>,
+    phone_inbox: Option<Arc<PathBuf>>,
 }
 
 impl AppState {
@@ -222,6 +225,7 @@ pub fn build_router(cfg: ApiConfig) -> Router {
         vault_throttle: Arc::default(),
         loopback_host_guard: cfg.loopback_host_guard,
         line_app: Arc::default(),
+        phone_inbox: cfg.phone_inbox.map(Arc::new),
     };
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
         runtime.spawn(housekeeping(state.clone()));
@@ -359,6 +363,7 @@ fn protected_routes(state: &AppState) -> Router<AppState> {
         .route("/line-app/resume", post(handlers::line_app::resume))
         .route("/line-app/stop", post(handlers::line_app::stop))
         .route("/line-app/restart", post(handlers::line_app::restart))
+        .route("/phone/take", post(handlers::phone::take))
         .route("/notify/test", post(handlers::notify::test))
         .route("/collector/status", get(collector::status))
         .route("/collector/login", post(collector::login))
@@ -407,9 +412,22 @@ pub async fn run_server(
     cfg: ApiConfig,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    let listener = TcpListener::bind(bind_addr)
+    let listener = listen(bind_addr).await?;
+    run_server_on(listener, cfg, shutdown).await
+}
+
+pub async fn listen(bind_addr: SocketAddr) -> Result<TcpListener> {
+    TcpListener::bind(bind_addr)
         .await
-        .with_context(|| format!("Cannot listen on {bind_addr}"))?;
+        .with_context(|| format!("Cannot listen on {bind_addr}"))
+}
+
+/// The same on a port that is taken already, for whoever has to tell of it first.
+pub async fn run_server_on(
+    listener: TcpListener,
+    cfg: ApiConfig,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
     let local_addr = listener.local_addr()?;
     let router = build_router(cfg);
     info!("glb-api serving on http://{local_addr}");

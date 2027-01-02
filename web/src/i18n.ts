@@ -1993,3 +1993,74 @@ export const messages: Record<Locale, MessageDict> = {
 export function accountLabel(label: string, t: MessageDict): string {
   return label === zhTW.accountDefaultLabel ? t.accountDefaultLabel : label;
 }
+
+/** What is said otherwise where the app on a phone shows these pages: no computer, no Chrome. */
+const onPhone: Record<keyof typeof messages, Partial<MessageDict>> = {
+  'zh-TW': {
+    wizardStep1Desc:
+      '100% 本機優先的 LINE 對話備份工具。所有對話文字、圖片與搜尋索引都只儲存在這支手機，絕不經過任何第三方雲端或 AI 伺服器。',
+    termsRisk:
+      '自動備份以自動化方式操作 LINE，並未取得 LINE 授權，可能違反 LINE 服務條款；LINE 得不經通知限制或刪除帳號，風險由我自行承擔。',
+    termsLogin: '備份用的是 LINE 原本的登入，不會另外登入。備份期間程式會操作 LINE 的畫面，手機要留著給它用。',
+    autoDescLineApp: '從這支手機上的 LINE 備份訊息。',
+    privacyDesc: 'Glacier 預設零遙測、零分析、零當機自動回傳，也不會自己連線到網路。只有你開啟以下功能時才會：',
+    privacyEndpoint1: '• 遠端空間（選用）：把封存檔上傳到你自己設定的位置',
+    privacyEndpoint2: '• GitHub Releases（選用）：檢查規則包更新',
+    privacyEndpoint3: '',
+  },
+  en: {
+    wizardStep1Desc:
+      '100% local-first LINE chat backup. Your messages, pictures, and search index stay strictly on this phone.',
+    termsRisk:
+      'Automatic backup operates LINE by automation without authorisation from LINE and may violate the LINE Terms of Service; LINE may restrict or delete my account without notice, at my own risk.',
+    termsLogin:
+      "The backup uses the login LINE already has and makes no other. The program operates LINE's screen meanwhile, and the phone has to be left to it.",
+    autoDescLineApp: 'Backs up messages from LINE on this phone.',
+    privacyDesc:
+      'Glacier has no telemetry, no analytics and no automatic crash reports, and does not go online by itself. It does so only where you switch one of these on:',
+    privacyEndpoint1: '• Remote space (optional): uploads your archives to the place you set',
+    privacyEndpoint2: '• GitHub Releases (optional): looks for updates of the rules',
+    privacyEndpoint3: '',
+  },
+  ja: {
+    wizardStep1Desc:
+      '100% ローカル優先の LINE トークバックアップツールです。トークの本文、画像、検索インデックスはすべてこのスマートフォンにのみ保存され、第三者のクラウドや AI サーバーを経由することはありません。',
+    termsRisk:
+      '自動バックアップは LINE を自動操作するもので、LINE の許可を得ておらず、LINE 利用規約に違反する可能性があります。LINE は予告なくアカウントを制限または削除でき、そのリスクは自分で負います。',
+    termsLogin:
+      'LINE の現在のログインをそのまま使い、別のログインは行いません。バックアップ中はプログラムが LINE の画面を操作するため、スマートフォンは使わずに置いておく必要があります。',
+    autoDescLineApp: 'このスマートフォンの LINE からメッセージをバックアップします。',
+    privacyDesc:
+      'Glacier は既定でテレメトリ・解析・クラッシュレポートの自動送信を一切行わず、自分からネットワークに接続することもありません。次の機能を有効にした場合にのみ接続します：',
+    privacyEndpoint1: '• リモート保存先（任意）：設定した場所へアーカイブをアップロード',
+    privacyEndpoint2: '• GitHub Releases（任意）：ルールパックの更新確認',
+    privacyEndpoint3: '',
+  },
+  th: {
+    wizardStep1Desc:
+      'เครื่องมือสำรองแชท LINE ที่ทำงานในเครื่อง 100% ข้อความแชท รูปภาพ และดัชนีค้นหาทั้งหมดจะเก็บไว้ในโทรศัพท์เครื่องนี้เท่านั้น และไม่ผ่านคลาวด์หรือเซิร์ฟเวอร์ AI ของบุคคลที่สามใด ๆ',
+    termsRisk:
+      'การสำรองข้อมูลอัตโนมัติเป็นการควบคุม LINE ด้วยระบบอัตโนมัติโดยไม่ได้รับอนุญาตจาก LINE และอาจขัดต่อข้อกำหนดการใช้บริการของ LINE โดย LINE อาจจำกัดหรือลบบัญชีโดยไม่แจ้งให้ทราบ ฉันยอมรับความเสี่ยงนี้เอง',
+    termsLogin:
+      'การสำรองใช้การเข้าสู่ระบบที่ LINE มีอยู่แล้ว และไม่เข้าสู่ระบบเพิ่ม โปรแกรมจะควบคุมหน้าจอ LINE ระหว่างสำรอง จึงต้องปล่อยโทรศัพท์ไว้ให้โปรแกรมใช้',
+    autoDescLineApp: 'สำรองข้อความจาก LINE ในโทรศัพท์เครื่องนี้',
+    privacyDesc:
+      'Glacier ไม่มีการเก็บข้อมูลการใช้งาน ไม่มีการวิเคราะห์ ไม่ส่งรายงานข้อขัดข้องอัตโนมัติ และไม่เชื่อมต่ออินเทอร์เน็ตเอง จะเชื่อมต่อเฉพาะเมื่อคุณเปิดใช้สิ่งต่อไปนี้:',
+    privacyEndpoint1: '• พื้นที่ระยะไกล (ไม่บังคับ): อัปโหลดไฟล์เก็บถาวรไปยังตำแหน่งที่คุณตั้งไว้',
+    privacyEndpoint2: '• GitHub Releases (ไม่บังคับ): ตรวจหาอัปเดตของชุดกฎ',
+    privacyEndpoint3: '',
+  },
+};
+
+const phoneMessages = Object.fromEntries(
+  Object.entries(messages).map(([locale, words]) => [
+    locale,
+    { ...words, ...onPhone[locale as keyof typeof messages] },
+  ]),
+) as typeof messages;
+
+/** The words of a language, as they fit the device these pages are shown on. */
+export function messagesFor(locale: string, phone: boolean): MessageDict {
+  const all: Record<string, MessageDict> = phone ? phoneMessages : messages;
+  return all[locale] ?? all['zh-TW'];
+}

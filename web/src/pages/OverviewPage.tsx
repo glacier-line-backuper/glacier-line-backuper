@@ -70,14 +70,17 @@ export function OverviewPage({
             {(status?.message_count ?? 0).toLocaleString()}
           </div>
         </div>
-        <div className="card">
-          <div className="stat-label">{t.statMemory}</div>
-          <div className="stat-value">
-            {status?.process_memory_bytes
-              ? formatBytes(status.process_memory_bytes)
-              : "—"}
+        {/* (A phone does not tell.) */}
+        {(!phone || status?.process_memory_bytes) && (
+          <div className="card">
+            <div className="stat-label">{t.statMemory}</div>
+            <div className="stat-value">
+              {status?.process_memory_bytes
+                ? formatBytes(status.process_memory_bytes)
+                : "—"}
+            </div>
           </div>
-        </div>
+        )}
       </div>
 
       <div

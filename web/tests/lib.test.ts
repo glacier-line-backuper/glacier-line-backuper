@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { CollectorConfig, CollectorStatus, Note } from '../src/api.ts';
 import { findNote, keptCard } from '../src/lib/keepsakes.ts';
+import { messagesFor } from '../src/i18n.ts';
 import { gapsToShow, sourcesOf, sourcesPatch } from '../src/lib/sources.ts';
 
 const said = (text: string | null) =>
@@ -56,4 +57,21 @@ test('without the Chrome extension no one is asked to sign in to it again', () =
   assert.equal(gapsToShow(collector('chrome_extension')).length, 2);
   assert.deepEqual(gapsToShow(collector('line_app')), [over]);
   assert.deepEqual(gapsToShow(null), []);
+});
+
+test('the app on a phone is not told of computers or Chrome', () => {
+  for (const locale of ['zh-TW', 'en', 'ja', 'th']) {
+    const words = messagesFor(locale, true);
+    for (const said of [
+      words.wizardStep1Desc,
+      words.termsRisk,
+      words.termsLogin,
+      words.privacyEndpoint1,
+      words.privacyEndpoint2,
+    ]) {
+      assert.doesNotMatch(said, /Chrome|電腦|computer|パソコン|คอมพิวเตอร์/);
+    }
+    assert.match(messagesFor(locale, false).termsLogin, /Chrome/);
+  }
+  assert.equal(messagesFor('xx', true).navOverview, messagesFor('zh-TW', false).navOverview);
 });
