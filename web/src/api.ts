@@ -423,6 +423,7 @@ export interface CollectorConfig {
   line_app_android_methods?: LineAppMethod[];
   line_app_recognizer?: string | null;
   line_app_keep_screens?: boolean;
+  line_app_keepsakes?: boolean;
   /** LINE for Mac stays behind the other windows while it is read. */
   line_app_background?: boolean;
   line_app_chat_minutes?: number | null;

@@ -518,6 +518,10 @@ pub trait Screen {
     fn today(&self) -> chrono::NaiveDate {
         chrono::Local::now().date_naive()
     }
+    /// The window with the albums and the notes of the open chat, where they can be read.
+    fn shelf(&mut self) -> Option<&mut dyn crate::line::shelf::Shelf> {
+        None
+    }
     fn describe(&self) -> String;
 
     /// Which version of the LINE app is read, where that can be told.

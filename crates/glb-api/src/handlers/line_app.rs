@@ -5,7 +5,7 @@
 //! the same messages are recognised whichever way they came.
 
 use super::line_version::{self, Outcome, VersionCheck};
-use super::transcripts::{Folders, take_in, take_thumbnails};
+use super::transcripts::{Folders, take_in, take_keepsakes, take_thumbnails};
 use crate::AppState;
 use crate::error::ApiError;
 use anyhow::{Context, Result, bail};
@@ -276,7 +276,7 @@ pub(super) struct Event {
     /// that was read already.
     #[serde(default)]
     not_told_apart: usize,
-    /// With `thumbnails`: the file name of the transcript of the chat they are of.
+    /// With `thumbnails`, `album` and `notes`: the file name of the transcript of the chat they are of.
     #[serde(default)]
     transcript: Option<String>,
     /// With `finished`: how many folders of thumbnails LINE has on the device, and how many of
@@ -329,6 +329,15 @@ fn ways_to_read(config: &CollectorConfig) -> Vec<LineAppMethod> {
 /// Whether LINE for Mac is to be read behind the other windows.
 fn goes_behind(config: &CollectorConfig) -> bool {
     config.line_app_background && config.line_app_device == LineAppDevice::Computer
+}
+
+/// So many photos and videos of albums and notes one run saves at most, each in some seconds.
+/// What is left comes with the next runs.
+const ITEMS_OF_A_RUN: usize = 300;
+
+/// Whether albums and notes are read: the window for them is that of LINE for Mac.
+fn reads_keepsakes(config: &CollectorConfig) -> bool {
+    config.line_app_keepsakes && config.line_app_device == LineAppDevice::Computer
 }
 
 /// The recognition service of the configuration.
@@ -401,6 +410,9 @@ fn reader_arguments(
     }
     if config.line_app_keep_screens {
         arguments.push("--keep-screens".to_string());
+    }
+    if cfg!(target_os = "macos") && reads_keepsakes(config) {
+        arguments.extend(["--keepsakes".to_string(), ITEMS_OF_A_RUN.to_string()]);
     }
     if let Some(minutes) = config.line_app_chat_minutes.filter(|minutes| *minutes > 0) {
         arguments.extend([
@@ -654,6 +666,21 @@ async fn run_device(
                     }
                     Err(error) => {
                         tracing::warn!("LINE's thumbnails of a chat were not stored: {error:#}");
+                    }
+                }
+                continue;
+            }
+            if matches!(event.event.as_str(), "album" | "notes") {
+                let chat = event.transcript.as_ref().and_then(|name| handed.get(name));
+                let Some(chat) = chat else { continue };
+                let taken = taken_path(state, device);
+                match take_keepsakes(state, &folder, &event, chat, &taken).await {
+                    Ok(added) => {
+                        let mut status = line_app.lock();
+                        status.run.get_or_insert_with(Run::default).files_added += added;
+                    }
+                    Err(error) => {
+                        tracing::warn!("An album or notes of a chat were not stored: {error:#}");
                     }
                 }
                 continue;
@@ -1167,6 +1194,21 @@ mod tests {
         config.line_app_device = LineAppDevice::Computer;
         config.line_app_methods = vec![LineAppMethod::Files];
         assert!(!told(&config).contains("--method"));
+    }
+
+    #[test]
+    fn albums_and_notes_are_read_only_where_asked_for_and_in_line_for_mac() {
+        let mut config = CollectorConfig::default();
+        let asked = |config: &CollectorConfig| {
+            reader_arguments(config, Path::new("/x"), Limits::default(), None, None)
+                .join(" ")
+                .contains("--keepsakes 300")
+        };
+        assert!(!asked(&config));
+        config.line_app_keepsakes = true;
+        assert_eq!(asked(&config), cfg!(target_os = "macos"));
+        config.line_app_device = LineAppDevice::Android;
+        assert!(!asked(&config));
     }
 
     #[test]
