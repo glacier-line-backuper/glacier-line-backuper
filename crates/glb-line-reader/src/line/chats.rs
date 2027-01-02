@@ -381,6 +381,9 @@ const LOOKS_FOR_CHATS: usize = 10;
 /// No list of chats is longer than so many turns of three times its height.
 const MOST_TURNS_TO_FIRST: usize = 200;
 
+/// How a reading of the window itself is called.
+const TREE: &str = "tree";
+
 const PHOTOS_PER_CHAT: usize = 40;
 /// The same for the viewer of a phone, where each takes about five seconds.
 const PHOTOS_OPENED: usize = 20;
@@ -909,7 +912,10 @@ impl<'a> Chats<'a> {
         total: usize,
         sink: &mut dyn FnMut(Chat) -> Result<()>,
     ) -> Result<()> {
-        let read = readings.iter().any(ends_well);
+        // A chat whose window was not read beside what LINE saved is read again next time.
+        let only_saved = (readings.iter())
+            .any(|one| matches!(one, Chat::Failed { method, .. } if *method == Some(TREE)));
+        let read = readings.iter().any(ends_well) && !only_saved;
         let mut none = true;
         for reading in readings {
             let reading = match reading {
@@ -1836,8 +1842,26 @@ impl<'a> Chats<'a> {
         // What LINE wrote itself is all of the chat, in its own words. The screen is read
         // beside it only where that was asked for.
         if self.options.tree && (readings.is_empty() || self.options.saving == Saving::Beside) {
-            let read = self.read_what_is_new(row, &title, number, Way::Tree)?;
-            readings.push(Chat::Read(read));
+            let read = if readings.is_empty() {
+                self.read_what_is_new(row, &title, number, Way::Tree)
+            } else {
+                self.chat_is_there(row)
+                    .and_then(|()| self.read_what_is_new(row, &title, number, Way::Tree))
+            };
+            match read {
+                Ok(read) => readings.push(Chat::Read(read)),
+                // What LINE saved of it is there all the same.
+                Err(error) if !readings.is_empty() && !self.control.stopping() => {
+                    eprintln!("a chat was saved by LINE, but not read from its window: {error:#}");
+                    self.screen.begin()?;
+                    readings.push(Chat::Failed {
+                        title: title.clone(),
+                        why: format!("{error:#}"),
+                        method: Some(TREE),
+                    });
+                }
+                Err(error) => return Err(error),
+            }
         }
         if self.pictures.is_some() && !self.control.stopping() && !self.line_is_full {
             match self.read_what_is_new(row, &title, number, Way::Pictures) {
@@ -2038,6 +2062,19 @@ impl<'a> Chats<'a> {
     }
 
     /// Find a chat in the list again and open it.
+    /// See to it that the chat is on screen after LINE has saved it: the window takes a moment
+    /// to tell its parts again, and the chat may have been closed along with the menu.
+    fn chat_is_there(&mut self, row: &ChatRow) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.look()?.1.is_none() {
+            if Instant::now() > deadline {
+                return self.open_again(row);
+            }
+            sleep(SETTLE);
+        }
+        Ok(())
+    }
+
     fn open_again(&mut self, row: &ChatRow) -> Result<()> {
         let mut before: Vec<String> = Vec::new();
         loop {

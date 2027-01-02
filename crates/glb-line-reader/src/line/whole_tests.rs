@@ -75,6 +75,10 @@ struct App {
     fetched_at_first: usize,
     /// How often an open chat was looked at.
     looks: usize,
+    /// It saves chats as text, and the open one is closed by that.
+    saves: bool,
+    /// This one does not open again after it was saved.
+    lost: Option<usize>,
 }
 
 const CHATS: Frame = Frame {
@@ -174,6 +178,8 @@ impl App {
             has_calendar: false,
             fetched_at_first: 40,
             looks: 0,
+            saves: false,
+            lost: None,
         }
     }
 
@@ -280,6 +286,23 @@ impl Screen for App {
                 node(Role::Row, "", *frame, 0, vec![words])
             })
             .collect())
+    }
+
+    fn save_chat(
+        &mut self,
+        folder: &std::path::Path,
+        name: &str,
+    ) -> Result<Option<std::path::PathBuf>> {
+        if !self.saves {
+            return Ok(None);
+        }
+        let file = folder.join(format!("{name}.txt"));
+        std::fs::write(&file, "")?;
+        if self.open.is_some() && self.open == self.lost {
+            self.broken = self.lost;
+        }
+        self.open = None;
+        Ok(Some(file))
     }
 
     fn press(&mut self, handle: usize) -> Result<()> {
@@ -816,6 +839,32 @@ fn a_second_way_is_a_reading_of_its_own_and_its_failure_leaves_the_first() {
         matches!(&chats[3], Chat::Failed { title, method: Some("picture"), .. } if title == "二")
     );
     assert!(matches!(&chats[5], Chat::Read(t) if t.title == "三"));
+}
+
+#[test]
+fn a_chat_closed_by_saving_it_is_opened_again_and_what_was_saved_is_kept() {
+    let folder = tempfile::tempdir().unwrap();
+    let options = || ChatsOptions {
+        saving: Saving::Beside,
+        folder: folder.path().to_path_buf(),
+        known: Some(folder.path().join("known.json")),
+        ..by_the_tree()
+    };
+    let mut app = App::new(three_chats(), Manners::default(), 9);
+    app.saves = true;
+    app.lost = Some(1);
+    let (chats, outcome) = run(&mut app, options());
+    assert_eq!(outcome.unwrap(), 3);
+    assert_eq!(chats.len(), 6);
+    assert!(matches!(&chats[1], Chat::Read(t) if t.title == "一" && !t.lines.is_empty()));
+    assert!(matches!(&chats[2], Chat::Saved { title, .. } if title == "二"));
+    assert!(matches!(&chats[3], Chat::Failed { title, method: Some("tree"), .. } if title == "二"));
+    assert!(matches!(&chats[5], Chat::Read(t) if t.title == "三" && !t.lines.is_empty()));
+    // Its window was not read, so the next run does that.
+    (app.lost, app.broken) = (None, None);
+    let (chats, outcome) = run(&mut app, options());
+    assert_eq!(outcome.unwrap(), 1);
+    assert!(matches!(&chats[1], Chat::Read(t) if t.title == "二" && !t.lines.is_empty()));
 }
 
 #[test]
