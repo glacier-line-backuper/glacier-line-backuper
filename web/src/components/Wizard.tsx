@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { api, Capabilities, LineAppStatus, SystemStatus } from '../api';
 import { useApp } from '../AppContext';
 import { CollectorController } from '../hooks/useCollector';
+import { PhoneController } from '../hooks/usePhone';
 import { sourcesOf, sourcesPatch } from '../lib/sources';
 import { BackupDirEditor } from './BackupDirEditor';
 import { ANDROID_ONLY } from './collector/SourceCard';
@@ -15,6 +16,7 @@ interface WizardProps {
   status: SystemStatus | null;
   collectorCtl: CollectorController;
   lineApp: LineAppStatus | null;
+  phone: PhoneController | null;
   onBackupDirChanged: (status: SystemStatus) => Promise<void>;
   onFinish: (nextTab?: Tab) => void;
 }
@@ -25,6 +27,7 @@ export function Wizard({
   status,
   collectorCtl: { collector, runAction, updateConfig },
   lineApp,
+  phone,
   onBackupDirChanged,
   onFinish,
 }: WizardProps) {
@@ -36,7 +39,14 @@ export function Wizard({
   const usesChrome =
     sources.includes('chrome_extension') &&
     ['logged_in', 'syncing', 'session_expired'].includes(collector?.phase ?? '');
+  // On a phone the app itself knows where the backup lies: nothing is asked about that.
+  const steps = phone ? 3 : 4;
+  const shownStep = phone && step === 4 ? 3 : step;
   const startLineApp = () => {
+    if (phone) {
+      onFinish('auto');
+      return;
+    }
     void updateConfig({
       ...sourcesPatch(usesChrome ? ['line_app', 'chrome_extension'] : ['line_app']),
       ...(lineApp?.computer === false ? ANDROID_ONLY : {}),
@@ -68,7 +78,7 @@ export function Wizard({
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <img src={`${import.meta.env.BASE_URL}logo.png`} alt="Glacier Line Backuper" className="brand-logo" />
             <span style={{ fontWeight: 700, fontSize: 14, color: 'var(--text-muted)' }}>
-              Step {step} / 4
+              Step {shownStep} / {steps}
             </span>
           </div>
         </div>
@@ -117,7 +127,7 @@ export function Wizard({
                 className="btn btn-primary"
                 disabled={!agreed}
                 style={{ opacity: agreed ? 1 : 0.5 }}
-                onClick={() => setStep(3)}
+                onClick={() => setStep(phone ? 4 : 3)}
               >
                 {t.wizardNext}
               </button>
@@ -177,9 +187,9 @@ export function Wizard({
                 onClick={startLineApp}
               >
                 <Smartphone size={16} style={{ flexShrink: 0 }} />
-                {t.wizardStartLineApp}
+                {phone ? t.wizardStartPhone : t.wizardStartLineApp}
               </button>
-              {!lineChromeHasEnded() && (
+              {!phone && !lineChromeHasEnded() && (
                 <button
                   type="button"
                   className="btn"
@@ -205,7 +215,7 @@ export function Wizard({
               <button
                 type="button"
                 className="btn"
-                onClick={() => setStep(3)}
+                onClick={() => setStep(phone ? 2 : 3)}
               >
                 {t.wizardBack}
               </button>

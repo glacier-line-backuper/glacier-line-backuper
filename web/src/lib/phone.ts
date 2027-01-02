@@ -16,6 +16,14 @@
  *   exportBackup()  Have the user choose where a copy of the whole backup is written (Android's
  *                   own dialog). How that goes is told by `state()` as well.
  *
+ *   saveText(name, type, text)   May be missing. Write a text the pages made (an export of a
+ *                   chat) into the phone's downloads and return where, '' where it did not go.
+ *                   Everything else that is saved is an ordinary download from the server.
+ *
+ * Back: `WebView.canGoBack()` and `goBack()` close one thing after the other; where there is
+ * nothing to go back to, the app is left. Besides these the WebView needs a chooser of files
+ * (imports), a listener for downloads, and links of other addresses opened outside of it.
+ *
  * All of the backup itself (chats, search, pictures) comes from the server at the pages' own
  * address, as everywhere else. The pages load it anew when `phase` leaves `reading` or `saving`.
  */
@@ -25,6 +33,7 @@ export interface PhoneBridge {
   state(): string;
   openSettings(): void;
   exportBackup(): void;
+  saveText?(name: string, type: string, text: string): string;
 }
 
 export const PHONE_PHASES = [

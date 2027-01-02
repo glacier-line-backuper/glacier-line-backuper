@@ -6,6 +6,8 @@ import { api, ChatSummary, EncryptionStatus, SystemStatus } from "../api";
 import { useApp } from "../AppContext";
 import { CollectorController } from "../hooks/useCollector";
 import { LineAppController } from "../hooks/useLineApp";
+import { PhoneController } from "../hooks/usePhone";
+import { PhoneCard } from "../components/PhoneCard";
 import { formatBytes, formatTimestamp } from "../lib/format";
 import { sourcesOf } from "../lib/sources";
 
@@ -14,6 +16,7 @@ interface OverviewPageProps {
   encryption: EncryptionStatus | null;
   collectorCtl: CollectorController;
   lineApp: LineAppController;
+  phone: PhoneController | null;
   onOpenAutoBackup: () => void;
   chats: ChatSummary[];
   children: ReactNode;
@@ -24,6 +27,7 @@ export function OverviewPage({
   encryption,
   collectorCtl: { collector, runAction },
   lineApp,
+  phone,
   onOpenAutoBackup,
   chats,
   children,
@@ -212,9 +216,10 @@ export function OverviewPage({
         </div>
       </div>
 
-      <ServiceEndNotice config={collector?.config} />
+      {phone && <PhoneCard phone={phone} />}
+      {!phone && <ServiceEndNotice config={collector?.config} />}
 
-      <div
+      {!phone && <div
         className="card"
         style={{
           marginBottom: 20,
@@ -271,7 +276,7 @@ export function OverviewPage({
             {t.navAutoBackup} →
           </button>
         </div>
-      </div>
+      </div>}
 
       <CoverageCard chats={chats} />
 

@@ -1,5 +1,6 @@
 import { api, buildMediaUrl, buildZipExportUrl } from '../api';
 import { mediaFileName, MediaRef } from './media';
+import { phoneBridge } from './phone';
 
 /**
  * The desktop app saves files itself and returns their location. In a browser these functions
@@ -31,6 +32,9 @@ export async function saveChatZip(chatId: string, selfSender?: string): SavedPat
 }
 
 export async function saveText(filename: string, content: string, mime: string): SavedPath {
+  const phone = phoneBridge();
+  // (A method of such an object has to be called on it.)
+  if (phone?.saveText) return phone.saveText(filename, mime, content) || null;
   const res = await api.saveTextToDownloads(filename, content);
   if (!res.supported) {
     const url = URL.createObjectURL(new Blob([content], { type: mime }));

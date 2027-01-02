@@ -4,6 +4,7 @@ import {
   Image as ImageIcon,
   LayoutDashboard,
   LucideIcon,
+  Menu,
   MessageSquare,
   Plus,
   RefreshCw,
@@ -18,6 +19,9 @@ import { useApp } from '../AppContext';
 import { accountLabel } from '../i18n';
 import { isCollectorBusy } from '../hooks/useCollector';
 import { MessageDict } from '../i18n';
+import { PhoneController } from '../hooks/usePhone';
+import { BACK_RANK, useBack } from '../lib/back';
+import { isBusy } from '../lib/phone';
 import { sourcesOf } from '../lib/sources';
 
 export type Tab =
@@ -41,12 +45,20 @@ const TABS: { id: Tab; icon: LucideIcon; label: keyof MessageDict }[] = [
   { id: 'settings', icon: Settings, label: 'navSettings' },
 ];
 
+export const tabLabel = (tab: Tab, t: MessageDict): string =>
+  t[TABS.find(({ id }) => id === tab)?.label ?? 'navOverview'];
+
+/** On a phone these stand behind the last button of the bar, which has no room for all. */
+const BEHIND_MORE: Tab[] = ['import', 'trash', 'settings'];
+
 interface SidebarProps {
   tab: Tab;
   onSelect: (tab: Tab) => void;
   caps: Capabilities | null;
   collector: CollectorStatus | null;
   lineApp: LineAppStatus | null;
+  /** The reader of the phone these pages are shown on. */
+  phone: PhoneController | null;
   accounts: AccountProfile[];
   onSwitchAccount: (accountId: string) => Promise<void>;
   onCreateAccount: (label: string) => Promise<void>;
@@ -59,6 +71,7 @@ export function Sidebar({
   caps,
   collector,
   lineApp,
+  phone,
   accounts,
   onSwitchAccount,
   onCreateAccount,
@@ -67,6 +80,13 @@ export function Sidebar({
   const { t } = useApp();
   const [menuOpen, setMenuOpen] = useState(false);
   const [newLabel, setNewLabel] = useState('');
+  const [moreOpen, setMoreOpen] = useState(false);
+  useBack(BACK_RANK.menu, menuOpen, () => setMenuOpen(false));
+  useBack(BACK_RANK.menu, moreOpen, () => setMoreOpen(false));
+  const select = (next: Tab) => {
+    setMoreOpen(false);
+    onSelect(next);
+  };
   const activeAccount = accounts.find((a) => a.active);
   const activeDisplay =
     collector?.account_name ||
@@ -93,15 +113,48 @@ export function Sidebar({
           <button
             key={id}
             type="button"
-            className={`nav-btn ${tab === id ? 'active' : ''}`}
-            onClick={() => onSelect(id)}
+            className={`nav-btn ${tab === id ? 'active' : ''} ${
+              BEHIND_MORE.includes(id) ? 'nav-wide-only' : ''
+            }`}
+            onClick={() => select(id)}
           >
             <Icon size={17} />
             <span className="nav-label">{t[label]}</span>
-            {id === 'auto' && <BackupDot collector={collector} lineApp={lineApp} />}
+            {id === 'auto' &&
+              (phone ? (
+                isBusy(phone.state.phase) && <span className="status-dot busy" />
+              ) : (
+                <BackupDot collector={collector} lineApp={lineApp} />
+              ))}
           </button>
         ))}
+        <button
+          type="button"
+          className={`nav-btn nav-more ${BEHIND_MORE.includes(tab) ? 'active' : ''}`}
+          aria-expanded={moreOpen}
+          onClick={() => setMoreOpen((open) => !open)}
+        >
+          <Menu size={17} />
+          <span className="nav-label">{t.navMore}</span>
+        </button>
       </nav>
+      {moreOpen && (
+        <div className="nav-sheet-backdrop" onClick={() => setMoreOpen(false)}>
+          <div className="nav-sheet">
+            {TABS.filter(({ id }) => BEHIND_MORE.includes(id)).map(({ id, icon: Icon, label }) => (
+              <button
+                key={id}
+                type="button"
+                className={`nav-sheet-btn ${tab === id ? 'active' : ''}`}
+                onClick={() => select(id)}
+              >
+                <Icon size={19} />
+                {t[label]}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div className="sidebar-footer" style={{ position: 'relative' }}>
         {menuOpen && (
@@ -158,6 +211,7 @@ export function Sidebar({
                       <button
                         type="button"
                         title="Remove account from list"
+                        aria-label="Remove account from list"
                         onClick={() => {
                           setMenuOpen(false);
                           void onRemoveAccount(acct.id);
