@@ -13,6 +13,7 @@
 //! followed, and a reading ends where another chat was opened.
 
 use super::aside::Aside;
+use super::is_file_panel;
 use super::{
     AX_VALUE_POINT, AX_VALUE_SIZE, AXUIElementCreateApplication, AXUIElementGetPid,
     AXUIElementSetAttributeValue, AXValueCreate, CFBooleanGetValue, CFGetTypeID,
@@ -527,7 +528,7 @@ impl MacLine {
             .wait_for_sheet(None, None)
             .context("LINE did not ask where to save")?;
         if text_attribute(panel.0, "AXIdentifier") == "open-panel" {
-            bail!("LINE asks for a folder: the row stands for several photos sent at once");
+            return self.save_several_behind(&panel, folder, name);
         }
         // Its parts come one after the other.
         let mut field = None;
@@ -540,10 +541,7 @@ impl MacLine {
         }
         let field = field.context("no field for the file name")?;
         let places = places_of_panel(&panel);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_nanos());
-        let alone = format!("{name}-{}-{now}", std::process::id());
+        let alone = alone(name);
         if !Self::put(&field, &alone) || text_attribute(field.0, "AXValue") != alone {
             bail!("the save panel did not take the file name");
         }
@@ -573,16 +571,104 @@ impl MacLine {
             if let Some(ending) = saved.extension() {
                 target.set_extension(ending);
             }
-            if std::fs::rename(&saved, &target).is_err() {
-                // Another disk.
-                std::fs::copy(&saved, &target)
-                    .context("the file LINE saved could not be taken over")?;
-                std::fs::remove_file(&saved)?;
-            }
+            take_over(&saved, &target)?;
+            *self.last_place.borrow_mut() = saved.parent().map(Path::to_path_buf);
             std::thread::sleep(AFTER_SAVING);
             return Ok(vec![target]);
         }
         bail!("LINE saved no file, or into a folder that is not open to this program")
+    }
+
+    /// Answer the panel that asks for a folder, as it comes up for several photos sent at once:
+    /// a folder of its own is made for them, so that what is in it is what LINE saved. The
+    /// newest photo comes first.
+    fn save_several_behind(&self, panel: &Cf, folder: &Path, name: &str) -> Result<Vec<PathBuf>> {
+        let places = places_of_panel(panel);
+        let alone = alone(name);
+        let new = Self::button_named(panel, "NewFolderButton").context("no new folder offered")?;
+        // (It answers only once the small panel is gone again: that is no failure.)
+        Self::do_press(&new);
+        let mut asked = false;
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(150));
+            let Some(small) = self.sheet().filter(|sheet| !is_file_panel(sheet)) else {
+                continue;
+            };
+            let Some(field) = Self::first_field(&small, false) else {
+                continue;
+            };
+            if !Self::put(&field, &alone) || text_attribute(field.0, "AXValue") != alone {
+                bail!("the panel did not take the name of the folder");
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            asked = attribute(small.0, "AXDefaultButton").is_some_and(|make| Self::do_press(&make));
+            break;
+        }
+        if !asked {
+            bail!("no folder could be made in the panel");
+        }
+        let mut own = None;
+        for look in 0..20 {
+            std::thread::sleep(Duration::from_millis(200));
+            let chosen = self.sheet().and_then(|panel| chosen_in_list(&panel));
+            let chosen = chosen.filter(|path| path.file_name().is_some_and(|n| *n == *alone));
+            let here = (self.last_place.borrow().iter().chain(&places))
+                .map(|place| place.join(&alone))
+                .find(|path| path.is_dir());
+            own = chosen.or(here);
+            if own.is_none() && look > 8 {
+                own = known(&alone).into_iter().find(|path| path.is_dir());
+            }
+            if own.is_some() {
+                break;
+            }
+        }
+        let own = own.context("the folder made for the photos was not found")?;
+        *self.last_place.borrow_mut() = own.parent().map(Path::to_path_buf);
+        let front = self.others_stay_in_front()?;
+        for _ in 0..6 {
+            let Some(panel) = self.sheet() else { break };
+            if Self::confirm_button(&panel).is_some_and(|open| Self::do_press(&open)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        // How many there will be is not known: until nothing is added for a while.
+        let (mut before, mut still) = (Vec::new(), 0);
+        for _ in 0..240 {
+            std::thread::sleep(Duration::from_millis(250));
+            let now = files_in(&own);
+            still = if now == before && !now.is_empty() && now.iter().all(|file| file.2 > 0) {
+                still + 1
+            } else {
+                0
+            };
+            before = now;
+            if still >= 6 && self.sheet().is_none() {
+                break;
+            }
+        }
+        std::thread::sleep(AFTER_SAVING);
+        drop(front);
+        let mut saved = Vec::new();
+        for (at, (_, from, _)) in before.iter().rev().enumerate() {
+            let mut target = folder.join(if at == 0 {
+                name.to_string()
+            } else {
+                format!("{name}-{at}")
+            });
+            if let Some(ending) = from.extension() {
+                target.set_extension(ending);
+            }
+            take_over(from, &target)?;
+            saved.push(target);
+        }
+        // (Only an empty folder goes.)
+        let _ = std::fs::remove_dir(&own);
+        if saved.is_empty() {
+            bail!("LINE saved none of the photos");
+        }
+        Ok(saved)
     }
 
     /// Until the answer is dropped, the app in front gets the front back at once where LINE takes
@@ -853,16 +939,16 @@ impl KeptFront {
                 if let Some(server) = Server::of_system()
                     && let (Some(a), Some(b)) = (server.serial(pids.0), server.serial(pids.1))
                 {
-                    let window = |pid: i32| {
-                        windows_on_screen()
-                            .into_iter()
-                            .find(|w| w.process == pid && w.layer == 0 && w.frame.width > 50.0)
-                            .map_or(0, |w| w.number as u32)
-                    };
-                    let of_front = window(pids.1);
+                    // Who was in front last beside LINE: the user may go on to another app
+                    // meanwhile, and is not taken back from it.
+                    let mut last = (b, front_window(pids.0));
                     while !over.load(Ordering::SeqCst) {
-                        if server.in_front() == Some(a) {
-                            server.put_in_front(b, of_front);
+                        let now = server.in_front();
+                        if let Some(other) = now.filter(|now| *now != a && *now != last.0) {
+                            last = (other, front_window(pids.0));
+                        }
+                        if now == Some(a) {
+                            server.put_in_front(last.0, last.1);
                             if let Some(aside) = aside {
                                 put_windows(&line, aside);
                             }
@@ -916,6 +1002,15 @@ impl Drop for FrontLent {
             set_flag(app.0, "AXFrontmost", true);
         }
     }
+}
+
+/// The number of the foremost ordinary window that is not LINE's; 0 where there is none.
+fn front_window(line: i32) -> u32 {
+    windows_on_screen()
+        .into_iter()
+        .find(|window| window.layer == 0 && window.process != line && window.frame.width > 50.0)
+        .and_then(|window| u32::try_from(window.number).ok())
+        .unwrap_or(0)
 }
 
 /// The process whose ordinary window is the front one.
@@ -972,6 +1067,28 @@ fn places_of_panel(panel: &Cf) -> Vec<PathBuf> {
     open.into_iter().chain(usual).collect()
 }
 
+/// What is chosen in a panel that shows a folder as a list.
+fn chosen_in_list(panel: &Cf) -> Option<PathBuf> {
+    fn address(part: &Cf, depth: usize) -> Option<PathBuf> {
+        if let Some(path) = attribute(part.0, "AXURL").and_then(|at| path_of(&at)) {
+            return Some(path);
+        }
+        let parts = attribute(part.0, "AXChildren").filter(|_| depth < 3)?;
+        (elements(&parts).iter()).find_map(|part| address(part, depth + 1))
+    }
+    let mut all = Vec::new();
+    below(panel, 0, &mut all);
+    let areas = (all.iter()).filter(|part| text_attribute(part.0, "AXRole") == "AXScrollArea");
+    areas
+        .filter_map(|area| attribute(area.0, "AXChildren"))
+        .flat_map(|parts| elements(&parts))
+        .filter(|part| text_attribute(part.0, "AXIdentifier") == "ListView")
+        .find_map(|list| {
+            let rows = attribute(list.0, "AXSelectedRows")?;
+            (elements(&rows).iter()).find_map(|row| address(row, 0))
+        })
+}
+
 /// Where a file lies, by the address the system has for it.
 fn path_of(address: &Cf) -> Option<PathBuf> {
     // (It may be an address by number.)
@@ -1006,14 +1123,61 @@ fn named_in(folder: &Path, name: &str) -> Option<PathBuf> {
 
 /// The file of this name as the system's own search knows it.
 fn found(name: &str) -> Option<PathBuf> {
+    known(name).into_iter().find(|path| path.is_file())
+}
+
+/// What is called this, whatever its ending, as the system's own search knows it.
+fn known(name: &str) -> Vec<PathBuf> {
     let told = std::process::Command::new("/usr/bin/mdfind")
         .args(["-name", name])
         .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    (String::from_utf8_lossy(&told.stdout).lines())
-        .map(PathBuf::from)
-        .find(|path| path.is_file() && path.file_stem().is_some_and(|stem| stem == name))
+        .stderr(std::process::Stdio::null())
+        .output();
+    told.map_or(Vec::new(), |told| {
+        (String::from_utf8_lossy(&told.stdout).lines())
+            .map(PathBuf::from)
+            .filter(|path| path.file_stem().is_some_and(|stem| stem == name))
+            .collect()
+    })
+}
+
+/// A name nothing else has.
+fn alone(name: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    format!("{name}-{}-{now}", std::process::id())
+}
+
+/// Move a file LINE saved to where it is wanted.
+fn take_over(from: &Path, to: &Path) -> Result<()> {
+    if std::fs::rename(from, to).is_err() {
+        // Another disk.
+        std::fs::copy(from, to).context("the file LINE saved could not be taken over")?;
+        std::fs::remove_file(from)?;
+    }
+    Ok(())
+}
+
+/// The files of a folder in the order of the numbers LINE gives them ("892220_0.jpg"), each
+/// with its size. What is hidden is left out.
+fn files_in(folder: &Path) -> Vec<(Vec<u64>, PathBuf, u64)> {
+    let mut files: Vec<(Vec<u64>, PathBuf, u64)> = (std::fs::read_dir(folder).into_iter())
+        .flatten()
+        .flatten()
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+        .filter_map(|entry| {
+            let size = entry.metadata().ok().filter(|about| about.is_file())?.len();
+            let path = entry.path();
+            let numbers = (path.file_stem()?.to_string_lossy())
+                .split(|letter: char| !letter.is_ascii_digit())
+                .filter_map(|number| number.parse().ok())
+                .collect();
+            Some((numbers, path, size))
+        })
+        .collect();
+    files.sort();
+    files
 }
 
 /// Move a window.

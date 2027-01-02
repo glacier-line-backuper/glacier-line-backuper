@@ -1614,7 +1614,22 @@ impl<'a> Chats<'a> {
                     );
                 }
                 let minute_seen = time.format("%H:%M").to_string();
-                let Some(found) = next_saved(&images, at, told, &minute_seen) else {
+                let mut next = next_saved(&images, at, told, &minute_seen);
+                // Several photos sent at once are one row and as many lines of the saved chat.
+                // Where LINE did not save all of them, the rest of that minute goes by.
+                if next.is_none() && at > 0 {
+                    let met = images[at - 1].clone();
+                    let rest = (images[at..].iter())
+                        .take_while(|one| (&one.0, &one.1) == (&met.0, &met.1) && one.2 == met.2)
+                        .count();
+                    next = (rest > 0 && met.2 != "sticker")
+                        .then(|| next_saved(&images, at + rest, told, &minute_seen))
+                        .flatten();
+                    if next.is_some() {
+                        lines.extend((0..rest).map(|_| file_line(&met.0, &met.1, met.2, None)));
+                    }
+                }
+                let Some(found) = next else {
                     if trace {
                         let next = images.get(at).map(|next| (next.0, next.1.as_str(), next.2));
                         eprintln!(
@@ -1662,10 +1677,10 @@ impl<'a> Chats<'a> {
                             preview: false,
                         });
                     }
-                    Ok(None) if self.screen.saved_before() => saved_before = true,
                     // Where the app offers no saving, a picture of how it shows the photo or
                     // the video.
                     Ok(None) => {
+                        saved_before = self.screen.saved_before();
                         if let Ok(Some(file)) = self.screen.photo_pictured_of_row(
                             row.handle,
                             sender == parse::Sender::Me,
@@ -1698,19 +1713,28 @@ impl<'a> Chats<'a> {
                     not_had + 1
                 };
                 let give_up = not_had >= PHOTOS_NOT_HAD;
-                lines.push(Line {
-                    date: *day,
-                    time: Some(minute.clone()),
-                    sender: Some(String::new()),
-                    text: if *kind == "video" {
-                        "[影片]"
-                    } else {
-                        "[照片]"
-                    }
-                    .to_string(),
-                    media,
-                    ..Line::default()
-                });
+                lines.push(file_line(day, minute, kind, media));
+                for file in self.screen.further_of_row() {
+                    let of_it = (images.get(at))
+                        .filter(|one| (&one.0, &one.1) == (day, minute) && one.2 != "sticker");
+                    let Some((day, minute, kind)) = of_it else {
+                        // More than the saved chat has of this minute: whose it is, is not told.
+                        let _ = std::fs::remove_file(file);
+                        continue;
+                    };
+                    at += 1;
+                    taken += 1;
+                    let media = Media {
+                        file: file
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default(),
+                        kind,
+                        name: None,
+                        preview: false,
+                    };
+                    lines.push(file_line(day, minute, kind, Some(media)));
+                }
                 if give_up {
                     if trace {
                         eprintln!("photos: {PHOTOS_NOT_HAD} in a row were not to be had");
@@ -2270,6 +2294,23 @@ fn known_rows(last: &[Glimpse], now: &[Glimpse], usual: Option<f64>) -> Option<(
     })
 }
 
+/// A photo or a video of a chat LINE saved as text, as a line of a transcript of files.
+fn file_line(day: &NaiveDate, minute: &str, kind: &str, media: Option<Media>) -> Line {
+    Line {
+        date: *day,
+        time: Some(minute.to_string()),
+        sender: Some(String::new()),
+        text: if kind == "video" {
+            "[影片]"
+        } else {
+            "[照片]"
+        }
+        .to_string(),
+        media,
+        ..Line::default()
+    }
+}
+
 fn by_what_rows_say(last: &[Glimpse], now: &[Glimpse], usual: Option<f64>) -> Option<(usize, f64)> {
     let low = |row: &Glimpse| row.top + row.height;
     let mut votes: Vec<(f64, usize)> = Vec::new();
@@ -2307,9 +2348,21 @@ fn by_what_rows_say(last: &[Glimpse], now: &[Glimpse], usual: Option<f64>) -> Op
     };
     // The amount by which the fewest are missing; of several, the nearest to the usual one.
     let far = |moved: f64| usual.map_or(moved, |usual| (moved - usual).abs());
+    // Before that, the one by which the rows are as high as they were: two stickers of one
+    // minute read the same, and are seldom of one height to the point.
+    let of_other_height = |moved: f64| {
+        (last.iter())
+            .filter(|before| {
+                let same = now.iter().find(|after| {
+                    after.text == before.text && (low(after) - low(before) - moved).abs() < 2.0
+                });
+                same.is_some_and(|after| (after.height - before.height).abs() >= 1.0)
+            })
+            .count()
+    };
     let moved = votes
         .into_iter()
-        .filter_map(|vote| Some((missing(vote.0)?, vote.0)))
+        .filter_map(|vote| Some(((missing(vote.0)?, of_other_height(vote.0)), vote.0)))
         .min_by(|a, b| a.0.cmp(&b.0).then(far(a.1).total_cmp(&far(b.1))))?
         .1;
     // Everything above where the uppermost row of the last look is now, is new.
@@ -2406,6 +2459,18 @@ mod walk_tests {
                 height: *height,
             })
             .collect()
+    }
+
+    /// Two stickers of one minute; the list went less far than it was asked to.
+    #[test]
+    fn rows_that_read_the_same_are_told_by_their_height() {
+        let last = look(&[
+            ("sticker", 1216.0, 193.0),
+            ("sticker", 1409.0, 195.0),
+            ("photo", 1604.0, 420.0),
+        ]);
+        let now = look(&[("sticker", 1357.0, 193.0), ("sticker", 1550.0, 195.0)]);
+        assert_eq!(known_rows(&last, &now, Some(564.0)), Some((2, 141.0)));
     }
 
     #[test]

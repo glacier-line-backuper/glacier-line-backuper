@@ -310,7 +310,7 @@ pub trait Screen {
     }
 
     /// What the app saved beside the photo of the row last asked of [`Screen::photo_of_row`],
-    /// where that row stands for several sent at once: those after it, in their order.
+    /// where that row stands for several sent at once: the older ones, the newest of them first.
     fn further_of_row(&mut self) -> Vec<PathBuf> {
         Vec::new()
     }

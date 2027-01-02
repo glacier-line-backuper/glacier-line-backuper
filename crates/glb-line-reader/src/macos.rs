@@ -268,6 +268,10 @@ pub struct MacLine {
     kept: Kept,
     /// What LINE saved of the last row beside the file that was handed over.
     further: Vec<PathBuf>,
+    /// The folder LINE saved into last, which its panels open in again.
+    last_place: std::cell::RefCell<Option<PathBuf>>,
+    /// Whether LINE had saved what the row last asked for stands for before.
+    saved_before: bool,
 }
 
 /// How far LINE's list goes for a turn of the wheel is LINE's matter (LINE 26 goes half as
@@ -502,6 +506,8 @@ impl MacLine {
             stood: Vec::new(),
             kept: Kept::Untold,
             further: Vec::new(),
+            saved_before: false,
+            last_place: std::cell::RefCell::default(),
         })
     }
 
@@ -1056,11 +1062,21 @@ const KEY_W: u16 = 13;
 const KEY_G: u16 = 5;
 const KEY_RETURN: u16 = 36;
 const KEY_ESCAPE: u16 = 53;
+/// The layer of the screen the system draws menus on.
+const LAYER_OF_MENUS: i64 = 101;
 const COMMAND: u64 = 0x10_0000;
 const SHIFT: u64 = 0x2_0000;
 
 fn pause(milliseconds: u64) {
     std::thread::sleep(std::time::Duration::from_millis(milliseconds));
+}
+
+/// What LINE offers under a photo, a video or a file.
+enum Foot {
+    /// Where "save as" is on the screen.
+    SaveAs(Pair),
+    /// LINE has saved it before.
+    Saved,
 }
 
 /// Whether this is the panel of the system that asks for a file or a folder.
@@ -1227,6 +1243,18 @@ impl MacLine {
         }
     }
 
+    /// Close the menu that is up. Only a menu may take the key: without one it closes the chat.
+    fn close_menu(&self) -> Result<()> {
+        let is_up = || {
+            (windows_on_screen().iter()).any(|w| w.process == self.pid && w.layer == LAYER_OF_MENUS)
+        };
+        if self.behind.is_none() || is_up() {
+            self.key(KEY_ESCAPE, 0, true)?;
+        }
+        pause(400);
+        Ok(())
+    }
+
     /// Open the menu of the chat on screen and choose "save chat" in it.
     fn choose_save_chat(&mut self) -> Result<()> {
         let mut last = None;
@@ -1264,8 +1292,7 @@ impl MacLine {
                     }
                 }
             }
-            self.key(KEY_ESCAPE, 0, true)?;
-            pause(400);
+            self.close_menu()?;
         }
         Err(last.unwrap_or_else(|| {
             anyhow::anyhow!("could not find \"Save chat\" in the menu of the chat")
@@ -1452,11 +1479,19 @@ impl MacLine {
         folder: &Path,
         name: &str,
     ) -> Result<Option<Option<PathBuf>>> {
+        self.saved_before = false;
         if self.behind.is_none() {
             return Ok(None);
         }
-        let Some(link) = self.save_link(handle)? else {
-            return Ok(None);
+        let link = match self.save_link(handle)? {
+            Some(Foot::SaveAs(link)) => link,
+            // LINE offers it no second time, in the menu of the row neither: mostly a run
+            // before this one has it. Its window would save it, but takes the front.
+            Some(Foot::Saved) => {
+                self.saved_before = true;
+                return Ok(Some(None));
+            }
+            None => return Ok(None),
         };
         // (LINE comes to the front with the click already.)
         let _front = self.others_stay_in_front()?;
@@ -1474,10 +1509,21 @@ impl MacLine {
         }
     }
 
+    /// The photo in a row that is wholly in view, as the chat shows it.
+    fn pictured(&self, row: Frame, folder: &Path, name: &str) -> Result<Option<PathBuf>> {
+        let seen = picture_in_window(self.pid, row)?;
+        let Some(png) = crate::keep::photo_of(&crate::vlm::Picture::decode(&seen.png)?)? else {
+            return Ok(None);
+        };
+        let file = folder.join(format!("{name}.png"));
+        std::fs::write(&file, png)?;
+        Ok(Some(file))
+    }
+
     /// Where on the screen the "save as" LINE draws under the photo, the video or the file of a
     /// row is. LINE tells nothing of it, so it is found in a picture of the window. `None` where
     /// there is none, or the foot of the row is not in view.
-    fn save_link(&mut self, handle: usize) -> Result<Option<Pair>> {
+    fn save_link(&mut self, handle: usize) -> Result<Option<Foot>> {
         /// How far above the end of a row the links are looked for.
         const FOOT: f64 = 64.0;
         if !self.is_drawn() {
@@ -1516,11 +1562,12 @@ impl MacLine {
             );
         }
         Ok(match crate::links::links(&points, width, whole) {
-            Some(crate::links::Links::SaveAs(x, y)) => Some(Pair {
+            Some(crate::links::Links::SaveAs(x, y)) => Some(Foot::SaveAs(Pair {
                 a: seen.left + x as f64 / seen.scale,
                 b: seen.top + y as f64 / seen.scale,
-            }),
-            _ => None,
+            })),
+            Some(crate::links::Links::Saved) => Some(Foot::Saved),
+            None => None,
         })
     }
 
@@ -1567,13 +1614,26 @@ impl MacLine {
         folder: &Path,
         name: &str,
     ) -> Result<Option<PathBuf>> {
-        let trace = std::env::var_os("GLB_READER_TRACE").is_some();
         if let Some(answer) = self.save_by_link(handle, folder, name)? {
             return Ok(answer);
         }
+        self.save_by_menu(handle, own, folder, name)
+    }
+
+    /// Have LINE save what a row stands for by "save as" of the menu of the row. `Ok(None)` as
+    /// for [`MacLine::save_file`].
+    fn save_by_menu(
+        &mut self,
+        handle: usize,
+        own: bool,
+        folder: &Path,
+        name: &str,
+    ) -> Result<Option<PathBuf>> {
+        let trace = std::env::var_os("GLB_READER_TRACE").is_some();
         let Some((y, places)) = self.place_in_row(handle, own)? else {
             return Ok(None);
         };
+        let _front = self.others_stay_in_front()?;
         self.click(places[0], y, false, true)?;
         // The items of a menu take a moment to get their names.
         let mut menu_is_up = false;
@@ -1599,10 +1659,8 @@ impl MacLine {
             if trace {
                 eprintln!("file: the menu of the row (up: {menu_is_up}) has no \"save as\"");
             }
-            // Only a menu takes the key: without one it would close the chat.
             if menu_is_up {
-                self.key(KEY_ESCAPE, 0, true)?;
-                pause(300);
+                self.close_menu()?;
             }
             return Ok(None);
         };
@@ -1863,6 +1921,10 @@ impl Screen for MacLine {
         self.save_photo(handle, own, folder, name)
     }
 
+    fn saved_before(&self) -> bool {
+        self.saved_before
+    }
+
     fn further_of_row(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.further)
     }
@@ -1879,22 +1941,48 @@ impl Screen for MacLine {
             return Ok(None);
         }
         let row = behind::frame_of(self.element(handle)?);
-        let whole = (self.lists.iter()).any(|(list, _)| {
-            list.x <= row.x + 1.0
-                && row.x < list.x + list.width
-                && row.y >= list.y - 1.0
-                && row.bottom() <= list.bottom() + 1.0
-        });
-        if !whole {
-            return Ok(None);
-        }
-        let seen = picture_in_window(self.pid, row)?;
-        let Some(png) = crate::keep::photo_of(&crate::vlm::Picture::decode(&seen.png)?)? else {
+        let list = (self.lists.iter())
+            .map(|(list, _)| *list)
+            .find(|list| list.x <= row.x + 1.0 && row.x < list.x + list.width);
+        let Some(list) = list.filter(|list| row.height <= list.height) else {
             return Ok(None);
         };
-        let file = folder.join(format!("{name}.png"));
-        std::fs::write(&file, png)?;
-        Ok(Some(file))
+        // A row at the edge is moved in, and the list back after it: the walk goes on from
+        // where it was. (LINE may go less far than it is asked to.)
+        let out_by = |row: Frame| {
+            if row.y < list.y - 1.0 {
+                list.y - row.y + 4.0
+            } else if row.bottom() > list.bottom() + 1.0 {
+                list.bottom() - row.bottom() - 4.0
+            } else {
+                0.0
+            }
+        };
+        let mut now = row;
+        for _ in 0..5 {
+            let way = out_by(now);
+            if way == 0.0 {
+                break;
+            }
+            self.scroll(list, way)?;
+            pause(300);
+            now = behind::frame_of(self.element(handle)?);
+        }
+        let file = if out_by(now) == 0.0 {
+            self.pictured(now, folder, name)
+        } else {
+            Ok(None)
+        };
+        for _ in 0..3 {
+            let back = row.y - now.y;
+            if back.abs() < 20.0 {
+                break;
+            }
+            self.scroll(list, back)?;
+            pause(200);
+            now = behind::frame_of(self.element(handle)?);
+        }
+        file
     }
 
     fn file_of_row(
