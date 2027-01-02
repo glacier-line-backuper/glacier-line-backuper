@@ -1199,6 +1199,7 @@ impl MacLine {
 
     /// Open the menu of the chat on screen and choose "save chat" in it.
     fn choose_save_chat(&mut self) -> Result<()> {
+        let mut last = None;
         for _ in 0..8 {
             let root = self.read()?;
             let window = crate::line::Window::of(&root);
@@ -1226,13 +1227,19 @@ impl MacLine {
                 }
                 if let Some(item) = item {
                     pause(200);
-                    return self.press(item);
+                    // (A menu that is only just opening has its items nowhere yet.)
+                    match self.press(item) {
+                        Ok(()) => return Ok(()),
+                        Err(error) => last = Some(error),
+                    }
                 }
             }
             self.key(KEY_ESCAPE, 0, true)?;
             pause(400);
         }
-        bail!("could not find \"Save chat\" in the menu of the chat")
+        Err(last.unwrap_or_else(|| {
+            anyhow::anyhow!("could not find \"Save chat\" in the menu of the chat")
+        }))
     }
 
     fn save_open_chat(&mut self, folder: &Path, name: &str) -> Result<PathBuf> {
@@ -1418,6 +1425,8 @@ impl MacLine {
         let Some(link) = self.save_link(handle)? else {
             return Ok(None);
         };
+        // (LINE comes to the front with the click already.)
+        let _front = self.others_stay_in_front()?;
         self.click(link.a, link.b, false, false)?;
         match self.save_through_panel(folder, name) {
             Ok(file) => Ok(Some(Some(file))),

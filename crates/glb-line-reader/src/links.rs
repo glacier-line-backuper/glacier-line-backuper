@@ -1,5 +1,5 @@
-//! The line of words LINE for Windows draws under a photo, a video or a file: "Save | Save as |
-//! Share | ...". LINE tells nothing of it to UI Automation, so it is found in a picture of the
+//! The line of words LINE for Windows and for Mac draws under a photo, a video or a file: "Save | Save as |
+//! Share | ...". LINE tells nothing of it to the system, so it is found in a picture of the
 //! window: a line of writing made of words with thin upright strokes between them. Which word
 //! is which is told by their order alone, so this holds in every language LINE is set to.
 
@@ -38,7 +38,7 @@ struct Written {
     top: usize,
     high: usize,
     parts: Vec<(usize, usize)>,
-    /// Which of the parts are thin and nearly as high as the line.
+    /// Which of the parts are thin and most of the line high.
     strokes: Vec<bool>,
 }
 
@@ -78,7 +78,8 @@ fn written(points: &[u8], width: usize, band: Band) -> Vec<Written> {
     let mut found = Vec::new();
     for (first, last) in runs(&rows).into_iter().rev() {
         let high = last - first;
-        if !(8..=28).contains(&high) {
+        // (A Mac draws two points for one.)
+        if !(8..=44).contains(&high) {
             continue;
         }
         let (top, bottom) = (band.top + first, band.top + last);
@@ -101,8 +102,8 @@ fn written(points: &[u8], width: usize, band: Band) -> Vec<Written> {
                     && (top..bottom)
                         .filter(|y| inked(band.left + part.0, *y))
                         .count()
-                        * 3
-                        >= high * 2
+                        * 5
+                        >= high * 3
             })
             .collect();
         found.push(Written {
@@ -245,6 +246,32 @@ mod tests {
             &[90, 151, 188],
         );
         assert_eq!(links(&points, WIDTH, ALL), Some(Links::SaveAs(121, 56)));
+    }
+
+    /// As LINE for Mac draws them on a screen of two points for one: 29 high, the strokes only
+    /// 20 of it.
+    #[test]
+    fn they_are_found_at_twice_the_size() {
+        const WIDE: usize = 660;
+        let mut points = [48u8, 46, 45, 255].repeat(WIDE * 128);
+        let mut fill = |(left, right): (usize, usize), (top, bottom): (usize, usize)| {
+            for at in (top..bottom).flat_map(|y| (left..right).map(move |x| (y * WIDE + x) * 4)) {
+                points[at..at + 3].copy_from_slice(&[120, 119, 118]);
+            }
+        };
+        for word in [(120, 168), (194, 290), (316, 364), (390, 566)] {
+            fill(word, (50, 79));
+        }
+        for stroke in [180, 302, 376] {
+            fill((stroke, stroke + 2), (50, 70));
+        }
+        let all = Band {
+            left: 0,
+            right: WIDE,
+            top: 0,
+            bottom: 128,
+        };
+        assert_eq!(links(&points, WIDE, all), Some(Links::SaveAs(242, 64)));
     }
 
     #[test]
