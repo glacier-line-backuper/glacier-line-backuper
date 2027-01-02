@@ -68,13 +68,26 @@ final class ChatList {
         return middle > top + 8.0 && middle < bottom - 8.0;
     }
 
-    /** What the rows say, for telling whether the list has moved. */
-    String told() {
-        StringBuilder all = new StringBuilder();
-        for (Row row : rows) {
-            all.append(row.key()).append('@').append(Math.round(row.y)).append('\n');
+    /**
+     * Whether the list stands where it stood before a drag over most of it: it is at its end then.
+     * LINE lets the list give way a little there, so that it never stops at quite the same place,
+     * and new messages change what the rows say.
+     */
+    boolean standsAs(ChatList before) {
+        if (rows.size() != before.rows.size()) {
+            return false;
         }
-        return all.toString();
+        int same = 0;
+        for (int at = 0; at < rows.size(); at++) {
+            Row now = rows.get(at);
+            Row was = before.rows.get(at);
+            same += now.key().equals(was.key()) ? 1 : 0;
+            if (!now.title.equals(was.title) || Math.abs(now.y - was.y) > Math.max(now.height, was.height) / 2.0) {
+                return false;
+            }
+        }
+        // (Many chats in a row may have one title.)
+        return same * 2 >= rows.size();
     }
 
     /** The list on this screen; null where there is none. */

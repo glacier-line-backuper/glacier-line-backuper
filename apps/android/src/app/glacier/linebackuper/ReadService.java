@@ -227,11 +227,11 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
                 }
             }
             if (next == null) {
-                String before = list.told();
+                ChatList before = list;
                 double high = list.bottom - list.top;
                 drag(list.middle(), list.top + high * 0.8, list.top + high * 0.2);
                 list = list();
-                still = list.told().equals(before) ? still + 1 : 0;
+                still = list.standsAs(before) ? still + 1 : 0;
                 continue;
             }
             still = 0;
@@ -326,12 +326,12 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
 
     private ChatList toFirst(ChatList list) throws Exception {
         for (int still = 0, turn = 0; still < 2 && turn < 200; turn++) {
-            String before = list.told();
+            ChatList before = list;
             double high = list.bottom - list.top;
             drag(list.middle(), list.top + high * 0.2, list.top + high * 0.85);
             Thread.sleep(150);
             list = list();
-            still = list.told().equals(before) ? still + 1 : 0;
+            still = list.standsAs(before) ? still + 1 : 0;
         }
         return list;
     }
