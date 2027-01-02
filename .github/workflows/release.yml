@@ -43,9 +43,10 @@ jobs:
           npm ci
           npm run build
 
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust (the version this was tested with)
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           components: clippy
 
       - name: Rust cache
@@ -88,9 +89,10 @@ jobs:
           npm ci
           npm run build
 
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust (the version this was tested with)
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - name: Rust cache
