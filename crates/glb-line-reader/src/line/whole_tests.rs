@@ -62,6 +62,8 @@ struct App {
     deaf: Option<usize>,
     /// The row that is drawn with a mark of unread messages, whatever its elements tell.
     marked: Option<usize>,
+    /// Whether the pictures of the rows tell nothing of such marks.
+    blurred: bool,
     /// How many chats the list shows at a time, and the first of them that is in view now.
     shows: usize,
     first: usize,
@@ -172,6 +174,7 @@ impl App {
             broken: None,
             deaf: None,
             marked: None,
+            blurred: false,
             shows: usize::MAX,
             first: 0,
             sleepy: 0,
@@ -312,7 +315,7 @@ impl Screen for App {
     }
 
     fn draws_unread(&mut self, row: usize) -> Option<bool> {
-        Some(self.marked == Some(row))
+        (!self.blurred).then_some(self.marked == Some(row))
     }
 
     fn press(&mut self, handle: usize) -> Result<()> {
@@ -986,6 +989,8 @@ fn what_a_run_did_not_read_is_counted() {
     let told = |rows: &[&str], options: ChatsOptions, broken| {
         let mut app = App::new(same_title(rows), Manners::default(), 9);
         app.broken = broken;
+        // So that the numbers may be of unread messages.
+        app.blurred = true;
         let mut reader = Chats::new(&mut app, "line-test", options, Arc::default());
         let read = reader.read_all(|_| Ok(())).unwrap();
         (
