@@ -1130,6 +1130,31 @@ public final class SelfTest {
             check("a chat", first.title + first.members + first.last + first.day + first.unread, "Book club(1,234)see you (5)2026-12-20false");
             check("an unread chat", read.rows.get(1).unread, true);
             check("in reach", read.inReach(first) + " " + read.inReach(read.rows.get(2)), "true false");
+            Node quiet = part("View", "", 0, 925, 1008, 1078);
+            quiet.children.add(part("View", "", 37, 949, 145, 1057));
+            quiet.children.add(part("TextView", "Quiet", 176, 974, 480, 1029));
+            quiet.children.get(1).id = named == 1 ? "name" : "";
+            // The dot as LINE names it, which holds the number; then without its name.
+            Node dotted = chatRow(named == 1, "Band", 1078, false);
+            Node dot = part("View", "", 928, 1150, 972, 1194);
+            dot.id = "square_unread_count";
+            dot.children.add(part("TextView", "2", 940, 1155, 960, 1190));
+            dotted.children.add(dot);
+            // Cut off over its dot.
+            Node cut = part("View", "", 0, 1231, 1008, 1311);
+            cut.children.addAll(chatRow(named == 1, "Cut", 1231, false).children);
+            list.children.addAll(Arrays.asList(quiet, dotted, cut));
+            read = ChatList.of(screen, today);
+            check("all the chats", read.rows.size(), 6);
+            ChatList.Row silent = read.rows.get(3);
+            check("nothing told", silent.title + silent.unsure + silent.unread, "Quiettruefalse");
+            check("something told", first.unsure + " " + read.rows.get(4).unsure, "false false");
+            check("the dot has a name", read.rows.get(4).unread, true);
+            check("a row cut off", read.inReach(read.rows.get(5)) + " " + read.inReach(silent), "false true");
+            if (named == 0) {
+                dot.id = "";
+                check("the dot has none", ChatList.of(screen, today).rows.get(4).unread, true);
+            }
             tab.selected = false;
             check("another tab", ChatList.of(screen, today) == null, named == 0);
         }

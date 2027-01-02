@@ -2,6 +2,7 @@ package app.glacier.linebackuper;
 
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.regex.Pattern;
 
@@ -14,6 +15,8 @@ final class ChatList {
     private static final String LIST = "chat_list_recycler_view";
     private static final String TAB = "bnb_chat";
     private static final String TABS = "main_tab_container";
+    /** How the name of the dot of unread messages ends, where the newer list gives it one. */
+    private static final String UNREAD_MARK = "unread_count";
     private static final Pattern MEMBERS = Pattern.compile("^\\([\\d,.]+\\)$");
 
     /** A chat as its row tells of it. */
@@ -25,6 +28,9 @@ final class ChatList {
         LocalDate day;
         /** Whether something in it may be unread: such a chat is not opened. */
         boolean unread;
+        /** Whether the row shows neither a message nor a time: nothing tells then if it is unread. */
+        boolean unsure;
+        private boolean timed;
         double y;
         double height;
 
@@ -45,8 +51,19 @@ final class ChatList {
         return x + width / 2.0;
     }
 
-    /** Whether a finger can be put on the middle of this row. */
+    /**
+     * Whether a finger can be put on the middle of this row, and all of the row is in view: one
+     * that is cut off may show its time and not the dot under it.
+     */
     boolean inReach(Row row) {
+        List<Double> heights = new ArrayList<Double>();
+        for (Row one : rows) {
+            heights.add(one.height);
+        }
+        Collections.sort(heights);
+        if (row.height < heights.get(heights.size() / 2) * 0.95) {
+            return false;
+        }
         double middle = row.y + row.height / 2.0;
         return middle > top + 8.0 && middle < bottom - 8.0;
     }
@@ -108,7 +125,9 @@ final class ChatList {
         for (Node node : screen.walk()) {
             int rows = 0;
             for (Node child : node.children) {
-                rows += byPlaces(child, screen.width, LocalDate.MIN) == null ? 0 : 1;
+                // (A title alone may be of any list.)
+                Row row = byPlaces(child, screen.width, LocalDate.MIN);
+                rows += row == null || !row.timed ? 0 : 1;
             }
             if (rows > most) {
                 most = rows;
@@ -131,7 +150,7 @@ final class ChatList {
         row.y = node.y;
         row.height = node.height;
         for (Node part : node.walk()) {
-            if (part.id.equals("unread_message_count")) {
+            if (part.id.equals("unread_message_count") || part.id.endsWith(UNREAD_MARK)) {
                 row.unread = true;
             } else if (part.text.isEmpty()) {
                 continue;
@@ -142,15 +161,18 @@ final class ChatList {
             } else if (part.id.equals("last_message")) {
                 row.last = part.text;
             } else if (part.id.equals("date")) {
+                row.timed = true;
                 row.day = day(part.text, today);
             }
         }
+        row.unsure = !row.timed && row.last.isEmpty();
         return row.title.isEmpty() ? null : row;
     }
 
     /**
      * On the left the title, with the number of members after it, over the latest message; on the
-     * right when that came, over the number of the unread ones. Null for what is no such row.
+     * right when that came, over the number of the unread ones. A chat
+     * without a latest message has neither that nor a time. Null for what is no such row.
      */
     private static Row byPlaces(Node node, double wide, LocalDate today) {
         if (wide <= 0.0 || node.width < wide * 0.9 || !node.id.isEmpty()) {
@@ -170,14 +192,20 @@ final class ChatList {
                 title = by < 0.0 || by == 0.0 && part.y < title.y ? part : title;
             }
         }
-        if (when == null || title == null) {
+        if (title == null) {
             return null;
         }
         Row row = new Row();
         row.y = node.y;
         row.height = node.height;
         row.title = title.text;
-        row.day = day(when.text, today);
+        row.timed = when != null;
+        row.day = when == null ? null : day(when.text, today);
+        double under = when == null ? node.y : when.y;
+        for (Node part : node.walk()) {
+            // (Also what lies inside another part.)
+            row.unread |= part.id.endsWith(UNREAD_MARK);
+        }
         for (Node part : node.children) {
             if (part == title || part == when) {
                 continue;
@@ -186,7 +214,7 @@ final class ChatList {
             // Whatever stands under the time is taken for the sign of something unread: a chat
             // that is left alone without need is read another time, one that is opened is marked
             // as read.
-            if (part.x + part.width > right - wide * 0.06 && part.y >= when.y) {
+            if (part.x + part.width > right - wide * 0.06 && part.y >= under) {
                 row.unread = true;
             } else if (text && part.y < title.bottom() - 4.0 && MEMBERS.matcher(part.text.trim()).matches()) {
                 row.members = part.text;
@@ -194,6 +222,7 @@ final class ChatList {
                 row.last = part.text;
             }
         }
+        row.unsure = !row.timed && row.last.isEmpty();
         return row;
     }
 }

@@ -182,6 +182,7 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
     /** What became of the chats of a run. */
     private int read;
     private int unread;
+    private int unsure;
     private int notWhole;
     private int tooLong;
     private int notOpened;
@@ -194,6 +195,7 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
         Copy.clear(inbox);
         read = 0;
         unread = 0;
+        unsure = 0;
         notWhole = 0;
         tooLong = 0;
         notOpened = 0;
@@ -214,6 +216,8 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
                 State.seen(done.size());
                 if (row.unread) {
                     unread += 1;
+                } else if (row.unsure) {
+                    unsure += 1;
                 } else if (known.unchanged(row)) {
                     State.chatDone();
                 } else {
@@ -253,6 +257,9 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
                 "Chats read this time: " + read + ", with " + linesBefore + " messages and " + pictures + " pictures, of which " + photosLarge + " are photos as large as LINE shows them."));
         if (unread > 0) {
             all.append(Words.of("\n" + unread + " 個聊天有未讀訊息，沒有打開。", "\nChats with unread messages, which were not opened: " + unread + "."));
+        }
+        if (unsure > 0) {
+            all.append(Words.of("\n" + unsure + " 個聊天在清單上沒有顯示最新訊息與時間，不確定有沒有未讀，所以沒有打開。", "\nChats that show neither a latest message nor a time, so that it is not known whether they are unread, and were not opened: " + unsure + "."));
         }
         if (notWhole > 0) {
             all.append(Words.of("\n" + notWhole + " 個聊天沒有讀完整，下次會再讀。", "\nChats that could not be read as a whole and are read again next time: " + notWhole + "."));
@@ -337,7 +344,7 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
                 there = one;
             }
         }
-        if (there == null || there.unread || !now.inReach(there)) {
+        if (there == null || there.unread || there.unsure || !now.inReach(there)) {
             notOpened += 1;
             return false;
         }
