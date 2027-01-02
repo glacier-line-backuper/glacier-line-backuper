@@ -1,0 +1,4 @@
+build/
+debug.key
+debug.crt
+*.apk

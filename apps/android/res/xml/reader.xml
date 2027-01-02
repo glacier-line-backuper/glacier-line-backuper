@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What the service asks of Android: to see what is on screen with the names of its parts, to
+     take pictures of it, and to move a finger. It is told of LINE only. -->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="把 LINE 的聊天備份到這支手機。按下「開始」後，會逐一打開沒有未讀訊息的聊天、捲動並讀取，包含畫面上的圖片。不打字、不傳送，也不會打開有未讀訊息的聊天。 Backs up your LINE chats to this phone. Once you press Start it opens the chats without unread messages one by one, scrolls through them and reads them, pictures in view included. It never types or sends anything, and never opens a chat with unread messages."
+    android:accessibilityEventTypes="typeAllMask"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagIncludeNotImportantViews|flagReportViewIds"
+    android:notificationTimeout="0"
+    android:canRetrieveWindowContent="true"
+    android:canPerformGestures="true"
+    android:canTakeScreenshot="true"
+    android:packageNames="jp.naver.line.android" />

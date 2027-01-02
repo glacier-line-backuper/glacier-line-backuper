@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Written here as text; the build turns it into the form Android reads (tools/mkapk.py). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="app.glacier.linebackuper"
+    android:versionCode="1"
+    android:versionName="0.1.0-experimental">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <!-- The pages and the app's own server talk to each other over the phone's own address
+         (127.0.0.1): Android asks this permission for that too. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- To open LINE once a backup is started. -->
+    <queries>
+        <package android:name="jp.naver.line.android" />
+    </queries>
+    <!-- No copy of the backup to the cloud by Android itself. The server is a program of its own,
+         which Android lets run only from where it unpacks an app's libraries. -->
+    <application android:allowBackup="false" android:label="Glacier Line Backuper" android:icon="@drawable/icon"
+        android:extractNativeLibs="true" android:usesCleartextTraffic="true"
+        android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+        <activity android:name="app.glacier.linebackuper.MainActivity" android:exported="true"
+            android:launchMode="singleTask" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <service android:name="app.glacier.linebackuper.ReadService" android:label="Glacier Line Backuper"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE" android:exported="true">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice" android:resource="@xml/reader" />
+        </service>
+    </application>
+</manifest>
