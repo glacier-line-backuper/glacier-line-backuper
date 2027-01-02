@@ -22,7 +22,7 @@ license = "MIT OR AGPL-3.0-only"
 
 [workspace.dependencies]
 anyhow = "1.0"
-base64 = "0.22"
+base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 chromiumoxide = { version = "0.9", default-features = false }
 clap = { version = "4.5", features = ["derive", "env"] }
