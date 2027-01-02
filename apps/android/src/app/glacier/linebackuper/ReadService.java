@@ -249,7 +249,7 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
                 list = list();
             }
         }
-        return (stop ? Words.of("已停止，讀到的都保留了。", "Stopped. What was read is kept. ") : "") + sum();
+        return (stop ? Words.of("已停止。讀到的都保留了；讀到一半的那一天，下次再讀。", "Stopped. What was read is kept; a day read in part is read again next time. ") : "") + sum();
     }
 
     private String sum() {
@@ -287,7 +287,7 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
         while (true) {
             if (stop) {
                 // (Nothing more is pressed.)
-                throw new Ended(Words.of("已停止，讀到的都保留了。", "Stopped. What was read is kept. ") + sum());
+                throw new Ended(Words.of("已停止。讀到的都保留了；讀到一半的那一天，下次再讀。", "Stopped. What was read is kept; a day read in part is read again next time. ") + sum());
             }
             Node screen = look(true);
             if (screen == null || screen.children.isEmpty()) {
