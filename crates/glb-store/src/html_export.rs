@@ -401,6 +401,7 @@ fn render_keepsakes(html: &mut String, kept: &Keepsakes, mode: HtmlMediaMode<'_>
         html.push_str(r#"<div class="kept-items">"#);
         for item in items {
             let media = MediaAttachment {
+                more: Default::default(),
                 path: item.path.clone(),
                 mime: item.mime.clone(),
                 size: Some(item.size),

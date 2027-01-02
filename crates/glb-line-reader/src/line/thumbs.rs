@@ -178,6 +178,8 @@ pub(super) struct Found {
     pub(super) bytes: Vec<u8>,
     /// How many times as wide as high it is.
     pub(super) ratio: f64,
+    /// The photo or video itself and the ending for it, where the app has that, too.
+    pub(super) itself: Option<(Vec<u8>, &'static str)>,
 }
 
 /// Which of the files each of the pictures is, where that is certain.
@@ -240,8 +242,13 @@ pub struct Leftovers {
 pub struct Leftover {
     /// Its name in the folder of the transcripts.
     pub file: String,
+    /// The photo or video itself, likewise, where the app has that and nothing else brought it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub itself: Option<String>,
     /// Whether it is a picture of a message of the transcript.
     pub of_message: bool,
+    /// What it is known by in later runs, once it was stored.
+    pub mark: String,
 }
 
 /// The folders of thumbnails, and which of them are of a chat of the run.
@@ -323,11 +330,20 @@ fn folders_of(screen: &mut dyn Screen) -> Vec<Vec<Thumbnail>> {
     folders
 }
 
+/// A number worked out from which file it is, by which it is known in later runs. It is another
+/// one once the app has more of the photo than it had.
+fn mark_of(one: &Thumbnail) -> String {
+    let whole = one.whole.sent.or(one.whole.shown).unwrap_or(0);
+    let told = format!("{}/{}/{}/{whole}", one.folder, one.number, one.size);
+    crate::known::number_of(&told)
+}
+
 /// The chats of a run are read: what the app still has of theirs as thumbnails, in `out`, with
-/// those of no message that was read. Which message those are of is not known, nor of what day.
+/// those of no message that was read, but for those that were `taken` in an earlier run. Which message those are of is not known, nor of what day.
 pub(super) fn collect(
     screen: &mut dyn Screen,
     chats: &[ChatPictures],
+    taken: &BTreeSet<String>,
     out: &Path,
 ) -> Result<Collected> {
     let folders = folders_of(screen);
@@ -418,9 +434,10 @@ pub(super) fn collect(
             .filter(|hit| hit.folder == tied)
             .map(|hit| hit.number)
             .collect();
-        let mut files = Vec::new();
+        let mut files: Vec<Leftover> = Vec::new();
         let mut folder = folders[tied].clone();
         folder.reverse();
+        folder.retain(|one| !taken.contains(&mark_of(one)));
         for some in folder.chunks(AT_ONCE) {
             for (one, bytes) in some.iter().zip(screen.thumbnail_files(some)) {
                 // (What is no picture is not kept as one.)
@@ -431,9 +448,25 @@ pub(super) fn collect(
                 let file = format!("{stem}-thumb-{:06}.jpg", files.len() + 1);
                 std::fs::write(out.join(&file), bytes)
                     .with_context(|| format!("{file} could not be written"))?;
+                let of_message = of_messages.contains(&one.number);
+                // (That of a message that was read came with the message.)
+                let itself = (!of_message).then(|| screen.whole_file(one)).flatten();
+                let itself = match itself {
+                    Some(bytes) => crate::files::ending_of(&bytes)
+                        .map(|ending| {
+                            let whole = format!("{stem}-whole-{:06}.{ending}", files.len() + 1);
+                            std::fs::write(out.join(&whole), bytes)
+                                .with_context(|| format!("{whole} could not be written"))
+                                .map(|()| whole)
+                        })
+                        .transpose()?,
+                    None => None,
+                };
                 files.push(Leftover {
                     file,
-                    of_message: of_messages.contains(&one.number),
+                    itself,
+                    of_message,
+                    mark: mark_of(one),
                 });
             }
         }
@@ -446,6 +479,51 @@ pub(super) fn collect(
         });
     }
     Ok(collected)
+}
+
+/// The files LINE has, for one photo after another of the same chat.
+#[derive(Default)]
+pub(super) struct Shelf {
+    looked: bool,
+    folders: Vec<Vec<Thumbnail>>,
+    /// The newest few of each folder, until one of them tells the folder of the chat.
+    newest: Vec<File>,
+    of_chat: Vec<File>,
+}
+
+impl Shelf {
+    /// The photo itself and the ending for it, where it is certain which file it is.
+    pub(super) fn itself(
+        &mut self,
+        screen: &mut dyn Screen,
+        wanted: &Wanted,
+    ) -> Option<(Vec<u8>, &'static str)> {
+        if !self.looked {
+            self.looked = true;
+            self.folders = folders_of(screen);
+            self.folders.truncate(FOLDERS);
+            let any = |one: &Thumbnail| one.whole != Default::default();
+            if !self.folders.iter().flatten().any(any) {
+                self.folders.clear();
+            }
+            let newest = (self.folders.iter())
+                .flat_map(|folder| folder.iter().take(TO_KNOW_A_FOLDER).cloned());
+            self.newest = fetch(screen, newest.collect());
+        }
+        let found = |files: &[File]| {
+            let all: Vec<&File> = files.iter().collect();
+            lay(std::slice::from_ref(wanted), &all)[0]
+        };
+        if self.of_chat.is_empty() {
+            let name = self.newest[found(&self.newest)?].thumbnail.folder.clone();
+            let folder = self.folders.iter().find(|all| all[0].folder == name)?;
+            self.of_chat = fetch(screen, folder.iter().take(FILES).cloned().collect());
+            self.newest.clear();
+        }
+        let bytes = screen.whole_file(&self.of_chat[found(&self.of_chat)?].thumbnail)?;
+        let ending = crate::files::ending_of(&bytes)?;
+        Some((bytes, ending))
+    }
 }
 
 /// The files of these pictures of one chat, each where it is certain which it is.
@@ -484,9 +562,14 @@ pub(super) fn find(screen: &mut dyn Screen, wanted: &[Wanted]) -> Vec<Option<Fou
         .into_iter()
         .map(|at| {
             let file = &files[at?];
+            let itself = screen.whole_file(&file.thumbnail);
             Some(Found {
                 bytes: file.bytes.clone(),
                 ratio: file.width as f64 / file.height as f64,
+                itself: itself.and_then(|bytes| {
+                    let ending = crate::files::ending_of(&bytes)?;
+                    Some((bytes, ending))
+                }),
             })
         })
         .collect()
@@ -495,6 +578,7 @@ pub(super) fn find(screen: &mut dyn Screen, wanted: &[Wanted]) -> Vec<Option<Fou
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::Whole;
 
     /// A made-up file: patches of light whose place its number tells.
     fn file(number: u64, width: usize, height: usize) -> File {
@@ -510,6 +594,7 @@ mod tests {
                 folder: "c".to_string(),
                 number,
                 size: 1,
+                whole: Default::default(),
             },
             bytes: vec![number as u8],
             width,
@@ -682,6 +767,10 @@ mod tests {
                 folder: folder.to_string(),
                 number: *number,
                 size: made_up(*picture).len() as u64,
+                whole: Whole {
+                    shown: matches!(number, 4 | 5 | 30).then_some(32),
+                    sent: None,
+                },
             };
             self.held.iter().map(told).collect()
         }
@@ -695,6 +784,14 @@ mod tests {
             };
             wanted.iter().map(of).collect()
         }
+        fn whole_file(&mut self, of: &Thumbnail) -> Option<Vec<u8>> {
+            // (Nobody but LINE can read what it has of 5.)
+            match of.number {
+                4 | 30 => Some(b"\x89PNG\r\n\x1a\n and so on".to_vec()),
+                5 => Some(vec![7; 32]),
+                _ => None,
+            }
+        }
     }
 
     /// A chat that showed these pictures, each on a day.
@@ -704,6 +801,7 @@ mod tests {
                 folder: String::new(),
                 number: 0,
                 size: 0,
+                whole: Default::default(),
             };
             let file = File::read(thumbnail, made_up(*picture)).unwrap();
             Pictured {
@@ -716,6 +814,25 @@ mod tests {
             title: "讀書會".to_string(),
             pictures: pictures.collect(),
         }
+    }
+
+    #[test]
+    fn a_photo_the_app_has_as_a_file_need_not_be_opened() {
+        let mut device = Device {
+            held: vec![
+                ("mine", 30, 3),
+                ("mine", 4, 4),
+                ("mine", 5, 5),
+                ("whose", 41, 7),
+            ],
+        };
+        let of = chat("", &[(3, 1), (4, 1), (5, 1), (7, 1), (6, 1)]);
+        let mut shelf = Shelf::default();
+        let mut itself = |at: usize| shelf.itself(&mut device, &of.pictures[at].wanted);
+        assert!(itself(0).is_some_and(|(_, ending)| ending == "png"));
+        assert!(itself(1).is_some());
+        // One that only LINE can read, one of another chat, and one there is no file of.
+        assert!((2..5).all(|at| itself(at).is_none()));
     }
 
     #[test]
@@ -738,7 +855,7 @@ mod tests {
         ];
         let out = tempfile::tempdir().unwrap();
         let read = |device: &mut Device| {
-            let all = collect(device, &chats, out.path()).unwrap();
+            let all = collect(device, &chats, &BTreeSet::new(), out.path()).unwrap();
             assert_eq!((all.folders, all.left_out, all.chats.len()), (2, 1, 1));
             let of = &all.chats[0];
             assert_eq!(of.transcript, "chat-0001.json");
@@ -748,6 +865,15 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let first = read(&mut device);
+        // The photo itself comes along where the app has it, but for those of a message.
+        let all = collect(&mut device, &chats, &BTreeSet::new(), out.path()).unwrap();
+        let itself = |at: usize| all.chats[0].files[at].itself.as_deref();
+        assert_eq!(itself(0), Some("chat-0001-whole-000001.png"));
+        assert!((1..5).all(|at| itself(at).is_none()));
+        // What was stored is not brought again.
+        let taken = (all.chats[0].files[..3].iter().map(|one| one.mark.clone())).collect();
+        let left = collect(&mut device, &chats, &taken, out.path()).unwrap();
+        assert_eq!(left.chats[0].files.len(), 2);
         let told = |all: &[(u8, bool)]| -> Vec<(Vec<u8>, bool)> {
             all.iter().map(|(n, of)| (made_up(*n), *of)).collect()
         };
@@ -762,7 +888,7 @@ mod tests {
             chat("chat-0001.json", &[(1, 1), (2, 2), (3, 3)]),
             chat("chat-0002.json", &[(6, 1), (5, 2)]),
         ];
-        let none = collect(&mut device, &chats, out.path()).unwrap();
+        let none = collect(&mut device, &chats, &BTreeSet::new(), out.path()).unwrap();
         assert_eq!((none.folders, none.left_out, none.chats.len()), (2, 2, 0));
     }
 }

@@ -25,6 +25,13 @@ pub const THUMBNAILS_ALBUM: &str = "LINE 留下的縮圖（不知道屬於哪則
 
 pub(crate) const KEEPSAKES_FILE: &str = "keepsakes.json";
 
+/// A thumbnail LINE still has, of a message nobody knows, and the photo or video itself where
+/// LINE has that.
+pub struct LeftFile {
+    pub file: KeepsakeFile,
+    pub itself: Option<KeepsakeFile>,
+}
+
 /// A file of an album or a note as it comes in.
 pub struct KeepsakeFile {
     pub filename: String,
@@ -142,11 +149,12 @@ impl BackupStore {
     /// Keep the thumbnails LINE still has of a chat and of which nothing tells the message, as an
     /// album in the order they come in. Those `of_messages` are only noted, so that they do not
     /// get in later either, and what a message of the chat has as its file is not added again.
-    /// What LINE has no more stays. Returns how many are new.
+    /// Where LINE has the photo or video itself, that is kept in place of the thumbnail, also of
+    /// one kept before. What LINE has no more stays. Returns how many are new.
     pub fn keep_thumbnails(
         &self,
         chat_id: &str,
-        files: Vec<KeepsakeFile>,
+        files: Vec<LeftFile>,
         of_messages: &[Vec<u8>],
         now: DateTime<FixedOffset>,
     ) -> Result<usize> {
@@ -163,10 +171,15 @@ impl BackupStore {
                     kept.thumbnails_of_messages.push(sum);
                 }
             }
-            let files: Vec<KeepsakeFile> = (files.into_iter())
-                .filter(|file| {
-                    let sum = sha256_hex(&file.bytes);
-                    !file.bytes.is_empty() && !noted.contains(&sum) && !attached.contains(&sum)
+            let is_had = |file: &KeepsakeFile| {
+                let sum = sha256_hex(&file.bytes);
+                noted.contains(&sum) || attached.contains(&sum)
+            };
+            let files: Vec<LeftFile> = (files.into_iter())
+                .filter(|one| {
+                    !one.file.bytes.is_empty()
+                        && !is_had(&one.file)
+                        && !one.itself.as_ref().is_some_and(is_had)
                 })
                 .collect();
             if files.is_empty() {
@@ -178,7 +191,24 @@ impl BackupStore {
             let album = &mut kept.albums[at];
             let before = album.items.len();
             let folder = format!("media/albums/{}", album.id);
-            store.keep_items(dir, &folder, &mut album.items, files, now)?;
+            for LeftFile { file, itself } in files {
+                let Some(itself) = itself.filter(|itself| !itself.bytes.is_empty()) else {
+                    store.keep_items(dir, &folder, &mut album.items, vec![file], now)?;
+                    continue;
+                };
+                let small = sha256_hex(&file.bytes);
+                let had = album.items.iter().position(|item| item.sha256 == small);
+                let end = album.items.len();
+                store.keep_items(dir, &folder, &mut album.items, vec![itself], now)?;
+                if let Some(had) = had
+                    && album.items.len() > end
+                {
+                    // It takes the place of its thumbnail.
+                    let item = album.items.pop().expect("just added");
+                    let small = std::mem::replace(&mut album.items[had], item);
+                    let _ = std::fs::remove_file(dir.join(small.path));
+                }
+            }
             album.read_at = now;
             Ok(album.items.len() - before)
         })

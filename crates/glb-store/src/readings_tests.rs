@@ -30,6 +30,7 @@ pub(super) fn read(
 ) -> MessageRecord {
     let kind = MessageType::from_placeholder(text).unwrap_or(MessageType::Text);
     MessageRecord {
+        more: Default::default(),
         format_version: FORMAT_VERSION,
         id: format!("msg_read_{id}"),
         chat_id: CHAT.into(),
@@ -93,6 +94,7 @@ pub(super) fn from_the_window() -> Vec<MessageRecord> {
 
 pub(super) fn info() -> ChatInfo {
     ChatInfo {
+        more: Default::default(),
         chat_id: CHAT.into(),
         title: "週末爬山小隊".into(),
         is_group: true,
@@ -341,6 +343,7 @@ fn quotation_marks_version_0_2_0_kept_are_mended_by_the_same_export() {
     store.delete_chat(CHAT).unwrap();
     let bare = from_the_window()[0].clone();
     let message = |id: &str, time: &str, text: &str| MessageRecord {
+        more: Default::default(),
         id: id.into(),
         timestamp: at(time),
         text: Some(text.into()),
@@ -510,4 +513,47 @@ fn another_chat_of_the_same_name_is_not_mixed_in() {
     let out = store.ingest_history_backfill(info(), other).unwrap();
     assert!(out.result.left_out_count > 20, "{:?}", out.result);
     assert_eq!(all(&store).len(), 9);
+}
+
+/// Fields this version does not know, as a newer one or another program may have written them.
+#[test]
+fn what_is_not_known_stays_when_a_file_is_written_again() {
+    let (dir, store) = old_backup("plain");
+    let backup = dir.path().join("backup");
+    let chat = store.chat_dir(CHAT);
+    let messages = chat.join("messages.jsonl");
+    let with_more = |line: &str| {
+        let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
+        value["of_later"] = serde_json::json!({ "kept": [1, "二"] });
+        if value["media"].is_object() {
+            value["media"]["of_later"] = serde_json::json!(true);
+        }
+        value.to_string()
+    };
+    let lines = std::fs::read_to_string(&messages).unwrap();
+    let count = lines.lines().count();
+    let lines: Vec<String> = lines.lines().map(with_more).collect();
+    std::fs::write(&messages, lines.join("\n") + "\n").unwrap();
+    for file in [chat.join("chat.json"), backup.join("manifest.json")] {
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, with_more(&text)).unwrap();
+    }
+
+    store
+        .ingest_with_mapping(info(), from_the_window())
+        .unwrap();
+    let all = store.read_messages_jsonl_on_disk(CHAT).unwrap();
+    store.delete_messages(CHAT, &[all[0].id.clone()]).unwrap();
+
+    let after = std::fs::read_to_string(&messages).unwrap();
+    assert!(after.lines().count() > count);
+    let kept = after
+        .lines()
+        .filter(|l| l.contains("\"of_later\":{\"kept\":[1,\"二\"]}"));
+    assert_eq!(kept.count(), count);
+    for file in [chat.join("chat.json"), backup.join("manifest.json")] {
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(value["of_later"]["kept"][1], "二", "{}", file.display());
+    }
 }

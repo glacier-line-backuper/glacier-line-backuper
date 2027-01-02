@@ -298,6 +298,7 @@ pub fn parse_line_txt(
         let id_hex: String = id_digest[..10].iter().map(|b| format!("{b:02x}")).collect();
 
         messages.push(MessageRecord {
+            more: Default::default(),
             format_version: FORMAT_VERSION,
             id: format!("msg_txt_{id_hex}"),
             chat_id: chat_id.clone(),
@@ -324,6 +325,7 @@ pub fn parse_line_txt(
 
     Ok(ParsedTxtChat {
         chat: ChatInfo {
+            more: Default::default(),
             chat_id,
             title: resolved_title,
             is_group,

@@ -678,7 +678,12 @@ impl<'a> Chats<'a> {
     /// The thumbnails the app keeps as files of the chats this run read, whose pictures are
     /// `chats`, put into the folder of the transcripts.
     pub fn thumbnails_kept(&mut self, chats: &[super::ChatPictures]) -> Result<super::Collected> {
-        super::thumbs::collect(self.screen, chats, &self.options.folder)
+        // (Written by whoever stores them, as only that one knows which were.)
+        let taken = (self.options.known.as_ref())
+            .and_then(|known| std::fs::read_to_string(known.with_extension("taken")).ok())
+            .map(|marks| marks.lines().map(str::to_string).collect())
+            .unwrap_or_default();
+        super::thumbs::collect(self.screen, chats, &taken, &self.options.folder)
     }
 
     /// What ended the run.
@@ -2077,6 +2082,7 @@ impl<'a> Chats<'a> {
 
     fn open_again(&mut self, row: &ChatRow) -> Result<()> {
         let mut before: Vec<String> = Vec::new();
+        let mut all_seen = false;
         loop {
             let list = self.show_chat_list()?;
             let rows = self.chat_rows(list)?;
@@ -2100,7 +2106,14 @@ impl<'a> Chats<'a> {
             }
             let labels: Vec<String> = rows.into_iter().map(|row| row.label).collect();
             if labels == before || !self.move_chats(list, -(list.height * 0.7))? {
-                anyhow::bail!("a chat was not found again in the list of chats");
+                if all_seen {
+                    anyhow::bail!("a chat was not found again in the list of chats");
+                }
+                // It may stand above where the search began.
+                all_seen = true;
+                before.clear();
+                self.begin_at_first_chat()?;
+                continue;
             }
             before = labels;
         }

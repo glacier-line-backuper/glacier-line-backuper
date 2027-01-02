@@ -757,7 +757,18 @@ mod tests {
             "[0,619][1008,2079]",
             &[
                 row("Book club", 619, ""),
-                row("Choir", 772, &text("3", "[930,852][972,892]")),
+                row(
+                    "Choir",
+                    772,
+                    // (The number lies in the green dot, as LINE has it.)
+                    &node(
+                        "",
+                        "View",
+                        "",
+                        "[928,844][972,888]",
+                        &text("3", "[935,851][965,881]"),
+                    ),
+                ),
             ]
             .concat(),
         );

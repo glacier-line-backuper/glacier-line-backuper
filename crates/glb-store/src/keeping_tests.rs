@@ -31,6 +31,7 @@ fn new_store() -> (tempfile::TempDir, BackupStore) {
 
 fn chat(id: &str, title: &str) -> ChatInfo {
     ChatInfo {
+        more: Default::default(),
         chat_id: id.into(),
         title: title.into(),
         ..info()
@@ -115,6 +116,7 @@ fn photos_from_the_trash_do_not_hide_behind_others_of_the_same_name() {
     let photo = |id, time: &str, shade: u8| {
         let mut m = read(id, time, "Amy", "[照片]", window());
         m.media = Some(MediaAttachment {
+            more: Default::default(),
             path: "media/2024/03/1_photo.png".into(),
             mime: Some("image/png".into()),
             size: Some(48),

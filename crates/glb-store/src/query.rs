@@ -76,6 +76,7 @@ impl BackupStore {
                 [chat_id],
                 |row| {
                     Ok(ChatInfo {
+                        more: Default::default(),
                         chat_id: row.get(0)?,
                         title: row.get(1)?,
                         is_group: row.get(2)?,
@@ -93,6 +94,7 @@ impl BackupStore {
         {
             info.line_room_mid = on_disk.line_room_mid;
             info.previous_titles = on_disk.previous_titles;
+            info.more = on_disk.more;
         }
         Ok(chat)
     }

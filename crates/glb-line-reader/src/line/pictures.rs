@@ -4,7 +4,7 @@
 //! pictured there. What LINE saves itself takes the place of either.
 
 use super::chats::stands_for;
-use super::thumbs::{self, Looks, Pictured, Wanted};
+use super::thumbs::{self, Looks, Pictured, Shelf, Wanted};
 use super::{Entry, Line, Media, Seen};
 use crate::keep::Shown;
 use crate::ui::{Frame, InView, Opened, Screen};
@@ -34,6 +34,8 @@ struct Had {
     asked: bool,
     /// Whether it is as the viewer showed it.
     large: bool,
+    /// Whether it is the photo or video itself.
+    whole: bool,
     /// What one photo or video looks like in the chat, and how many times as wide as high it is
     /// there, by which the file LINE keeps of it is known.
     looks: Option<(Looks, f64)>,
@@ -47,6 +49,10 @@ pub(super) struct Pictures {
     files: usize,
     /// How many photos may still be opened in the viewer.
     left: usize,
+    /// Whether one was, and the files LINE has, which are looked at from the second photo on:
+    /// that takes about as long as to open one.
+    opened: bool,
+    shelf: Shelf,
     failed: usize,
     /// How far the list may be moved at most so that what is in view only in part now will be
     /// there as a whole.
@@ -114,6 +120,8 @@ impl Pictures {
             had: Vec::new(),
             files: 0,
             left: opened,
+            opened: false,
+            shelf: Shelf::default(),
             failed: 0,
             most: None,
             took: Duration::ZERO,
@@ -129,6 +137,21 @@ impl Pictures {
         std::fs::write(&file, png)
             .with_context(|| format!("{} could not be written", file.display()))?;
         Ok(file)
+    }
+
+    /// The photo or video itself takes the place of the picture that was had of it.
+    fn take_itself(&mut self, at: usize, (bytes, ending): (Vec<u8>, &str)) -> bool {
+        self.files += 1;
+        let file = format!("{}-picture-{:05}.{ending}", self.name, self.files);
+        let file = self.folder.join(file);
+        let written = std::fs::write(&file, bytes).is_ok();
+        if written {
+            let had = &mut self.had[at];
+            let _ = std::fs::remove_file(&had.file);
+            (had.file, had.whole) = (file, true);
+            (had.clear, had.asked) = (true, true);
+        }
+        written
     }
 
     /// Take what the latest look at the list shows and was not had yet. `rows` are the rows of
@@ -239,6 +262,7 @@ impl Pictures {
                             clear,
                             asked: !one.opens,
                             large: false,
+                            whole: false,
                             looks,
                         }),
                     }
@@ -264,6 +288,20 @@ impl Pictures {
                 continue;
             }
             self.had[at].asked = true;
+            if std::mem::replace(&mut self.opened, true)
+                && let Some((looks, ratio)) = self.had[at].looks.clone()
+            {
+                let video = false;
+                let wanted = Wanted {
+                    looks,
+                    ratio,
+                    video,
+                };
+                if let Some(itself) = self.shelf.itself(screen, &wanted) {
+                    self.take_itself(at, itself);
+                    continue;
+                }
+            }
             let opened = screen.photo_opened(frame).inspect_err(|_| self.left = 0)?;
             match opened {
                 Opened::Photo(large) => {
@@ -302,15 +340,15 @@ impl Pictures {
         self.most.map_or(asked, |most| asked.min(most.floor()))
     }
 
-    /// The chat is read: where LINE keeps a file of a picture that shows more than the chat does
-    /// (a video without the sign to play it, a photo the chat shows only a part of), that is
-    /// taken.
+    /// The chat is read: where LINE has the photo or video itself as a file, that is taken, and
+    /// otherwise the small file it keeps of a picture where that shows more than the chat does
+    /// (a video without the sign to play it, a photo the chat shows only a part of).
     pub(super) fn take_files(&mut self, screen: &mut dyn Screen) {
         let (at, wanted): (Vec<usize>, Vec<Wanted>) = self
             .had
             .iter()
             .enumerate()
-            .filter(|(_, had)| !had.large)
+            .filter(|(_, had)| !had.whole)
             .filter_map(|(at, had)| {
                 let (looks, ratio) = had.looks.clone()?;
                 let video = had.kind == "video";
@@ -325,12 +363,19 @@ impl Pictures {
             })
             .unzip();
         let found = thumbs::find(screen, &wanted);
-        let (mut known, mut taken) = (0, 0);
+        let (mut known, mut taken, mut itself) = (0, 0, 0);
         for ((at, wanted), found) in at.iter().zip(&wanted).zip(found) {
             let Some(found) = found else { continue };
             known += 1;
+            if found
+                .itself
+                .is_some_and(|itself| self.take_itself(*at, itself))
+            {
+                itself += 1;
+                continue;
+            }
             let whole = (found.ratio / wanted.ratio - 1.0).abs() > 0.05;
-            if !(wanted.video || whole) {
+            if self.had[*at].large || !(wanted.video || whole) {
                 continue;
             }
             self.files += 1;
@@ -344,7 +389,8 @@ impl Pictures {
         }
         if std::env::var_os("GLB_READER_TRACE").is_some() {
             eprintln!(
-                "pictures: of {} looked for, {known} have a file, {taken} taken",
+                "pictures: of {} looked for, {known} have a file, {itself} the \
+                 photo itself, {taken} a small one taken",
                 wanted.len()
             );
         }
@@ -388,7 +434,7 @@ impl Pictures {
                         file: file.into_owned(),
                         kind: had.kind,
                         name: None,
-                        preview: true,
+                        preview: !had.whole,
                     });
                 }
                 _ => {

@@ -22,7 +22,7 @@ pub use archive::{
 };
 pub use canonical::{atomic_write, sanitize_filename, sanitize_path_segment};
 pub use data_export::{DataExportFormat, DateRange};
-pub use keepsakes::{AlbumRead, KeepsakeFile, NoteRead, THUMBNAILS_ALBUM};
+pub use keepsakes::{AlbumRead, KeepsakeFile, LeftFile, NoteRead, THUMBNAILS_ALBUM};
 pub use media::MediaUpload;
 pub use query::{MessageWindow, SearchFilter};
 pub use readings::ChatMatch;
@@ -1251,12 +1251,14 @@ fn init_backup_dir(backup_dir: &Path, edition: Edition, cipher: &VaultCipher) ->
 
 /// Record the time of the latest change, keeping the other manifest fields.
 fn touch_manifest(path: &Path, edition: Edition, cipher: &VaultCipher) -> Result<()> {
-    let account_name = cipher
+    let (account_name, more) = cipher
         .read_file(path)
         .ok()
         .and_then(|raw| serde_json::from_slice::<BackupManifest>(&raw).ok())
-        .and_then(|m| m.account_name);
+        .map(|m| (m.account_name, m.more))
+        .unwrap_or_default();
     let manifest = BackupManifest {
+        more,
         format_version: FORMAT_VERSION,
         edition,
         account_name,
@@ -1296,6 +1298,7 @@ fn recover_chat_info(dir: &Path, messages: &[MessageRecord]) -> ChatInfo {
         .map(|m| (m.sender.display_name.as_str(), &m.sender))
         .collect();
     ChatInfo {
+        more: Default::default(),
         chat_id: messages
             .first()
             .map_or_else(|| dir_name.clone(), |m| m.chat_id.clone()),
@@ -1326,6 +1329,8 @@ fn merge_chat_info(existing: ChatInfo, incoming: ChatInfo) -> ChatInfo {
             .or_insert(m);
     }
 
+    let mut more = existing.more;
+    more.extend(incoming.more);
     let mut previous_titles = existing.previous_titles;
     for p in incoming.previous_titles {
         if !previous_titles.iter().any(|t| t == &p) && p.trim() != incoming.title.trim() {
@@ -1340,6 +1345,7 @@ fn merge_chat_info(existing: ChatInfo, incoming: ChatInfo) -> ChatInfo {
     }
 
     ChatInfo {
+        more,
         chat_id: existing.chat_id,
         title: incoming.title,
         is_group: existing.is_group || incoming.is_group || members.len() > 2,

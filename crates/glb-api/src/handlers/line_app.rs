@@ -468,6 +468,10 @@ fn kept_folder(state: &AppState, device: LineAppDevice) -> Option<PathBuf> {
     )
 }
 
+fn taken_path(state: &AppState, device: LineAppDevice) -> PathBuf {
+    known_path(state, device).with_extension("taken")
+}
+
 fn known_path(state: &AppState, device: LineAppDevice) -> PathBuf {
     state.store().index_path().with_file_name(match device {
         LineAppDevice::Computer => "line-app-known.json",
@@ -479,6 +483,7 @@ fn known_path(state: &AppState, device: LineAppDevice) -> PathBuf {
 pub(super) async fn forget_what_was_read(state: &AppState) {
     for device in [LineAppDevice::Computer, LineAppDevice::Android] {
         let _ = tokio::fs::remove_file(known_path(state, device)).await;
+        let _ = tokio::fs::remove_file(taken_path(state, device)).await;
     }
 }
 
@@ -654,7 +659,8 @@ async fn run_device(
                 // (None for a chat that is not to be backed up.)
                 let chat = event.transcript.as_ref().and_then(|name| handed.get(name));
                 let Some(chat) = chat else { continue };
-                match take_thumbnails(state, &folder, &event, chat).await {
+                let taken = taken_path(state, device);
+                match take_thumbnails(state, &folder, &event, chat, &taken).await {
                     Ok(added) => {
                         let mut status = line_app.lock();
                         status.run.get_or_insert_with(Run::default).files_added += added;
@@ -785,6 +791,7 @@ async fn run_device(
     // there is in this backup: it was removed here, or the backup is another one.
     if failed || not_met || !heard_out {
         let _ = tokio::fs::remove_file(known_path(state, device)).await;
+        let _ = tokio::fs::remove_file(taken_path(state, device)).await;
     }
     // Chats were read to the end of the run and all taken in: this LINE can be read.
     let went_well = outcome.is_ok()

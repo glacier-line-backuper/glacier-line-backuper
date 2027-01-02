@@ -1043,7 +1043,7 @@ chat() {
 if [ -f HERE/finish ]; then
   cp HERE/t3.json "$out/t3.json"; cp HERE/t3.json "$out/t3-again.json"
   for n in 1 2 3; do [ -f HERE/thumb-$n ] && cp HERE/thumb-$n "$out/t3-thumb-$n.jpg"; done
-  printf '{"format":"glb-line-thumbnails/1","files":[{"file":"t3-thumb-1.jpg","of_message":true},{"file":"t3-thumb-2.jpg","of_message":false},{"file":"t3-thumb-3.jpg","of_message":false}]}' > "$out/thumbnails.json"
+  printf '{"format":"glb-line-thumbnails/1","files":[{"file":"t3-thumb-1.jpg","of_message":true},{"file":"t3-thumb-2.jpg","of_message":false,"mark":"m2"},{"file":"t3-thumb-3.jpg","of_message":false}]}' > "$out/thumbnails.json"
   echo known > "$state"
   cat HERE/finish; exit 0
 fi
@@ -1277,6 +1277,9 @@ exit 1
         let here = kept["albums"].as_array().unwrap().iter();
         let here: usize = here.map(|a| a["items"].as_array().unwrap().len()).sum();
         assert_eq!(here, items);
+        // The reader is told which of them it need not bring again.
+        let marks = std::fs::read_to_string(known.with_extension("taken"));
+        assert_eq!(marks.is_ok_and(|marks| marks.contains("m2\n")), items > 0);
     }
     let finished = format!("{}\n{}\n", chat("t3"), r#"{"event":"finished","chats":1}"#);
     std::fs::write(folder.join("finish"), finished).unwrap();
@@ -1307,7 +1310,7 @@ exit 1
         .post("/api/system/backup-dir", json!({ "backup_dir": elsewhere }))
         .await;
     assert_eq!(moved.status(), StatusCode::OK);
-    assert!(!known.exists());
+    assert!(!known.exists() && !known.with_extension("taken").exists());
 }
 
 #[tokio::test]

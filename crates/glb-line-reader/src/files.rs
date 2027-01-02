@@ -28,6 +28,24 @@ pub const FOLDER: &str = "/data/data/jp.naver.line.android/databases";
 /// `.thumb` for the small picture shown in the chat.
 pub const MEDIA_FOLDER: &str = "/sdcard/Android/data/jp.naver.line.android/files/chats";
 
+/// The ending for a file of a photo or video, by how it begins. `None` for what is neither: LINE
+/// has files of its own there, too, which nobody but LINE can read.
+pub fn ending_of(bytes: &[u8]) -> Option<&'static str> {
+    let brand = bytes.get(4..12).and_then(|b| b.strip_prefix(b"ftyp"));
+    Some(match bytes {
+        [0xff, 0xd8, 0xff, ..] => "jpg",
+        _ if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => "png",
+        _ if bytes.starts_with(b"GIF8") => "gif",
+        _ if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") => "webp",
+        _ => match brand? {
+            b"heic" | b"heix" | b"mif1" | b"msf1" => "heic",
+            b"qt  " => "mov",
+            b"M4A " | b"M4B " => return None,
+            _ => "mp4",
+        },
+    })
+}
+
 fn open(folder: &Path, name: &str) -> Result<Option<Connection>> {
     let path = folder.join(name);
     if !path.metadata().is_ok_and(|m| m.len() > 0) {
