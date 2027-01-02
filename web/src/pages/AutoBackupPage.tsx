@@ -6,21 +6,25 @@ import { NoticeCard } from '../components/collector/NoticeCard';
 import { RestartCard } from '../components/collector/RestartCard';
 import { SessionCard } from "../components/collector/SessionCard";
 import { SourceCard } from "../components/collector/SourceCard";
+import { PhoneCard } from "../components/PhoneCard";
 import { useApp } from "../AppContext";
 import { CollectorController } from "../hooks/useCollector";
 import { LineAppController } from "../hooks/useLineApp";
+import { PhoneController } from "../hooks/usePhone";
 import { formatTimestamp } from "../lib/format";
 import { gapsToShow, sourcesOf } from "../lib/sources";
 
 export function AutoBackupPage({
   collectorCtl,
   lineApp,
+  phone,
   onRetryGap,
   onDismissGap,
   onOpenImport,
 }: {
   collectorCtl: CollectorController;
   lineApp: LineAppController;
+  phone: PhoneController | null;
   onRetryGap: (chatId: string) => void;
   onDismissGap: (chatId: string, afterTimestamp: string) => void;
   onOpenImport: () => void;
@@ -34,6 +38,15 @@ export function AutoBackupPage({
   const sources = sourcesOf(collector?.config);
   const fromLineApp = sources.includes("line_app");
   const fromChrome = sources.includes("chrome_extension");
+  // The phone reads LINE itself: there is no other device and no other way to choose.
+  if (phone) {
+    return (
+      <div className="page-wrap">
+        <h1 className="page-title">{t.phoneTitle}</h1>
+        <PhoneCard phone={phone} whole />
+      </div>
+    );
+  }
   return (
     <div className="page-wrap">
       <h1 className="page-title">{t.autoTitle}</h1>

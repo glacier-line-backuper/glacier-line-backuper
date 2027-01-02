@@ -3,12 +3,14 @@ import { useEffect } from 'react';
 import { buildMediaUrl } from '../api';
 import { useApp } from '../AppContext';
 import { saveMedia } from '../lib/download';
+import { BACK_RANK, useBack } from '../lib/back';
 import { MediaRef } from '../lib/media';
 
 export function Lightbox({ item, onClose }: { item: MediaRef; onClose: () => void }) {
   const { t, download, openChat } = useApp();
   const url = buildMediaUrl(item.chatId, item.path);
 
+  useBack(BACK_RANK.picture, true, onClose);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();

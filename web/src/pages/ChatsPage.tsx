@@ -16,8 +16,10 @@ import { Cabinet } from '../components/Cabinet';
 import { ChatList } from '../components/ChatList';
 import { ChatToolbar } from '../components/ChatToolbar';
 import { MessageList, ReplyJumpTarget } from '../components/MessageList';
+import { Tab, tabLabel } from '../components/Sidebar';
 import { SelfNames } from '../hooks/useSelfNames';
 import { useStoredState } from '../hooks/useStoredState';
+import { BACK_RANK, useBack } from '../lib/back';
 import { errorMessage, formatTimestamp } from '../lib/format';
 import type { KeptTarget } from '../lib/keepsakes';
 import { readBackNote, methodsOf, ReadingView } from '../lib/readings';
@@ -55,6 +57,9 @@ type PendingScroll =
 interface ChatsPageProps {
   chats: ChatSummary[];
   target: ChatTarget | null;
+  /** The page the chat was opened from: back leads there, not to the list. */
+  cameFrom: Tab | null;
+  onLeaveChat: () => void;
   avatarIds: string[];
   gaps: BackupGap[];
   historyGaps: HistoryGap[];
@@ -75,6 +80,8 @@ interface ChatsPageProps {
 export function ChatsPage({
   chats,
   target,
+  cameFrom,
+  onLeaveChat,
   avatarIds,
   gaps,
   historyGaps,
@@ -123,6 +130,13 @@ export function ChatsPage({
       stale = true;
     };
   }, [openChatId, refreshKey]);
+  const leaveChat = () => {
+    setMobilePane('list');
+    onLeaveChat();
+  };
+  useBack(BACK_RANK.chat, mobilePane === 'chat', leaveChat);
+  useBack(BACK_RANK.panel, mobilePane === 'chat' && showCabinet, () => setShowCabinet(false));
+  useBack(BACK_RANK.picking, selectedIds !== null, () => setSelectedIds(null));
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pendingScroll = useRef<PendingScroll | null>(null);
   const attachInputRef = useRef<HTMLInputElement | null>(null);
@@ -409,7 +423,8 @@ export function ChatsPage({
               onDelete={deleteChat}
               selecting={selectedIds !== null}
               onToggleSelecting={() => setSelectedIds((prev) => (prev ? null : new Set()))}
-              onMobileBack={() => setMobilePane('list')}
+              onMobileBack={leaveChat}
+              backLabel={cameFrom ? `← ${tabLabel(cameFrom, t)}` : t.mobileBackToList}
               view={view}
               onView={setChosenView}
               methods={methods}
