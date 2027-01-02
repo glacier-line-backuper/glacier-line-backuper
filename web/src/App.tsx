@@ -25,7 +25,8 @@ import { useLineApp } from './hooks/useLineApp';
 import { useSelfNames } from './hooks/useSelfNames';
 import { usePhone } from './hooks/usePhone';
 import { useStoredState } from './hooks/useStoredState';
-import { Locale, messages } from './i18n';
+import { Locale, messagesFor } from './i18n';
+import { phoneBridge } from './lib/phone';
 import { BACK_RANK, useBack } from './lib/back';
 import { errorMessage } from './lib/format';
 import type { KeptTarget } from './lib/keepsakes';
@@ -45,7 +46,7 @@ export function App() {
   const [locale, setLocale] = useStoredState<Locale>('glb.locale', 'zh-TW');
   const [themeMode, setThemeMode] = useStoredState<ThemeMode>('glb.theme', 'system');
   const [onboarded, setOnboarded] = useStoredState('glb.onboarded', '');
-  const t = messages[locale] ?? messages['zh-TW'];
+  const t = messagesFor(locale, phoneBridge() !== null);
 
   const [access, setAccess] = useState<'checking' | 'locked' | 'open'>('checking');
   const [encryption, setEncryption] = useState<EncryptionStatus | null>(null);

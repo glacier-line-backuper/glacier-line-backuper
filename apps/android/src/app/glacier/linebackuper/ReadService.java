@@ -349,6 +349,11 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
             notOpened += 1;
             return false;
         }
+        // LINE may name its parts anew and the mark then be overlooked.
+        if (drawsUnread(now, there)) {
+            unread += 1;
+            return false;
+        }
         title = null;
         tap(now.middle(), there.y + there.height / 2.0);
         for (int tries = 0; tries < 24 && !stop; tries++) {
@@ -362,6 +367,29 @@ public final class ReadService extends AccessibilityService implements Reader.Sc
         }
         notOpened += stop ? 0 : 1;
         return false;
+    }
+
+    /** Whether the picture of a row shows the mark of unread messages, on Android 14 and later. */
+    private boolean drawsUnread(ChatList list, ChatList.Row row) throws InterruptedException {
+        // (Before that a picture of LINE alone is not to be had, and what lies over it has colours.)
+        Bitmap shown = Build.VERSION.SDK_INT >= 34 ? screen() : null;
+        if (shown == null) {
+            return false;
+        }
+        try {
+            int x = (int) Math.max(0, list.x + list.width * Mark.FROM_LEFT - shownLeft);
+            int y = (int) Math.max(0, row.y + row.height * Mark.FROM_TOP - shownTop);
+            int across = (int) Math.min(shown.getWidth(), list.x + list.width - shownLeft) - x;
+            int down = (int) Math.min(shown.getHeight(), row.y + row.height - shownTop) - y;
+            if (across <= 0 || down <= 0) {
+                return false;
+            }
+            int[] dots = new int[across * down];
+            shown.getPixels(dots, 0, across, x, y, across, down);
+            return Mark.in(dots, across, row.height);
+        } finally {
+            shown.recycle();
+        }
     }
 
     private static boolean same(String header, String row) {

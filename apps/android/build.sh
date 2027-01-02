@@ -21,8 +21,8 @@ WEB="${WEB:-../../web/dist}"
 [ $# -gt 0 ] || { echo "say which server goes in, as <abi>=<file>"; exit 1; }
 rm -rf build/stubs build/classes build/dex && mkdir -p build/stubs build/classes build/dex
 JAVAC="java -m jdk.compiler/com.sun.tools.javac.Main"
-$JAVAC -nowarn -source 8 -target 8 -d build/stubs $(find stubs -name '*.java') 2>&1 | grep -v '^warning\|^[0-9]* warning' || true
-$JAVAC -nowarn -source 8 -target 8 -cp build/stubs -d build/classes $(find src -name '*.java') 2>&1 | grep -v '^warning\|^[0-9]* warning' || true
+$JAVAC -nowarn -source 8 -target 8 -d build/stubs $(find stubs -name '*.java') 2>&1 | grep -av '^warning\|^[0-9]* warning' || true
+$JAVAC -nowarn -source 8 -target 8 -cp build/stubs -d build/classes $(find src -name '*.java') 2>&1 | grep -av '^warning\|^[0-9]* warning' || true
 for source in $(find src -name '*.java'); do
     [ -f "build/classes/$(echo "${source#src/}" | sed 's/java$/class/')" ] || { echo "not compiled: $source"; exit 1; }
 done

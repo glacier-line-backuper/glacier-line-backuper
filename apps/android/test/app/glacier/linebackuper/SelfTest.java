@@ -1279,9 +1279,31 @@ public final class SelfTest {
         check("the picture is told", transcript.json().contains("\"media\": {\"file\": \"a.jpg\", \"kind\": \"image\", \"preview\": true}"), true);
     }
 
+    /** The end of a row 153 high, as on a phone: 130 across and 92 down. */
+    private static boolean marked(int x, int y, int width, int height, int colour) {
+        int[] dots = new int[130 * 92];
+        java.util.Arrays.fill(dots, 0xff202020);
+        for (int at = 0; at < dots.length; at++) {
+            if (at % 130 >= x && at % 130 < x + width && at / 130 >= y && at / 130 < y + height) {
+                dots[at] = colour;
+            }
+        }
+        return Mark.in(dots, 130, 153);
+    }
+
+    private static void mark() {
+        check("a mark", marked(50, 20, 33, 54, 0xff44ac54), true);
+        check("no mark", marked(0, 0, 0, 0, 0), false);
+        check("a grey pin", marked(50, 20, 33, 54, 0xff8c918c), false);
+        check("a little of a colour", marked(50, 20, 8, 8, 0xff44ac54), false);
+        check("a button over the row", marked(50, 0, 80, 92, 0xff44ac54), false);
+        check("dots of nothing", Mark.in(new int[0], 0, 153), false);
+    }
+
     public static void main(String[] arguments) throws Exception {
         chatList();
         known();
+        mark();
         pictures();
         viewer();
         covered();
