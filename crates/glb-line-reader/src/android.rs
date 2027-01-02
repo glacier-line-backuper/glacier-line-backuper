@@ -927,6 +927,7 @@ pub fn parse_dump(xml: &str, frames: &mut Vec<Frame>) -> Node {
     if let Some(first) = root.children.first() {
         root.frame = first.frame;
     }
+    crate::line::phone::name_new_chat_list(&mut root);
     root
 }
 

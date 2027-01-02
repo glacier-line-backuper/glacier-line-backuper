@@ -6,7 +6,7 @@
 
 use super::parse::{self, Item, Sender};
 use super::{ChatRow, Window};
-use crate::ui::{Frame, InView, Node};
+use crate::ui::{Frame, InView, Node, Role};
 use chrono::NaiveDate;
 use regex::Regex;
 use std::sync::LazyLock;
@@ -15,6 +15,92 @@ const CHAT_LIST: &str = "chat_list_recycler_view";
 const MESSAGE_LIST: &str = "chathistory_message_list";
 const CHAT_TITLE: &str = "header_title";
 const CHATS_TAB: &str = "bnb_chat";
+
+/// LINE has a newer list of chats, which it turns on for one account after another, whatever its
+/// version. In that one no element has a name. Its parts are told by where they stand, and given
+/// the names they have in the older one, so that there is one list for whoever reads it.
+pub fn name_new_chat_list(root: &mut Node) {
+    let known = {
+        let all = root.walk();
+        let has = |id: &str| all.iter().any(|n| n.id() == id);
+        !has(CHATS_TAB) || has(CHAT_LIST) || has(MESSAGE_LIST)
+    };
+    if known {
+        return;
+    }
+    let wide = root.frame.width;
+    let rows_of = |node: &Node| {
+        (node.children.iter())
+            .filter(|row| parts_of_row(row, wide).is_some())
+            .count()
+    };
+    let most = root.walk().into_iter().map(rows_of).max().unwrap_or(0);
+    if most == 0 {
+        return;
+    }
+    let mut left = vec![root];
+    while let Some(node) = left.pop() {
+        if rows_of(node) < most {
+            left.extend(&mut node.children);
+            continue;
+        }
+        node.role = Role::List;
+        node.native_role = format!("{}#{CHAT_LIST}", node.native_role);
+        for row in &mut node.children {
+            for (at, name) in parts_of_row(row, wide).unwrap_or_default() {
+                let part = &mut row.children[at];
+                part.native_role = format!("{}#{name}", part.native_role);
+            }
+        }
+        return;
+    }
+}
+
+/// The parts of a row of the newer list of chats, each by its place among the children of the
+/// row and with its name in the older one: on the left the title, with the number of members
+/// after it, over the latest message; on the right when that came, over the number of the unread
+/// ones. `None` for what is no such row.
+fn parts_of_row(row: &Node, wide: f64) -> Option<Vec<(usize, &'static str)>> {
+    static MEMBERS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\([\d,.]+\)$").unwrap());
+    if wide <= 0.0 || row.frame.width < wide * 0.9 || !row.id().is_empty() {
+        return None;
+    }
+    let right = row.frame.x + row.frame.width;
+    let texts: Vec<(usize, &Node)> = (row.children.iter().enumerate())
+        .filter(|(_, n)| n.role == Role::Text && n.id().is_empty() && !n.value.is_empty())
+        .collect();
+    // (The day of an older chat is longer than a time: where it ends tells the column.)
+    let at_right = |n: &Node| n.frame.x + n.frame.width > right - wide * 0.06;
+    let when = (texts.iter().copied())
+        .filter(|(_, n)| at_right(n))
+        .min_by(|a, b| a.1.frame.y.total_cmp(&b.1.frame.y))?;
+    let title = (texts.iter().copied())
+        .filter(|(_, n)| !at_right(n) && n.frame.x > row.frame.x + wide * 0.1)
+        .min_by(|a, b| {
+            let place = |n: &Node| (n.frame.x / 8.0).round();
+            (place(a.1).total_cmp(&place(b.1))).then(a.1.frame.y.total_cmp(&b.1.frame.y))
+        })?;
+    let mut parts = vec![(title.0, "name"), (when.0, "date")];
+    for (at, n) in row.children.iter().enumerate() {
+        if at == title.0 || at == when.0 {
+            continue;
+        }
+        let is_text = n.role == Role::Text && !n.value.is_empty();
+        // Whatever stands under the time is taken for the sign of something unread: a chat that
+        // is left alone without need is read another time, one that is opened is marked as read.
+        if at_right(n) && n.frame.y >= when.1.frame.y {
+            parts.push((at, "unread_message_count"));
+        } else if is_text
+            && n.frame.y < title.1.frame.bottom() - 4.0
+            && MEMBERS.is_match(n.value.trim())
+        {
+            parts.push((at, "member_count"));
+        } else if is_text && n.frame.y >= title.1.frame.bottom() - 4.0 {
+            parts.push((at, "last_message"));
+        }
+    }
+    Some(parts)
+}
 
 /// The parts of the screen, if this is LINE on a phone.
 pub fn window(root: &Node) -> Option<Window<'_>> {
@@ -637,6 +723,64 @@ mod tests {
         assert!(chat.may_have_unread());
         // The 30th of December has not come yet this year: it was last year's.
         assert_eq!(chat.last_date(), NaiveDate::from_ymd_opt(2025, 12, 30));
+    }
+
+    #[test]
+    fn a_chat_list_whose_parts_have_no_names_is_told_by_where_they_stand() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
+        let text = |said: &str, bounds: &str| node("", "TextView", said, bounds, "");
+        let row = |title: &str, y: i32, more: &str| {
+            let at = |x: i32, top: i32, to: i32, end: i32| {
+                format!("[{x},{}][{to},{}]", y + top, y + end)
+            };
+            node(
+                "",
+                "View",
+                "",
+                &at(0, 0, 1008, 153),
+                &[
+                    node("", "View", "", &at(37, 24, 145, 132), ""),
+                    text(title, &at(176, 23, 480, 78)),
+                    text("(1,234)", &at(480, 28, 606, 73)),
+                    node("", "View", "", &at(617, 33, 653, 69), ""),
+                    text("see you (5)", &at(176, 83, 865, 131)),
+                    text("2026/12/20", &at(790, 39, 972, 72)),
+                    more.to_string(),
+                ]
+                .concat(),
+            )
+        };
+        let list = node(
+            "",
+            "View",
+            "",
+            "[0,619][1008,2079]",
+            &[
+                row("Book club", 619, ""),
+                row("Choir", 772, &text("3", "[930,852][972,892]")),
+            ]
+            .concat(),
+        );
+        let tab = node(CHATS_TAB, "ViewGroup", "", "[230,1999][374,2190]", "");
+        let xml = |inside: &str| {
+            let all = node("", "FrameLayout", "", "[0,0][1008,2244]", inside);
+            format!("<hierarchy>{all}</hierarchy>")
+        };
+        let root = parse_dump(&xml(&[list.clone(), tab.clone()].concat()), &mut Vec::new());
+        let list_found = window(&root).expect("LINE").chat_list.expect("the chats");
+        assert_eq!(list_found.role, Role::List);
+        let chats: Vec<ChatRow> = (list_found.children.iter())
+            .filter_map(|row| chat_row(row, today))
+            .collect();
+        assert_eq!(chats.len(), 2);
+        assert!(chats[0].is_titled("Book club") && chats[1].is_titled("Choir"));
+        assert_eq!(chats[0].label, "Book club (1,234)");
+        assert_eq!(chats[0].fields[1], "see you (5)");
+        assert_eq!(chats[0].last_date(), NaiveDate::from_ymd_opt(2026, 12, 20));
+        assert!(!chats[0].may_have_unread() && chats[1].may_have_unread());
+        // Without the tab of the chats it is some other app or screen.
+        let root = parse_dump(&xml(&list), &mut Vec::new());
+        assert!(window(&root).is_none());
     }
 
     #[test]
