@@ -62,7 +62,13 @@ test('without the Chrome extension no one is asked to sign in to it again', () =
 test('the app on a phone is not told of computers or Chrome', () => {
   for (const locale of ['zh-TW', 'en', 'ja', 'th']) {
     const words = messagesFor(locale, true);
-    for (const said of [words.wizardStep1Desc, words.termsRisk, words.termsLogin]) {
+    for (const said of [
+      words.wizardStep1Desc,
+      words.termsRisk,
+      words.termsLogin,
+      words.privacyEndpoint1,
+      words.privacyEndpoint2,
+    ]) {
       assert.doesNotMatch(said, /Chrome|電腦|computer|パソコン|คอมพิวเตอร์/);
     }
     assert.match(messagesFor(locale, false).termsLogin, /Chrome/);

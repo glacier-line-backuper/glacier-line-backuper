@@ -50,6 +50,8 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        // Android writes its own signs on it in white, and the pages begin with a bar of this colour.
+        getWindow().setStatusBarColor(0xff0f172a);
         say(Words.of("正在打開備份…", "Opening the backup…"));
     }
 
