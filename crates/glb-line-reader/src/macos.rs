@@ -1967,7 +1967,10 @@ impl Screen for MacLine {
             bail!("The screen of this Mac is locked; LINE cannot be read until it is unlocked");
         }
         if self.behind.is_some() {
-            return self.begin_behind();
+            self.begin_behind()?;
+            // One that was left open would keep LINE from answering anything.
+            self.close_notice();
+            return Ok(());
         }
         // LINE only fills in its lists while its window is being drawn, and macOS stops the
         // drawing of a window that is covered completely. So LINE comes to the front for the
@@ -2059,8 +2062,15 @@ impl Screen for MacLine {
 
     fn save_chat(&mut self, folder: &Path, name: &str) -> Result<Option<PathBuf>> {
         let saved = self.save_open_chat(folder, name);
-        if saved.is_err() {
+        if let Err(error) = saved {
             self.dismiss_sheets();
+            // A chat that holds nothing but who has left is not saved: LINE says so in a notice,
+            // and takes nothing else until that is gone. The window still shows what there is.
+            if self.close_notice() {
+                eprintln!("LINE does not save this chat: {error:#}");
+                return Ok(None);
+            }
+            return Err(error);
         }
         saved.map(Some)
     }
