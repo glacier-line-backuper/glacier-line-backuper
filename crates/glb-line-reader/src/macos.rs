@@ -468,6 +468,15 @@ fn screen_is_locked() -> bool {
     }
 }
 
+/// An error where the screen was locked while LINE is read. Asked for its window then, LINE names
+/// itself, and itself again inside of it: there is no end to what would be read.
+fn not_locked() -> Result<()> {
+    if screen_is_locked() {
+        bail!("The screen of this Mac was locked while LINE was read");
+    }
+    Ok(())
+}
+
 impl MacLine {
     /// Find the running LINE app.
     pub fn connect() -> Result<Self> {
@@ -512,10 +521,13 @@ impl MacLine {
     }
 
     fn main_window(&self) -> Result<Cf> {
+        not_locked()?;
         if let Some(window) = self.window_behind() {
             return Ok(window);
         }
-        if let Some(window) = attribute(self.app.0, "AXMainWindow") {
+        if let Some(window) = attribute(self.app.0, "AXMainWindow")
+            .filter(|window| text_attribute(window.0, "AXRole") == "AXWindow")
+        {
             return Ok(window);
         }
         // Without a main window, the largest one: LINE also has small helper windows.
@@ -1071,6 +1083,9 @@ fn pause(milliseconds: u64) {
     std::thread::sleep(std::time::Duration::from_millis(milliseconds));
 }
 
+/// How far above the end of a row the links are looked for.
+const FOOT: f64 = 64.0;
+
 /// What LINE offers under a photo, a video or a file.
 enum Foot {
     /// Where "save as" is on the screen.
@@ -1419,9 +1434,11 @@ impl MacLine {
         if let Some(answer) = self.save_by_link(handle, folder, name)? {
             return Ok(answer);
         }
-        // The window of the photo takes the key for saving only in front: LINE is there for
-        // that long, and the app that was there gets its place back.
-        let _front = self.front_lent()?;
+        // The window of the photo takes the key for saving only in front, and plays a video:
+        // behind other windows a picture of the row is what there is.
+        if self.behind.is_some() {
+            return Ok(None);
+        }
         let mut viewer = None;
         'places: for x in places {
             for twice in [false, true] {
@@ -1483,6 +1500,23 @@ impl MacLine {
         if self.behind.is_none() {
             return Ok(None);
         }
+        let was = behind::frame_of(self.element(handle)?).y;
+        if self.bring_in(handle, FOOT)?.is_none() {
+            return Ok(None);
+        }
+        let saved = self.save_by_link_in_view(handle, folder, name);
+        // (What was saved is there, wherever the list is.)
+        let _ = self.put_back(handle, was);
+        saved
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn save_by_link_in_view(
+        &mut self,
+        handle: usize,
+        folder: &Path,
+        name: &str,
+    ) -> Result<Option<Option<PathBuf>>> {
         let link = match self.save_link(handle)? {
             Some(Foot::SaveAs(link)) => link,
             // LINE offers it no second time, in the menu of the row neither: mostly a run
@@ -1509,6 +1543,55 @@ impl MacLine {
         }
     }
 
+    /// Move the list until the lowest `part` of a row is in view. Where the row is then; `None`
+    /// where it does not get there.
+    fn bring_in(&mut self, handle: usize, part: f64) -> Result<Option<Frame>> {
+        let mut row = behind::frame_of(self.element(handle)?);
+        let list = (self.lists.iter())
+            .map(|(list, _)| *list)
+            .find(|list| list.x <= row.x + 1.0 && row.x < list.x + list.width);
+        let Some(list) = list.filter(|list| part <= list.height) else {
+            return Ok(None);
+        };
+        let out_by = |row: Frame| {
+            if row.bottom() - part < list.y - 1.0 {
+                list.y - (row.bottom() - part) + 4.0
+            } else if row.bottom() > list.bottom() + 1.0 {
+                list.bottom() - row.bottom() - 4.0
+            } else {
+                0.0
+            }
+        };
+        // (LINE may go less far than it is asked to.)
+        for _ in 0..5 {
+            let way = out_by(row);
+            if way == 0.0 {
+                break;
+            }
+            self.scroll(list, way)?;
+            pause(300);
+            row = behind::frame_of(self.element(handle)?);
+        }
+        Ok((out_by(row) == 0.0).then_some(row))
+    }
+
+    /// Move the list back after [`MacLine::bring_in`], so that the row is about where it was:
+    /// the walk goes on from there.
+    fn put_back(&mut self, handle: usize, was: f64) -> Result<()> {
+        for _ in 0..3 {
+            let row = behind::frame_of(self.element(handle)?);
+            let list = (self.lists.iter())
+                .map(|(list, _)| *list)
+                .find(|list| list.x <= row.x + 1.0 && row.x < list.x + list.width);
+            let Some(list) = list.filter(|_| (was - row.y).abs() >= 20.0) else {
+                break;
+            };
+            self.scroll(list, was - row.y)?;
+            pause(200);
+        }
+        Ok(())
+    }
+
     /// The photo in a row that is wholly in view, as the chat shows it.
     fn pictured(&self, row: Frame, folder: &Path, name: &str) -> Result<Option<PathBuf>> {
         let seen = picture_in_window(self.pid, row)?;
@@ -1524,8 +1607,6 @@ impl MacLine {
     /// row is. LINE tells nothing of it, so it is found in a picture of the window. `None` where
     /// there is none, or the foot of the row is not in view.
     fn save_link(&mut self, handle: usize) -> Result<Option<Foot>> {
-        /// How far above the end of a row the links are looked for.
-        const FOOT: f64 = 64.0;
         if !self.is_drawn() {
             return Ok(None);
         }
@@ -1803,6 +1884,7 @@ impl Screen for MacLine {
     }
 
     fn rows_in_view(&mut self, list: Frame) -> Result<Vec<Node>> {
+        not_locked()?;
         if self.behind.is_some() {
             return self.rows_behind(list);
         }
@@ -1941,47 +2023,11 @@ impl Screen for MacLine {
             return Ok(None);
         }
         let row = behind::frame_of(self.element(handle)?);
-        let list = (self.lists.iter())
-            .map(|(list, _)| *list)
-            .find(|list| list.x <= row.x + 1.0 && row.x < list.x + list.width);
-        let Some(list) = list.filter(|list| row.height <= list.height) else {
+        let Some(now) = self.bring_in(handle, row.height)? else {
             return Ok(None);
         };
-        // A row at the edge is moved in, and the list back after it: the walk goes on from
-        // where it was. (LINE may go less far than it is asked to.)
-        let out_by = |row: Frame| {
-            if row.y < list.y - 1.0 {
-                list.y - row.y + 4.0
-            } else if row.bottom() > list.bottom() + 1.0 {
-                list.bottom() - row.bottom() - 4.0
-            } else {
-                0.0
-            }
-        };
-        let mut now = row;
-        for _ in 0..5 {
-            let way = out_by(now);
-            if way == 0.0 {
-                break;
-            }
-            self.scroll(list, way)?;
-            pause(300);
-            now = behind::frame_of(self.element(handle)?);
-        }
-        let file = if out_by(now) == 0.0 {
-            self.pictured(now, folder, name)
-        } else {
-            Ok(None)
-        };
-        for _ in 0..3 {
-            let back = row.y - now.y;
-            if back.abs() < 20.0 {
-                break;
-            }
-            self.scroll(list, back)?;
-            pause(200);
-            now = behind::frame_of(self.element(handle)?);
-        }
+        let file = self.pictured(now, folder, name);
+        self.put_back(handle, row.y)?;
         file
     }
 
@@ -2359,9 +2405,7 @@ fn window_png(window: i64) -> Result<Vec<u8>> {
             return Ok(png);
         }
     }
-    if screen_is_locked() {
-        bail!("The screen of this Mac was locked while LINE was read");
-    }
+    not_locked()?;
     bail!(
         "no picture of LINE's window could be taken. Leave LINE's window open; if it is, allow \
          this program to record the screen under System Settings → Privacy & Security → Screen \

@@ -107,6 +107,8 @@ pub(super) struct Behind {
     left_alone: Option<Instant>,
     /// Since when LINE is in front.
     turned_to: Option<Instant>,
+    /// Sends LINE back where it comes to the front by itself.
+    guard: Option<KeptFront>,
 }
 
 type SetWindowLocation = unsafe extern "C" fn(CfRef, Pair);
@@ -261,6 +263,9 @@ impl MacLine {
         let window = self.main_window()?;
         if let Some(behind) = &mut self.behind {
             behind.window = Some(window);
+            if behind.guard.is_none() {
+                behind.guard = KeptFront::of_user(self.pid);
+            }
         }
         self.bring_back()?;
         let made = (self.behind.as_ref()).is_some_and(|behind| behind.aside.is_some());
@@ -283,6 +288,7 @@ impl MacLine {
         let _ = self.move_aside(false);
         if let Some(behind) = &mut self.behind {
             behind.aside = None;
+            behind.guard = None;
         }
     }
 
@@ -688,19 +694,6 @@ impl MacLine {
         Ok(Some(KeptFront::of_others(self.pid, aside)))
     }
 
-    /// LINE may come to the front, and the app that is there now gets the front back when the
-    /// answer is dropped. Nothing where LINE is read in front.
-    pub(super) fn front_lent(&self) -> Result<Option<FrontLent>> {
-        if self.behind.is_none() {
-            return Ok(None);
-        }
-        let Some(front) = front_process().filter(|front| *front != self.pid) else {
-            return Ok(None);
-        };
-        until_nobody_types()?;
-        Ok(Some(FrontLent(front)))
-    }
-
     /// Press a key in LINE, or in the panel it has up, and nowhere else.
     pub(super) fn key_behind(&self, code: u16, flags: u64) -> Result<()> {
         let mut to = self.pid;
@@ -755,6 +748,7 @@ impl MacLine {
                 is_aside: behind.is_aside,
                 left_alone: behind.left_alone,
                 turned_to: behind.turned_to,
+                guard: behind.guard.take(),
                 title: title.to_string(),
                 ..Behind::default()
             };
@@ -908,6 +902,18 @@ fn until_nobody_types() -> Result<()> {
     Ok(())
 }
 
+/// Whether the user has clicked, or pressed a key as Command, in the last moments: that is how
+/// one goes to another app. Typing is not.
+fn just_chose() -> bool {
+    const HARDWARE: i32 = 1;
+    const CLICK: u32 = 1;
+    const KEY_HELD: u32 = 12;
+    [CLICK, KEY_HELD].into_iter().any(|kind| {
+        // SAFETY: takes two numbers and gives one.
+        (unsafe { CGEventSourceSecondsSinceLastEventType(HARDWARE, kind) }) < 0.7
+    })
+}
+
 /// As long as this is there, the app that was in front gets the front back whenever LINE takes
 /// it.
 pub(super) struct KeptFront {
@@ -916,6 +922,42 @@ pub(super) struct KeptFront {
 }
 
 impl KeptFront {
+    /// As long as LINE is read behind other windows: where it comes to the front and nobody has
+    /// just clicked or gone through the apps by keys, it was LINE itself (it does so some time
+    /// after it has saved something, too). A user who turns to LINE is let.
+    fn of_user(line: i32) -> Option<Self> {
+        let server = Server::of_system()?;
+        let own = server.serial(line)?;
+        let over = Arc::new(AtomicBool::new(false));
+        let ends = Arc::clone(&over);
+        let watch = std::thread::spawn(move || {
+            let mut last = None;
+            let mut chosen = server.in_front() == Some(own);
+            while !ends.load(Ordering::SeqCst) {
+                match server.in_front() {
+                    Some(now) if now == own => {
+                        chosen = chosen || just_chose();
+                        if let Some((other, window)) = last.filter(|_| !chosen) {
+                            server.put_in_front(other, window);
+                        }
+                    }
+                    Some(now) => {
+                        chosen = false;
+                        if last.is_none_or(|(other, _)| other != now) {
+                            last = Some((now, front_window(line)));
+                        }
+                    }
+                    None => {}
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        Some(Self {
+            over,
+            watch: Some(watch),
+        })
+    }
+
     /// Windows LINE opens meanwhile are moved to the display `aside`.
     fn of_others(line: i32, aside: Option<Frame>) -> Self {
         let over = Arc::new(AtomicBool::new(false));
@@ -988,18 +1030,6 @@ fn put_windows(line: &Cf, display: Frame) {
                 b: display.y + MARGIN,
             };
             put_at(window.0, to);
-        }
-    }
-}
-
-/// The app, by its process, that gets the front back.
-pub(super) struct FrontLent(i32);
-
-impl Drop for FrontLent {
-    fn drop(&mut self) {
-        // SAFETY: makes a reference of its own.
-        if let Some(app) = Cf::new(unsafe { AXUIElementCreateApplication(self.0) }) {
-            set_flag(app.0, "AXFrontmost", true);
         }
     }
 }

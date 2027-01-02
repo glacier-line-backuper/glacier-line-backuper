@@ -744,3 +744,51 @@ fn a_removed_message_stays_away_from_a_source_with_another_name_of_the_person() 
     let gone = purged.take(&new, &HashSet::from(["Amy", "Ben"]), &out.people);
     assert_eq!(gone, vec![true; 2]);
 }
+
+#[test]
+fn cards_that_each_source_words_in_its_own_way_are_one_chat_by_their_times() {
+    let side = |words: &str, shift: usize| -> Vec<MessageRecord> {
+        (0..12)
+            .map(|n| {
+                let time = format!(
+                    "2026-03-{:02}T10:{:02}:00+08:00",
+                    n + 1,
+                    (n * 7 + shift) % 60
+                );
+                mk_txt_msg(n as u64 + 1, &time, "Shop", &format!("{words} {n}"))
+            })
+            .collect()
+    };
+    let export = side("You spent some money at a shop", 0);
+    let window = side("\u{6d88}\u{8cbb} NT$ 120 \u{660e}\u{7d30}", 0);
+    assert_eq!(fit(&export, &window), Fit::Same);
+    let out = align_and_dedup(&export, window.clone());
+    assert!(out.to_append.is_empty() && out.to_backfill.is_empty());
+    // Another chat of this name has other times.
+    let other = side("\u{6d88}\u{8cbb} NT$ 120 \u{660e}\u{7d30}", 3);
+    assert_eq!(fit(&export, &other), Fit::Other);
+    // Nor do times say anything where something is sent every minute.
+    let every_minute = |words: &str| -> Vec<MessageRecord> {
+        (0..40)
+            .map(|n| {
+                let time = format!("2026-03-01T10:{n:02}:00+08:00");
+                mk_txt_msg(n + 1, &time, "Shop", &format!("{words} {n}"))
+            })
+            .collect()
+    };
+    let (a, b) = (
+        every_minute("You spent some money"),
+        every_minute("\u{6d88}\u{8cbb} NT$"),
+    );
+    assert_eq!(fit(&a, &b), Fit::Other);
+    // A few that agree prove nothing.
+    assert_eq!(fit(&export[..6], &window[..6]), Fit::Other);
+    // Where one has a message more in a minute, which is which is not guessed.
+    let mut more = window;
+    more.insert(
+        5,
+        mk_txt_msg(99, "2026-03-05T10:28:00+08:00", "Shop", "another thing"),
+    );
+    let out = align_and_dedup(&export, more);
+    assert_eq!(out.to_append.len() + out.to_backfill.len(), 2);
+}

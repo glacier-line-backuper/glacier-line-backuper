@@ -10,7 +10,7 @@ use glb_model::{
     MessageRecord, MessageType, ReadingMethod, UNKNOWN_SENDER_ID, Untold, comparable_content,
     without_picture_names,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// How far around its place a message without a time is looked for.
 const REACH: usize = 200;
@@ -282,6 +282,85 @@ pub(crate) fn pair_leftovers(
     }
     take_best(found, matches);
     pair_once_a_day(&stored, &read, existing, incoming, matches);
+    pair_by_the_clock((existing, &stored), (incoming, &read), matches);
+}
+
+/// A card has one text in an export (what a notification says of it) and another in LINE's
+/// window (what is written on it). An account that sends nothing else has not one word in common
+/// in the two. Where the times of the two agree almost to the last message, those of one minute
+/// and one sender are the same ones, in their order, if both have equally many.
+fn pair_by_the_clock(
+    (existing, stored): (&[MessageRecord], &HashMap<usize, Seen>),
+    (incoming, read): (&[MessageRecord], &HashMap<usize, Seen>),
+    matches: &mut OccurrenceMatch,
+) {
+    /// So many different minutes must agree.
+    const MINUTES: usize = 8;
+    let by_minute = |messages: &[MessageRecord]| {
+        let mut minutes: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+        for (at, m) in messages.iter().enumerate() {
+            if m.time_is_told() {
+                minutes.entry(minute_key(m)).or_default().push(at);
+            }
+        }
+        minutes
+    };
+    let (kept, new) = (by_minute(existing), by_minute(incoming));
+    let (Some(from), Some(to)) = (
+        kept.keys().next().max(new.keys().next()),
+        kept.keys().next_back().min(new.keys().next_back()),
+    ) else {
+        return;
+    };
+    if kept.is_empty() || new.is_empty() || from > to {
+        return;
+    }
+    let count = |side: &BTreeMap<i64, Vec<usize>>| -> usize {
+        side.range(from..=to).map(|(_, all)| all.len()).sum()
+    };
+    let both: Vec<(&Vec<usize>, &Vec<usize>)> = kept
+        .range(from..=to)
+        .filter_map(|(minute, e)| Some((e, new.get(minute)?)))
+        .collect();
+    let agree: usize = both.iter().map(|(e, i)| e.len().min(i.len())).sum();
+    if both.len() < MINUTES || agree * 10 < count(&kept).max(count(&new)) * 9 {
+        return;
+    }
+    // Where something is sent every minute, the times agree whatever was sent: they say something
+    // only if they would not agree as well a minute off.
+    let off = (kept.range(from..=to))
+        .filter(|(minute, _)| new.contains_key(&(**minute + 1)))
+        .count();
+    if off * 2 > both.len() {
+        return;
+    }
+    for (e, i) in both {
+        if e.len() != i.len() {
+            continue;
+        }
+        let e = e.iter().filter(|e| !matches.is_existing_matched(**e));
+        let i = i.iter().filter(|i| matches.existing_for(**i).is_none());
+        let pairs: Vec<(usize, usize)> = i.copied().zip(e.copied()).collect();
+        let alike = pairs.iter().all(|&(i, e)| {
+            let (Some(a), Some(b)) = (read.get(&i), stored.get(&e)) else {
+                return false;
+            };
+            // What is no text in both has nothing that could be written in two ways.
+            let texts = !Seen::not_text(&a.contents[0]) || !Seen::not_text(&b.contents[0]);
+            let kinds = (a.kindless || !Seen::not_text(&a.contents[0]))
+                && (b.kindless || !Seen::not_text(&b.contents[0]));
+            texts
+                && kinds
+                && a.system == b.system
+                && !(a.recognized || b.recognized || a.senderless || b.senderless)
+                && matches.may_be_same_sender(&existing[e], &incoming[i])
+        });
+        if alike {
+            for (i, e) in pairs {
+                matches.pair(i, e);
+            }
+        }
+    }
 }
 
 /// What has no time and stands somewhere else than in the other source (a screen is not always
