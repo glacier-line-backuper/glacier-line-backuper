@@ -21,6 +21,7 @@ mod pieces;
 pub mod plain;
 pub mod sight;
 pub mod ui;
+mod unread;
 pub mod vlm;
 
 #[cfg(windows)]

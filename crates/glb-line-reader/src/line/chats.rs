@@ -539,6 +539,8 @@ pub struct Chats<'a> {
     line_is_full: bool,
     /// The chats that were left alone because they may have unread messages.
     unread: BTreeMap<String, usize>,
+    /// What the rows say whose number was seen to be no more than the size of the chat.
+    only_size: BTreeSet<String>,
     /// How often a row that says the same was opened in this run, and how many of those chats,
     /// from the first on, were read: chats without members have one name, and may show the
     /// same last message.
@@ -628,6 +630,7 @@ impl<'a> Chats<'a> {
             pictures: None,
             line_is_full: false,
             unread: Default::default(),
+            only_size: Default::default(),
             opened: Default::default(),
             noted: Default::default(),
             look_back: None,
@@ -834,7 +837,7 @@ impl<'a> Chats<'a> {
         {
             return false;
         }
-        if self.options.skip_unread && row.may_have_unread() {
+        if self.options.skip_unread && self.has_unread(row) {
             let key = key_of(row);
             let of_it = |known: &String| known.split('\u{1f}').next() == Some(row.title_hint());
             // One that is written in while the run goes on is still one chat.
@@ -849,6 +852,19 @@ impl<'a> Chats<'a> {
             return false;
         }
         true
+    }
+
+    /// Whether a chat is to be taken for one with unread messages. Where the row tells a number
+    /// and not what it is of, its picture says whether that is the size of the chat.
+    fn has_unread(&mut self, row: &ChatRow) -> bool {
+        if !row.may_have_unread() || self.only_size.contains(&row.label) {
+            return false;
+        }
+        let only_size = row.unread.is_none() && self.screen.draws_unread(row.handle) == Some(false);
+        if only_size {
+            self.only_size.insert(row.label.clone());
+        }
+        !only_size
     }
 
     /// Whether the albums and notes of a chat are still to be read for the first time. After
@@ -1893,11 +1909,16 @@ impl<'a> Chats<'a> {
         if self.options.skip_unread && row.tells_nothing() {
             anyhow::bail!("a chat whose row does not tell of unread messages is not opened");
         }
-        if self.options.skip_unread && row.may_have_unread() {
+        let drawn = (self.options.skip_unread)
+            .then(|| self.screen.draws_unread(row.handle))
+            .flatten();
+        // (A number alone may be the size of the chat.)
+        let told = row.unread == Some(true) || (row.may_have_unread() && drawn != Some(false));
+        if self.options.skip_unread && told {
             return Err(Refused("this chat has unread messages by now".to_string()).into());
         }
         // LINE may name its parts anew and the mark then be overlooked.
-        if self.options.skip_unread && self.screen.draws_unread(row.handle) == Some(true) {
+        if drawn == Some(true) {
             return Err(Refused(
                 "the picture of this chat's row shows a mark of unread messages that LINE's \
                  elements do not tell of"

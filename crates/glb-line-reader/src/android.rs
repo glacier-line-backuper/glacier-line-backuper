@@ -1162,26 +1162,6 @@ fn thumbnails_in(list: &str) -> Vec<Thumbnail> {
     small
 }
 
-/// Whether there is a coloured mark at the right end of a row of the list of chats, below the
-/// time: the number of unread messages stands in one. Whatever else LINE draws there is grey.
-fn draws_unread(picture: &crate::vlm::Picture, row: Frame) -> bool {
-    const COLOURED: u8 = 60;
-    const DOTS: usize = 150;
-    let (wide, high) = (picture.width as usize, picture.height as usize);
-    let within = |at: f64, most: usize| (at.max(0.0) as usize).min(most);
-    let across = within(row.x + row.width * 0.84, wide)..within(row.x + row.width, wide);
-    let down = within(row.y + row.height * 0.45, high)..within(row.bottom(), high);
-    let coloured = down
-        .flat_map(|y| across.clone().map(move |x| (y * wide + x) * 3))
-        .filter_map(|at| picture.pixels.get(at..at + 3))
-        .filter(|dot| {
-            let (least, most) = (dot.iter().min(), dot.iter().max());
-            least.zip(most).is_some_and(|(l, m)| m - l > COLOURED)
-        })
-        .count();
-    coloured > DOTS
-}
-
 /// What `screencap` writes without `-p`: width, height and the kind of dot as numbers of four
 /// bytes (newer Androids add a fourth, the colours meant), then four bytes a dot, row by row.
 fn bare_picture(raw: &[u8]) -> Option<crate::vlm::Picture> {
@@ -1508,7 +1488,7 @@ impl Screen for AndroidLine {
 
     fn draws_unread(&mut self, row: usize) -> Option<bool> {
         let row = *self.frames.get(row)?;
-        Some(draws_unread(&AndroidLine::picture(self).ok()?, row))
+        crate::unread::drawn(&AndroidLine::picture(self).ok()?, row)
     }
 
     fn press(&mut self, handle: usize) -> Result<()> {
@@ -1718,42 +1698,6 @@ mod tests {
     use super::*;
 
     /// LINE's viewer with a photo in it, by the places its elements were seen at.
-    #[test]
-    fn a_mark_of_unread_messages_is_seen_in_the_picture_of_a_row() {
-        let (width, height) = (1008, 400);
-        let mut picture = crate::vlm::Picture {
-            width,
-            height,
-            pixels: vec![255; (width * height * 3) as usize],
-        };
-        let mut paint = |x: usize, y: usize, w: usize, h: usize, colour: [u8; 3]| {
-            for at in (y..y + h).flat_map(|y| (x..x + w).map(move |x| (y * 1008 + x) * 3)) {
-                picture.pixels[at..at + 3].copy_from_slice(&colour);
-            }
-            picture.pixels.clone()
-        };
-        let row = |y: f64| Frame {
-            x: 0.0,
-            y,
-            width: 1008.0,
-            height: 153.0,
-        };
-        // A time, a pin below it, the picture of the chat at the left, and a dot in the other row.
-        paint(901, 35, 71, 33, [120, 120, 120]);
-        paint(930, 90, 30, 30, [150, 155, 150]);
-        paint(37, 24, 108, 108, [200, 40, 40]);
-        let pixels = paint(928, 225, 33, 54, [6, 199, 85]);
-        let picture = crate::vlm::Picture {
-            width,
-            height,
-            pixels,
-        };
-        assert!(!draws_unread(&picture, row(0.0)));
-        assert!(draws_unread(&picture, row(153.0)));
-        // A row at the edge of the picture, or outside it, is no reason to fall over.
-        assert!(!draws_unread(&picture, row(390.0)) && !draws_unread(&picture, row(900.0)));
-    }
-
     #[test]
     fn a_photo_in_the_viewer_is_taken_where_no_button_lies_over_it() {
         let node = |id: &str, bounds: &str, inner: &str| {

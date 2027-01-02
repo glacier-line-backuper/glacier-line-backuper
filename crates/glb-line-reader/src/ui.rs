@@ -189,7 +189,8 @@ pub trait Screen {
 
     /// Whether a row of the list of chats is drawn with a mark of unread messages, told from a
     /// picture of it and not from what the app says of its elements: the two check each other.
-    /// `None` where no picture can be had. The handle is as for [`Screen::press`].
+    /// `Some(false)` only where nothing is drawn in the place of one, `None` where there is no
+    /// picture or that cannot be told from it. The handle is as for [`Screen::press`].
     fn draws_unread(&mut self, _row: usize) -> Option<bool> {
         None
     }

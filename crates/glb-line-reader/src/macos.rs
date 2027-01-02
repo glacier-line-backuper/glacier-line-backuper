@@ -1850,6 +1850,11 @@ impl Screen for MacLine {
         Ok(self.node(window, 0))
     }
 
+    fn draws_unread(&mut self, row: usize) -> Option<bool> {
+        let row = behind::frame_of(self.element(row).ok()?);
+        crate::unread::drawn_in(&self.picture(row).ok()??)
+    }
+
     fn press(&mut self, handle: usize) -> Result<()> {
         if self.behind.is_some() {
             return self.press_behind(handle);

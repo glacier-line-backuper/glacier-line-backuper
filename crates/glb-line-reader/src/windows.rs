@@ -1928,6 +1928,12 @@ impl Screen for WinLine {
         self.listed.take_if(|listed| listed.by_top).is_some()
     }
 
+    fn draws_unread(&mut self, row: usize) -> Option<bool> {
+        // SAFETY: as in `connect`.
+        let row = framed(unsafe { self.element(row).ok()?.CurrentBoundingRectangle() });
+        crate::unread::drawn_in(&self.picture(row).ok()??)
+    }
+
     fn press(&mut self, handle: usize) -> Result<()> {
         // LINE may draw a list anew between the reading and the pressing: then what was
         // told of is gone, and Windows says so. It is looked for in a new reading.

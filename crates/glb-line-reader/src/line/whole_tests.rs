@@ -1102,6 +1102,7 @@ fn a_chat_that_was_read_is_read_back_to_there_while_another_stays_unread() {
     }
     chats[2].last = "2, 好, 2026/12/1".to_string();
     let mut app = App::new(chats, Manners::default(), 9);
+    app.marked = Some(3);
     // What a backup has of each chat after every run, each reading taken in by the days it has.
     let mut stored: Vec<Vec<Said>> = vec![Vec::new(); 3];
     let mut looks = Vec::new();
@@ -1243,6 +1244,33 @@ fn a_mark_only_the_picture_shows_keeps_a_chat_closed() {
             if skip_unread { (2, 1) } else { (3, 0) }
         );
         assert!(left.iter().all(|why| why.contains("picture of this chat")));
+    }
+}
+
+/// "Name, 1,234, message, day": the size of a large chat looks like a number of unread messages.
+#[test]
+fn the_size_of_a_chat_is_not_taken_for_unread_messages() {
+    for marked in [None, Some(2)] {
+        let mut chats = three_chats();
+        chats[1].last = "1,234, 好, 2026/12/1".to_string();
+        let mut app = App::new(chats, Manners::default(), 9);
+        app.marked = marked;
+        let options = ChatsOptions {
+            skip_unread: true,
+            ..by_the_tree()
+        };
+        let mut reader = Chats::new(&mut app, "line-test", options, Arc::default());
+        let mut read = 0;
+        reader
+            .read_all(|chat| {
+                read += usize::from(!matches!(chat, Chat::Failed { .. }));
+                Ok(())
+            })
+            .unwrap();
+        let left = reader.left_unread();
+        assert_eq!((read, left), if marked.is_some() { (2, 1) } else { (3, 0) });
+        drop(reader);
+        assert_eq!(app.opened.contains(&1), marked.is_none());
     }
 }
 
