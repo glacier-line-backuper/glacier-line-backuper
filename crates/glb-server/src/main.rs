@@ -2,7 +2,7 @@ mod notify;
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use glb_api::{AccountManager, ApiConfig, run_server};
+use glb_api::{AccountManager, ApiConfig, listen, run_server_on};
 use glb_collector_chrome::CollectorManager;
 use glb_model::Edition;
 use glb_store::BackupStore;
@@ -50,6 +50,11 @@ struct Cli {
     /// Explicit opt-out allowing unauthenticated non-loopback binding (only for isolated VPN/proxy)
     #[arg(long, env = "GLB_ALLOW_INSECURE_NO_AUTH", default_value_t = false)]
     allow_insecure_no_auth: bool,
+
+    /// Where the app for phones leaves the chats it read; it starts this server and ends it by
+    /// closing its input
+    #[arg(long, env = "GLB_PHONE_INBOX", hide = true)]
+    phone_inbox: Option<PathBuf>,
 
     /// Run as a local read-only Model Context Protocol (MCP) server over stdio instead of HTTP
     #[arg(long, default_value_t = false)]
@@ -163,37 +168,68 @@ async fn main() -> Result<()> {
 
     let accounts_for_exit = Arc::clone(&accounts);
 
+    // Never as an argument: those can be seen by others.
+    let session_token = std::env::var("GLB_SESSION_TOKEN")
+        .ok()
+        .filter(|token| !token.trim().is_empty());
+    let for_a_phone = cli.phone_inbox.is_some();
+    if for_a_phone && session_token.is_none() {
+        bail!(
+            "GLB_PHONE_INBOX needs GLB_SESSION_TOKEN: other apps of the phone can reach the port"
+        );
+    }
+    let listener = listen(cli.bind).await?;
     info!(
         "Starting Glacier Line Backuper Server on http://{}",
-        cli.bind
+        listener.local_addr()?
     );
+    if for_a_phone {
+        // The port is free to choose, and the app waits for this line.
+        println!("GLB_LISTENING {}", listener.local_addr()?);
+    }
 
-    run_server(
-        cli.bind,
+    run_server_on(
+        listener,
         ApiConfig {
             store,
             collector,
             accounts: Some(accounts),
             host: None,
-            session_token: None,
+            session_token,
             auth_password: cli.auth_password,
             loopback_host_guard: cli.bind.ip().is_loopback(),
             static_web_dir: Some(cli.web_dir),
             metrics_token: cli.metrics_token,
+            phone_inbox: cli.phone_inbox,
         },
-        shutdown_signal(accounts_for_exit),
+        shutdown_signal(accounts_for_exit, for_a_phone),
     )
     .await
 }
 
+/// Until whoever started this program is gone: its end of our input closes with it.
+async fn input_closed(watched: bool) {
+    if !watched {
+        return std::future::pending().await;
+    }
+    let (over, ended) = tokio::sync::oneshot::channel();
+    // (A thread of its own: a read that waits would keep the runtime from ending.)
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        let _ = over.send(());
+    });
+    let _ = ended.await;
+}
+
 /// Wait for Ctrl-C or `docker stop`, then save all LINE sessions and close headless browsers.
-async fn shutdown_signal(accounts: Arc<AccountManager>) {
+async fn shutdown_signal(accounts: Arc<AccountManager>, with_its_input: bool) {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         match signal(SignalKind::terminate()) {
             Ok(mut terminate) => tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
+                () = input_closed(with_its_input) => {}
                 _ = terminate.recv() => {}
             },
             Err(_) => {
@@ -202,7 +238,10 @@ async fn shutdown_signal(accounts: Arc<AccountManager>) {
         }
     }
     #[cfg(not(unix))]
-    let _ = tokio::signal::ctrl_c().await;
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = input_closed(with_its_input) => {}
+    }
 
     info!("Shutting down");
     accounts.shutdown_all().await;

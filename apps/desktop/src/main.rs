@@ -231,6 +231,7 @@ fn start(app: &AppHandle, startup: Startup) -> Result<()> {
             loopback_host_guard: true,
             static_web_dir: None,
             metrics_token: None,
+            phone_inbox: None,
         };
         let addr = spawn_server(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), config).await?;
         Ok::<_, anyhow::Error>((addr, accounts))

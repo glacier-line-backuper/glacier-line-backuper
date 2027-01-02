@@ -9,6 +9,7 @@ pub(crate) mod line_version;
 pub(crate) mod mcp;
 pub(crate) mod media;
 pub(crate) mod notify;
+pub(crate) mod phone;
 pub(crate) mod public;
 pub(crate) mod system;
 mod transcripts;

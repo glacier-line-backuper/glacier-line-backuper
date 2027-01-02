@@ -48,6 +48,8 @@ impl TestApp {
             collector_dir,
         )
         .unwrap();
+        let inbox = dir.path().join("inbox");
+        std::fs::create_dir(&inbox).unwrap();
         let router = build_router(ApiConfig {
             store,
             collector: Arc::clone(&collector),
@@ -58,6 +60,7 @@ impl TestApp {
             loopback_host_guard: true,
             static_web_dir: None,
             metrics_token: metrics_token.map(str::to_string),
+            phone_inbox: Some(inbox),
         });
         Self {
             router,
@@ -1429,4 +1432,54 @@ async fn notes_have_a_search_of_their_own_and_albums_are_counted() {
     );
     let hits: Vec<Value> = parse(app.get("/api/search?q=rent").await).await;
     assert!(hits.is_empty());
+}
+
+/// The app for phones: no other app of the phone may get at anything, and what the reader left is
+/// in the backup once it was handed over, with its pictures.
+#[tokio::test]
+async fn a_chat_read_on_the_phone_goes_into_the_backup() {
+    let app = TestApp::new(Some(TOKEN), None);
+    let inbox = app._dir.path().join("inbox");
+    for path in [
+        "/api/chats",
+        "/api/chats/x/messages",
+        "/api/chats/x/media/media/a.jpg",
+        "/api/avatars/x",
+        "/api/media",
+        "/api/search?q=a",
+        "/api/chats/x/export/zip",
+        "/api/capabilities",
+        "/api/status",
+        "/metrics",
+    ] {
+        let answer = app.send("GET", path, &[], None).await;
+        assert_eq!(answer.status(), StatusCode::UNAUTHORIZED, "{path}");
+    }
+    let transcript = json!({
+        "format": "glb-line-transcript/2", "source": "line-android-app", "title": "Book club",
+        "reached_start": true, "ended": "beginning", "gaps": 0,
+        "lines": [
+            {"date": "2026-12-20", "time": "10:01", "sender": "Alice", "text": "hello"},
+            {"date": "2026-12-20", "time": "10:02", "sender": "", "text": "[照片]",
+             "kind": "photo", "media": {"file": "p1.png", "kind": "photo", "preview": true}},
+        ],
+    });
+    std::fs::write(inbox.join("c1.json"), transcript.to_string()).unwrap();
+    std::fs::write(inbox.join("p1.png"), b"\x89PNG\r\n\x1a\nrest").unwrap();
+    let body = || Some(json!({"file": "c1.json", "utc_offset": 480}));
+    let answer = app.send("POST", "/api/phone/take", &[], body()).await;
+    assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
+    let token = [("x-glb-token", TOKEN)];
+    let answer = app.send("POST", "/api/phone/take", &token, body()).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    let bytes = answer.into_body().collect().await.unwrap().to_bytes();
+    let taken: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        (&taken["messages"], &taken["files"]),
+        (&json!(2), &json!(1))
+    );
+    // Nothing outside the folder is taken.
+    let outside = Some(json!({"file": "../index.db"}));
+    let answer = app.send("POST", "/api/phone/take", &token, outside).await;
+    assert!(!answer.status().is_success());
 }
