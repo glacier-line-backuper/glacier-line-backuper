@@ -18,6 +18,9 @@ TARGET="${1:-$HOST}"
 if [[ "$TARGET" == "universal-apple-darwin" ]]; then
   for arch in aarch64-apple-darwin x86_64-apple-darwin; do
     cargo build --release --locked -p glb-line-reader --target "$arch"
+    # The app is compiled once for each kind of Mac, and each time asks for the reader of that
+    # kind. Only the bundle takes the one for both.
+    cp "target/$arch/release/glb-line-reader" "$OUT_DIR/glb-line-reader-$arch"
   done
   lipo -create -output "$OUT_DIR/glb-line-reader-universal-apple-darwin" \
     target/aarch64-apple-darwin/release/glb-line-reader \
