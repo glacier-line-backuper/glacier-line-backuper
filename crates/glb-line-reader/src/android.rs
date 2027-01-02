@@ -5,7 +5,7 @@
 //! is asked of Android's own layout dump; taps and swipes go through `adb shell input`. Nothing
 //! is installed on the device.
 
-use crate::ui::{Frame, InView, Node, Opened, Role, Screen, Thumbnail};
+use crate::ui::{Frame, InView, Node, Opened, Role, Screen, Thumbnail, Whole};
 use crate::vlm::Picture;
 use anyhow::{Context, Result, bail};
 use regex::Regex;
@@ -1119,17 +1119,47 @@ const EXPORT_LABELS: [&str; 7] = [
     "대화 내보내기",
 ];
 
-/// A thumbnail by its line in the list: `15023 ./<chat>/messages/1234.thumb`. Of a folder only a
-/// name of letters and figures is taken, as it goes into a command.
-fn thumbnail(line: &str) -> Option<Thumbnail> {
-    let (size, path) = line.trim().split_once(' ')?;
-    let (folder, file) = path.strip_prefix("./")?.split_once("/messages/")?;
-    let plain = !folder.is_empty() && folder.chars().all(|c| c.is_ascii_alphanumeric());
-    plain.then_some(Thumbnail {
-        folder: folder.to_string(),
-        number: file.strip_suffix(".thumb")?.parse().ok()?,
-        size: size.parse().ok()?,
-    })
+/// No larger file is taken: it is held in memory as a whole.
+const LARGEST_FILE: u64 = 1 << 30;
+
+/// The thumbnails of a list of the files of LINE's chats, each with what lies beside it:
+/// `15023 ./<chat>/messages/1234.thumb`, and `1234` or `1234.original` in the same folder. Of a
+/// folder only a name of letters and figures is taken, as it goes into a command.
+fn thumbnails_in(list: &str) -> Vec<Thumbnail> {
+    let mut small: Vec<Thumbnail> = Vec::new();
+    let mut whole: std::collections::HashMap<(&str, u64), Whole> = Default::default();
+    for line in list.lines() {
+        let Some((size, path)) = line.trim().split_once(' ') else {
+            continue;
+        };
+        let Some((folder, file)) =
+            (path.strip_prefix("./")).and_then(|p| p.split_once("/messages/"))
+        else {
+            continue;
+        };
+        let plain = !folder.is_empty() && folder.chars().all(|c| c.is_ascii_alphanumeric());
+        let (number, ending) = file.split_once('.').unwrap_or((file, ""));
+        let (true, Ok(number), Ok(size)) = (plain, number.parse(), size.parse()) else {
+            continue;
+        };
+        match ending {
+            "thumb" => small.push(Thumbnail {
+                folder: folder.to_string(),
+                number,
+                size,
+                whole: Whole::default(),
+            }),
+            "original" => whole.entry((folder, number)).or_default().sent = Some(size),
+            "" => whole.entry((folder, number)).or_default().shown = Some(size),
+            _ => {}
+        }
+    }
+    for one in &mut small {
+        if let Some(whole) = whole.get(&(one.folder.as_str(), one.number)) {
+            one.whole = *whole;
+        }
+    }
+    small
 }
 
 /// What `screencap` writes without `-p`: width, height and the kind of dot as numbers of four
@@ -1328,11 +1358,26 @@ impl Screen for AndroidLine {
         let root = crate::files::MEDIA_FOLDER;
         // As the plain shell user: where Android does not let it in, there are none.
         let list = format!(
-            "cd {root} 2>/dev/null && find . -path './*/messages/*.thumb' -type f \
+            "cd {root} 2>/dev/null && find . -path './*/messages/*' -type f \
              -exec stat -c '%s %n' {{}} +"
         );
         let told = self.shell(&list).unwrap_or_default();
-        told.lines().filter_map(thumbnail).collect()
+        thumbnails_in(&told)
+    }
+
+    fn whole_file(&mut self, of: &Thumbnail) -> Option<Vec<u8>> {
+        let root = crate::files::MEDIA_FOLDER;
+        let (folder, number) = (&of.folder, of.number);
+        // What was sent before what LINE made of it.
+        let files = [(".original", of.whole.sent), ("", of.whole.shown)];
+        files.into_iter().find_map(|(ending, size)| {
+            let size = size.filter(|size| (1..=LARGEST_FILE).contains(size))?;
+            let file = format!("{root}/{folder}/messages/{number}{ending}");
+            // One that is still being fetched is not whole.
+            let bytes = self.bytes(&format!("cat {file}")).ok()?;
+            (bytes.len() as u64 == size && crate::files::ending_of(&bytes).is_some())
+                .then_some(bytes)
+        })
     }
 
     fn thumbnail_files(&mut self, wanted: &[Thumbnail]) -> Vec<Vec<u8>> {
@@ -1698,11 +1743,22 @@ mod tests {
 
     #[test]
     fn a_thumbnail_is_told_by_its_folder_and_number_and_by_no_other_name() {
-        let told = thumbnail("15023 ./c0ffee/messages/1234.thumb").unwrap();
+        let list = "90000 ./c0ffee/messages/1234\n15023 ./c0ffee/messages/1234.thumb\n\
+                    32 ./c0ffee/messages/77\n700000 ./c0ffee/messages/1234.original\n\
+                    14000 ./c0ffee/messages/9.thumb\n500 ./beef/messages/9";
+        let told = thumbnails_in(list);
+        assert_eq!(told.len(), 2);
         assert_eq!(
-            (told.folder.as_str(), told.number, told.size),
+            (told[0].folder.as_str(), told[0].number, told[0].size),
             ("c0ffee", 1234, 15023)
         );
+        let whole = Whole {
+            shown: Some(90000),
+            sent: Some(700000),
+        };
+        assert_eq!(told[0].whole, whole);
+        // What lies in another folder under the number is of another message.
+        assert_eq!(told[1].whole, Whole::default());
         for other in [
             "15023 ./c0ffee/messages/1234",
             "15023 ./c0ffee/messages/a;b.thumb",
@@ -1710,7 +1766,7 @@ mod tests {
             "15023 ./../messages/1234.thumb",
             "find: no such file",
         ] {
-            assert!(thumbnail(other).is_none(), "{other}");
+            assert!(thumbnails_in(other).is_empty(), "{other}");
         }
     }
 

@@ -144,6 +144,17 @@ pub struct Thumbnail {
     /// The number the app has for the message.
     pub number: u64,
     pub size: u64,
+    /// How large the files of the photo or video itself are, where the app has those too.
+    pub whole: Whole,
+}
+
+/// The sizes of the files the app has beside a thumbnail.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Whole {
+    /// As the app shows it: a photo made smaller by LINE, or a video.
+    pub shown: Option<u64>,
+    /// As it was sent: a photo sent in its original quality, once that was fetched.
+    pub sent: Option<u64>,
 }
 
 /// The LINE app on one device.
@@ -385,6 +396,11 @@ pub trait Screen {
     /// The bytes of these, in the same order: none at all where not all of them came.
     fn thumbnail_files(&mut self, _wanted: &[Thumbnail]) -> Vec<Vec<u8>> {
         Vec::new()
+    }
+
+    /// The photo or video itself, as the best file the app has beside this thumbnail.
+    fn whole_file(&mut self, _of: &Thumbnail) -> Option<Vec<u8>> {
+        None
     }
 
     /// What lay over the list in the latest look at its rows, where the device tells that.

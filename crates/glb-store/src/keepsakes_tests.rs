@@ -386,11 +386,15 @@ fn thumbnails_without_a_message_are_kept_once_and_stay() {
     let (_dir, store, id) = store_with_chat();
     let now = at("2027-01-01T10:00:00+08:00");
     let bytes = |n: u8| [b"\xff\xd8\xff".as_slice(), &[n; 9]].concat();
-    let files = |of: &[u8]| -> Vec<KeepsakeFile> {
+    let file = |n: u8| KeepsakeFile {
+        filename: format!("{n}.jpg"),
+        bytes: bytes(n),
+    };
+    let files = |of: &[u8]| -> Vec<LeftFile> {
         (of.iter())
-            .map(|n| KeepsakeFile {
-                filename: format!("{n}.jpg"),
-                bytes: bytes(*n),
+            .map(|n| LeftFile {
+                file: file(*n),
+                itself: None,
             })
             .collect()
     };
@@ -413,4 +417,23 @@ fn thumbnails_without_a_message_are_kept_once_and_stay() {
     let chat = store.chat_dir(&id);
     assert!(album.items.iter().all(|i| chat.join(&i.path).is_file()));
     assert!(album.items.iter().all(|i| i.gone_since.is_none()));
+    // LINE has the photo of 2 itself now, of 5 both, and of 9, whose message has it.
+    let small = chat.join(&album.items[1].path);
+    let both = |n: u8| LeftFile {
+        file: file(n),
+        itself: Some(file(n + 100)),
+    };
+    for new in [1, 0] {
+        let kept = store.keep_thumbnails(&id, vec![both(2), both(5), both(9)], &[], now);
+        assert_eq!(kept.unwrap(), new);
+        let all = store.keepsakes(&id).unwrap();
+        let sums: Vec<&str> = (all.albums[0].items.iter())
+            .map(|i| i.sha256.as_str())
+            .collect();
+        assert_eq!(
+            sums,
+            [1, 102, 3, 4, 105].map(|n| crate::sha256_hex(&bytes(n)))
+        );
+        assert!(!small.exists());
+    }
 }

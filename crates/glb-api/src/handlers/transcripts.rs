@@ -15,11 +15,12 @@ use glb_model::{
     MessageType, Reading, ReadingGap, ReadingMethod, ReadingPlatform, ReadingRun, ReadingSource,
     Sender, TimestampPrecision, UNKNOWN_SENDER_ID, Untold,
 };
-use glb_store::{BackupStore, ChatMatch, KeepsakeFile, MediaUpload};
+use glb_store::{BackupStore, ChatMatch, KeepsakeFile, LeftFile, MediaUpload};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use tokio::io::AsyncWriteExt as _;
 
 /// A chat read off the screen. Every field that came later has a default.
 #[derive(Deserialize, Default)]
@@ -854,41 +855,82 @@ struct Thumbnails {
 #[derive(Deserialize)]
 struct ThumbnailFile {
     file: String,
+    /// The photo or video itself, where LINE has that, too.
+    #[serde(default)]
+    itself: Option<String>,
     #[serde(default)]
     of_message: bool,
+    #[serde(default)]
+    mark: String,
 }
 
-/// Returns how many are new in the backup.
+/// So much is held in memory at once, or one file if that is larger.
+const AT_ONCE: usize = 64 << 20;
+
+/// Returns how many are new in the backup. Once they are in it, `taken` says so, by which the
+/// reader does not bring them again.
 pub(super) async fn take_thumbnails(
     state: &AppState,
     out: &Path,
     event: &Event,
     chat_id: &str,
+    taken: &Path,
 ) -> Result<usize> {
     let name = plain_name(event.file.as_deref().context("the reader named no file")?)?;
     let told: Thumbnails = serde_json::from_slice(&tokio::fs::read(out.join(name)).await?)?;
-    let (mut files, mut of_messages) = (Vec::new(), Vec::new());
-    for one in told.files {
-        let path = out.join(plain_name(&one.file)?);
-        let Ok(bytes) = tokio::fs::read(&path).await else {
-            continue;
-        };
-        let _ = tokio::fs::remove_file(&path).await;
-        if one.of_message {
-            of_messages.push(bytes);
-        } else {
-            files.push(KeepsakeFile {
-                filename: one.file,
-                bytes,
-            });
+    let mut new = 0;
+    let mut rest = told.files.into_iter().peekable();
+    while rest.peek().is_some() {
+        let (mut files, mut of_messages, mut marks) = (Vec::new(), Vec::new(), String::new());
+        let mut held = 0;
+        while held < AT_ONCE {
+            let Some(one) = rest.next() else { break };
+            let Some(small) = read_and_remove(&out.join(plain_name(&one.file)?)).await else {
+                continue;
+            };
+            let itself = match &one.itself {
+                Some(file) => read_and_remove(&out.join(plain_name(file)?)).await,
+                None => None,
+            };
+            held += small.len() + itself.as_ref().map_or(0, Vec::len);
+            if one.of_message {
+                of_messages.push(small);
+            } else {
+                files.push(LeftFile {
+                    file: KeepsakeFile {
+                        filename: one.file,
+                        bytes: small,
+                    },
+                    itself: itself.map(|bytes| KeepsakeFile {
+                        filename: one.itself.unwrap_or_default(),
+                        bytes,
+                    }),
+                });
+            }
+            if !one.mark.is_empty() {
+                marks.push_str(&one.mark);
+                marks.push('\n');
+            }
         }
+        let id = chat_id.to_string();
+        let now = Local::now().fixed_offset();
+        new += state
+            .with_store(move |store| store.keep_thumbnails(&id, files, &of_messages, now))
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        let mut list = (tokio::fs::OpenOptions::new().create(true).append(true))
+            .open(taken)
+            .await?;
+        list.write_all(marks.as_bytes()).await?;
+        list.flush().await?;
     }
-    let id = chat_id.to_string();
-    let now = Local::now().fixed_offset();
-    state
-        .with_store(move |store| store.keep_thumbnails(&id, files, &of_messages, now))
-        .await
-        .map_err(|error| anyhow::anyhow!("{error:?}"))
+    Ok(new)
+}
+
+async fn read_and_remove(path: &Path) -> Option<Vec<u8>> {
+    let bytes = tokio::fs::read(path).await.ok()?;
+    let _ = tokio::fs::remove_file(path).await;
+    Some(bytes)
 }
 
 #[cfg(test)]

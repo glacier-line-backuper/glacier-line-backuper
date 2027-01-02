@@ -678,7 +678,12 @@ impl<'a> Chats<'a> {
     /// The thumbnails the app keeps as files of the chats this run read, whose pictures are
     /// `chats`, put into the folder of the transcripts.
     pub fn thumbnails_kept(&mut self, chats: &[super::ChatPictures]) -> Result<super::Collected> {
-        super::thumbs::collect(self.screen, chats, &self.options.folder)
+        // (Written by whoever stores them, as only that one knows which were.)
+        let taken = (self.options.known.as_ref())
+            .and_then(|known| std::fs::read_to_string(known.with_extension("taken")).ok())
+            .map(|marks| marks.lines().map(str::to_string).collect())
+            .unwrap_or_default();
+        super::thumbs::collect(self.screen, chats, &taken, &self.options.folder)
     }
 
     /// What ended the run.
