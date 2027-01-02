@@ -309,6 +309,12 @@ pub trait Screen {
         Ok(None)
     }
 
+    /// What the app saved beside the photo of the row last asked of [`Screen::photo_of_row`],
+    /// where that row stands for several sent at once: those after it, in their order.
+    fn further_of_row(&mut self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
     /// Whether the row last asked of [`Screen::photo_of_row`] or [`Screen::file_of_row`] gave
     /// nothing because the app has saved its file before and does not save it a second time:
     /// a run before this one has it, so it is no sign that the app keeps the file no longer.

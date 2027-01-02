@@ -266,6 +266,8 @@ pub struct MacLine {
     stood: Vec<(Cf, f64)>,
     /// What the rows of the look before told at the latest one.
     kept: Kept,
+    /// What LINE saved of the last row beside the file that was handed over.
+    further: Vec<PathBuf>,
 }
 
 /// How far LINE's list goes for a turn of the wheel is LINE's matter (LINE 26 goes half as
@@ -499,6 +501,7 @@ impl MacLine {
             wordless: 0,
             stood: Vec::new(),
             kept: Kept::Untold,
+            further: Vec::new(),
         })
     }
 
@@ -522,7 +525,19 @@ impl MacLine {
                 };
                 area(a).total_cmp(&area(b))
             })
-            .context("LINE has no open window. Open LINE's main window and leave it open")
+            .with_context(|| {
+                // (The system tells nothing of windows on another of its desktops.)
+                let elsewhere = (all_windows().iter()).any(|w| {
+                    w.process == self.pid && w.frame.width > 600.0 && w.frame.height > 400.0
+                });
+                if elsewhere {
+                    "LINE's window is on another desktop of this Mac, as it is while another app \
+                     fills the whole screen, or it is minimized. Leave full screen, or show \
+                     LINE's window on this desktop"
+                } else {
+                    "LINE has no open window. Open LINE's main window and leave it open"
+                }
+            })
     }
 
     fn node(&mut self, element: Cf, depth: usize) -> Node {
@@ -550,6 +565,10 @@ impl MacLine {
             attribute(raw, "AXChildren")
                 .map(|array| elements(&array))
                 .unwrap_or_default()
+                .into_iter()
+                // (The folders a panel of the system lists are no messages.)
+                .filter(|child| !is_file_panel(child))
+                .collect()
         } else {
             Vec::new()
         };
@@ -1044,6 +1063,13 @@ fn pause(milliseconds: u64) {
     std::thread::sleep(std::time::Duration::from_millis(milliseconds));
 }
 
+/// Whether this is the panel of the system that asks for a file or a folder.
+fn is_file_panel(element: &Cf) -> bool {
+    text_attribute(element.0, "AXRole") == "AXSheet"
+        && ["open-panel", "save-panel"]
+            .contains(&text_attribute(element.0, "AXIdentifier").as_str())
+}
+
 /// The elements below one, parents before children. What a file browser lists is left out.
 fn below(element: &Cf, depth: usize, found: &mut Vec<Cf>) {
     if depth > 12 {
@@ -1186,6 +1212,10 @@ impl MacLine {
             let Some(sheet) = self.sheet() else { return };
             let named = Self::button_named(&sheet, "CancelButton");
             match named.or_else(|| attribute(sheet.0, "AXCancelButton")) {
+                // (The panel belongs to the system: clicks for LINE do not get into it.)
+                Some(cancel) if is_file_panel(&sheet) => {
+                    Self::do_press(&cancel);
+                }
                 Some(cancel) => {
                     self.press_button(&cancel);
                 }
@@ -1252,7 +1282,10 @@ impl MacLine {
     /// into `folder`, under `name`. LINE adds the ending itself; the file written is returned.
     fn save_through_panel(&mut self, folder: &Path, name: &str) -> Result<PathBuf> {
         if self.behind.is_some() {
-            return self.save_through_panel_behind(folder, name);
+            let mut files = self.save_through_panel_behind(folder, name)?.into_iter();
+            let first = files.next().context("LINE saved no file")?;
+            self.further = files.collect();
+            return Ok(first);
         }
         let panel = self
             .wait_for_sheet(None, None)
@@ -1826,7 +1859,12 @@ impl Screen for MacLine {
         folder: &Path,
         name: &str,
     ) -> Result<Option<PathBuf>> {
+        self.further.clear();
         self.save_photo(handle, own, folder, name)
+    }
+
+    fn further_of_row(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.further)
     }
 
     /// The small picture the chat shows: LINE keeps it for longer than the photo itself.

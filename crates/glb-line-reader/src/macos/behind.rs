@@ -51,6 +51,7 @@ unsafe extern "C" {
 
 unsafe extern "C" {
     fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn dlopen(path: *const c_char, mode: i32) -> *mut c_void;
 }
 
 /// The field of an event that holds the number of the window it is for.
@@ -119,6 +120,80 @@ fn set_window_location() -> Option<SetWindowLocation> {
     unsafe {
         let found = dlsym(EVERYWHERE, c"CGEventSetWindowLocation".as_ptr());
         (!found.is_null()).then(|| std::mem::transmute::<*mut c_void, SetWindowLocation>(found))
+    }
+}
+
+/// What the window server itself knows of the app in front, and can do about it. LINE's own
+/// answer comes too early: it takes itself for no longer in front while it still is.
+#[derive(Clone, Copy)]
+struct Server {
+    front: unsafe extern "C" fn(*mut Serial) -> i32,
+    to_front: unsafe extern "C" fn(*const Serial, u32, u32) -> i32,
+    of_process: unsafe extern "C" fn(i32, *mut Serial) -> i32,
+}
+
+/// The number the window server has for a process.
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Serial {
+    high: u32,
+    low: u32,
+}
+
+impl Server {
+    /// None of it is in a header: a system without one of these goes the slower way.
+    fn of_system() -> Option<Self> {
+        const NOW: i32 = 2;
+        const EVERYWHERE: *mut c_void = -2isize as *mut c_void;
+        // SAFETY: the names are C strings; the functions take and give what is written in the
+        // types, as the programs that use them have them.
+        unsafe {
+            let sky = dlopen(
+                c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight".as_ptr(),
+                NOW,
+            );
+            if sky.is_null() {
+                return None;
+            }
+            let front = dlsym(sky, c"_SLPSGetFrontProcess".as_ptr());
+            let to_front = dlsym(sky, c"_SLPSSetFrontProcessWithOptions".as_ptr());
+            let of_process = dlsym(EVERYWHERE, c"GetProcessForPID".as_ptr());
+            if [front, to_front, of_process].iter().any(|f| f.is_null()) {
+                return None;
+            }
+            Some(Self {
+                front: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut Serial) -> i32>(
+                    front,
+                ),
+                to_front: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(*const Serial, u32, u32) -> i32,
+                >(to_front),
+                of_process: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(i32, *mut Serial) -> i32,
+                >(of_process),
+            })
+        }
+    }
+
+    fn serial(&self, process: i32) -> Option<Serial> {
+        let mut serial = Serial::default();
+        // SAFETY: the number is written here.
+        (unsafe { (self.of_process)(process, &mut serial) } == 0).then_some(serial)
+    }
+
+    fn in_front(&self) -> Option<Serial> {
+        let mut serial = Serial::default();
+        // SAFETY: the number is written here.
+        (unsafe { (self.front)(&mut serial) } == 0).then_some(serial)
+    }
+
+    /// Put an app in front, with the window given, as if the user had chosen it.
+    fn put_in_front(&self, app: Serial, window: u32) {
+        const BY_USER: u32 = 0x200;
+        // SAFETY: the number is live for the call.
+        unsafe { (self.to_front)(&app, window, BY_USER) };
     }
 }
 
@@ -443,10 +518,17 @@ impl MacLine {
     /// As [`MacLine::save_through_panel`], without the keyboard, which is the user's: LINE
     /// saves into the folder the panel stands in, under a name nothing else has, and the file
     /// is taken from there at once.
-    pub(super) fn save_through_panel_behind(&self, folder: &Path, name: &str) -> Result<PathBuf> {
+    pub(super) fn save_through_panel_behind(
+        &self,
+        folder: &Path,
+        name: &str,
+    ) -> Result<Vec<PathBuf>> {
         let panel = self
             .wait_for_sheet(None, None)
             .context("LINE did not ask where to save")?;
+        if text_attribute(panel.0, "AXIdentifier") == "open-panel" {
+            bail!("LINE asks for a folder: the row stands for several photos sent at once");
+        }
         // Its parts come one after the other.
         let mut field = None;
         for _ in 0..20 {
@@ -498,7 +580,7 @@ impl MacLine {
                 std::fs::remove_file(&saved)?;
             }
             std::thread::sleep(AFTER_SAVING);
-            return Ok(target);
+            return Ok(vec![target]);
         }
         bail!("LINE saved no file, or into a folder that is not open to this program")
     }
@@ -754,6 +836,7 @@ impl KeptFront {
         let front = front_process().filter(|front| *front != line);
         let watch = front.map(|front| {
             let over = Arc::clone(&over);
+            let pids = (line, front);
             std::thread::spawn(move || {
                 // SAFETY: each makes a reference of its own, for this thread.
                 let apps = unsafe {
@@ -765,6 +848,29 @@ impl KeptFront {
                 let (Some(line), Some(front)) = apps else {
                     return;
                 };
+                // The window server tells at once who is in front, and changes it in hundredths
+                // of a second; asking the apps takes some tenths.
+                if let Some(server) = Server::of_system()
+                    && let (Some(a), Some(b)) = (server.serial(pids.0), server.serial(pids.1))
+                {
+                    let window = |pid: i32| {
+                        windows_on_screen()
+                            .into_iter()
+                            .find(|w| w.process == pid && w.layer == 0 && w.frame.width > 50.0)
+                            .map_or(0, |w| w.number as u32)
+                    };
+                    let of_front = window(pids.1);
+                    while !over.load(Ordering::SeqCst) {
+                        if server.in_front() == Some(a) {
+                            server.put_in_front(b, of_front);
+                            if let Some(aside) = aside {
+                                put_windows(&line, aside);
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(4));
+                    }
+                    return;
+                }
                 while !over.load(Ordering::SeqCst) {
                     if flag(line.0, "AXFrontmost") {
                         set_flag(front.0, "AXFrontmost", true);
